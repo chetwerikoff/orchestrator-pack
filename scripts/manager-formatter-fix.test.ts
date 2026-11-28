@@ -1199,6 +1199,38 @@ describe('C1 hook repeat', () => {
     expect(world.git(world.remote, 'log', '-1', '--format=%s', published)).toBe('Apply formatter');
   });
 
+  it.each([
+    { sideSubject: 'Side edit', outcome: 'published' },
+    { sideSubject: 'Apply formatter', outcome: 'refused' },
+  ])('handles historical side repairs with merge parent $sideSubject', ({ sideSubject, outcome }) => {
+    const world = fixture();
+    const root = world.head;
+    const tree = world.git(world.primary, 'rev-parse', `${root}^{tree}`);
+    // LeoPoker #791: zero first-parent repairs, many older reachable side-history repairs.
+    const older = world.git(world.primary, 'commit-tree', tree, '-p', root, '-m', 'Apply formatter');
+    const recent = world.git(world.primary, 'commit-tree', tree, '-p', older, '-m', 'Apply formatter');
+    const side = world.git(world.primary, 'commit-tree', tree, '-p', recent, '-m', sideSubject);
+    const merge = pushedCommit(world, root, tree, 'Merge historical side', side);
+    const head = pushedCommit(world, merge, tree, 'Author edit');
+    world.pointAt(head);
+    expect(world.git(world.primary, 'log', '--first-parent', '--format=%s', head).split('\n'))
+      .not.toContain('Apply formatter');
+    expect(world.git(world.primary, 'log', '--format=%s', head).split('\n')
+      .filter((subject) => subject === 'Apply formatter')).toHaveLength(sideSubject === 'Apply formatter' ? 3 : 2);
+    const result = runManagerFormatterFix(world.context, 42, world.deps);
+    expect(result.outcome).toBe(outcome);
+    if (outcome === 'published') {
+      const published = world.remoteHead();
+      expect(world.git(world.remote, 'rev-parse', `${published}^`)).toBe(head);
+      expect(world.git(world.remote, 'log', '-1', '--format=%s', published)).toBe('Apply formatter');
+    } else {
+      expect(result.message).toContain('first-parent line is ambiguous');
+      expect(shCommands(world)).toEqual([]);
+      expect(world.remoteHead()).toBe(head);
+    }
+    world.expectRemoved();
+  });
+
   it('does not treat a merge that hides Apply formatter on the second parent as a first episode', () => {
     const world = fixture();
     const root = world.head;

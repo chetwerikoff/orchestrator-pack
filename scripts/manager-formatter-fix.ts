@@ -883,7 +883,9 @@ export function runManagerFormatterFix(context: TargetContext, pr: number, deps:
         break;
       }
     }
-    const hiddenRepair = [...byCommit.values()].some((row) => row.subject === 'Apply formatter' && !seen.has(row.commit));
+    const episodeRows = formatterAt === -1 ? rows : rows.slice(0, formatterAt + 1);
+    const hiddenRepair = episodeRows.some((row) =>
+      row.parents.slice(1).some((parent) => byCommit.get(parent)?.subject === 'Apply formatter'));
     if (hiddenRepair) return { kind: 'blocked', reason: 'first-parent line is ambiguous' };
     if (formatterAt === -1) return { kind: 'first' };
     for (let index = 0; index <= formatterAt; index += 1) {
