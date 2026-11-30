@@ -1,40 +1,40 @@
 {
   "issue": 556,
   "source": "ci-measured",
-  "dataChangedAt": "2026-11-23T19:57:27.546Z",
+  "dataChangedAt": "2026-11-30T20:56:19.311Z",
   "smoothingRule": "median-of-last-5-samples",
   "files": {
     "plugins/_shared/tests/declaration_schema.test.ts": 45000,
     "plugins/_shared/tests/git_fixture.test.ts": 45000,
     "plugins/_shared/tests/issue_parser.test.ts": 45000,
     "plugins/_shared/tests/normalize.test.ts": 45000,
-    "scripts/ci-green-wake-reconcile.test.ts": 248,
-    "scripts/contract-evidence-legacy-list-guard.test.ts": 101,
+    "scripts/ci-green-wake-reconcile.test.ts": 242,
+    "scripts/contract-evidence-legacy-list-guard.test.ts": 100,
     "scripts/gh-wrapper.test.ts": 17481,
     "scripts/orchestrator-escalation.test.ts": 45000,
     "scripts/orchestrator-escalation-router.test.ts": 45000,
     "scripts/orchestrator-wake-supervisor-side-process-registry.test.ts": 113999,
     "scripts/review-cycle-cap.test.ts": 49,
     "scripts/review-delivery.test.ts": 45000,
-    "scripts/review-finding-delivery-submit.test.ts": 29,
+    "scripts/review-finding-delivery-submit.test.ts": 28,
     "scripts/review-head-ready.test.ts": 25,
-    "scripts/review-orchestrator-loop.test.ts": 8,
+    "scripts/review-orchestrator-loop.test.ts": 7,
     "scripts/review-ready-stuck-guard.test.ts": 45000,
     "scripts/review-send-reconcile.test.ts": 45000,
-    "scripts/review-start-claim-budget-semantics.test.ts": 3,
+    "scripts/review-start-claim-budget-semantics.test.ts": 2,
     "scripts/review-start-claim-lifecycle.test.ts": 45000,
-    "scripts/review-start-claim-run-binding.test.ts": 143,
-    "scripts/review-start-claim.test.ts": 629,
+    "scripts/review-start-claim-run-binding.test.ts": 161,
+    "scripts/review-start-claim.test.ts": 659,
     "scripts/review-trigger-reconcile.test.ts": 3,
     "scripts/review-trigger-reeval.test.ts": 57,
     "scripts/review-wake-trigger.test.ts": 52,
     "scripts/session-pr-binding-resolver.test.ts": 120000,
     "scripts/session-runtime-liveness.test.ts": 12,
     "scripts/tier-gate-guard.test.ts": 45000,
-    "scripts/worker-message-submit-reconcile.test.ts": 347,
+    "scripts/worker-message-submit-reconcile.test.ts": 338,
     "scripts/pr-session-binding-cache.test.ts": 120000,
     "scripts/kernel/subprocess.test.ts": 5738,
-    "scripts/pr2-foundation/foundation.test.ts": 473,
+    "scripts/pr2-foundation/foundation.test.ts": 464,
     "scripts/toolchain/create-issue-authoring-contract.test.ts": 3,
     "scripts/pr-scope-declaration.test.ts": 100,
     "scripts/ci-preflight/contract.test.ts": 167,
@@ -44,11 +44,11 @@
     "scripts/pack-review-runner-issue-898.test.ts": 8,
     "scripts/pack-review-state.test.ts": 14,
     "plugins/scope-guard/tests/agent_wrap.test.ts": 116,
-    "plugins/scope-guard/tests/integration.test.ts": 406,
+    "plugins/scope-guard/tests/integration.test.ts": 374,
     "plugins/token-chain-ledger/tests/integration.test.ts": 12,
-    "scripts/pr2-foundation/scheduler-process-integration.test.ts": 86162,
-    "plugins/codex-pr-reviewer/tests/reviewer-budget.test.ts": 3467,
-    "plugins/scope-guard/tests/denylist.test.ts": 4,
+    "scripts/pr2-foundation/scheduler-process-integration.test.ts": 28815,
+    "plugins/codex-pr-reviewer/tests/reviewer-budget.test.ts": 2802,
+    "plugins/scope-guard/tests/denylist.test.ts": 3,
     "plugins/task-declaration/tests/declare.test.ts": 245,
     "scripts/pack-reviewer-preference.test.ts": 215,
     "scripts/gate-runner/bulk-declarative-gates.test.ts": 99,
@@ -76,7 +76,7 @@
     "plugins/token-chain-ledger/tests/finding_signature.test.ts": 45000,
     "plugins/token-chain-ledger/tests/session_cost.test.ts": 45000,
     "plugins/token-chain-ledger/tests/writer.test.ts": 45000,
-    "scripts/pester-retirement.test.ts": 726,
+    "scripts/pester-retirement.test.ts": 712,
     "scripts/gate-runner/census-generator.test.ts": 9,
     "scripts/gate-runner/contracts.test.ts": 2,
     "scripts/gate-runner/custom/bulk-static-gates.test.ts": 106,
@@ -104,10 +104,14 @@
     "scripts/toolchain/chatgpt-browser-turn.issue-1010.test.ts": 5378,
     "scripts/toolchain/chatgpt-browser-turn.review-fixes.test.ts": 1110,
     "scripts/toolchain/chatgpt-browser-turn.test.ts": 8970,
-    "scripts/merge-adoption-effect.test.ts": 5148,
-    "scripts/chatgpt-browser-turn/orphan-recovery.test.ts": 12,
-    "scripts/lib/worker-smoke-core-base.test.ts": 7,
-    "scripts/opk-orch-start.test.ts": 1393
+    "scripts/merge-adoption-effect.test.ts": 5029,
+    "scripts/chatgpt-browser-turn/orphan-recovery.test.ts": 10,
+    "scripts/lib/worker-smoke-core-base.test.ts": 5,
+    "scripts/opk-orch-start.test.ts": 1235,
+    "scripts/browser-gpt-weekly-report.test.ts": 1069,
+    "scripts/chatgpt-browser-turn/owned-prompt-marker.test.ts": 4,
+    "scripts/lib/pack-review-arbiter.test.ts": 479,
+    "scripts/pr-scope-contract.test.ts": 31
   },
   "provenance": {
     "plugins/_shared/tests/declaration_schema.test.ts": "measured",
@@ -303,7 +307,11 @@
     "scripts/manager-formatter-fix.test.ts": "fallback",
     "scripts/orca-runtime/native.test.ts": "fallback",
     "scripts/orca-runtime/send-receipt.test.ts": "fallback",
-    "scripts/opk-orch-start.test.ts": "measured"
+    "scripts/opk-orch-start.test.ts": "measured",
+    "scripts/browser-gpt-weekly-report.test.ts": "measured",
+    "scripts/chatgpt-browser-turn/owned-prompt-marker.test.ts": "measured",
+    "scripts/lib/pack-review-arbiter.test.ts": "measured",
+    "scripts/pr-scope-contract.test.ts": "measured"
   },
   "contentSha": {
     "scripts/pack-worker-report.test.ts": "38c1095f92e1eb1802e31610a54d1a2c821f165b1b911edb4ca47986288407d9",
@@ -341,95 +349,95 @@
   },
   "recentSamples": {
     "scripts/contract-evidence-legacy-list-guard.test.ts": [
-      103,
       100,
       101,
       96,
-      103
+      103,
+      96
     ],
     "scripts/review-finding-delivery-submit.test.ts": [
-      29,
       28,
       32,
       23,
-      32
+      32,
+      24
     ],
     "scripts/review-orchestrator-loop.test.ts": [
-      8,
       7,
       8,
       5,
-      8
+      8,
+      6
     ],
     "scripts/kernel/subprocess.test.ts": [
-      2239,
       5806,
       5738,
       5601,
-      5755
+      5755,
+      5621
     ],
     "scripts/review-start-claim-run-binding.test.ts": [
-      129,
       107,
       143,
       180,
-      221
+      221,
+      161
     ],
     "scripts/review-start-claim.test.ts": [
-      76,
       569,
       779,
       629,
-      741
+      741,
+      659
     ],
     "scripts/review-trigger-reeval.test.ts": [
-      54,
       57,
       60,
       44,
-      59
+      59,
+      46
     ],
     "scripts/session-runtime-liveness.test.ts": [
-      11,
       12,
       13,
       10,
-      13
+      13,
+      9
     ],
     "scripts/ci-green-wake-reconcile.test.ts": [
-      248,
       242,
       251,
       193,
-      254
+      254,
+      194
     ],
     "scripts/gh-wrapper.test.ts": [
-      15476,
       17481,
       17523,
       14036,
-      18374
+      18374,
+      14443
     ],
     "scripts/review-head-ready.test.ts": [
-      23,
       28,
       27,
       19,
-      25
+      25,
+      19
     ],
     "scripts/pr2-foundation/foundation.test.ts": [
-      473,
       464,
       487,
       402,
-      528
+      528,
+      390
     ],
     "scripts/review-start-claim-budget-semantics.test.ts": [
-      3,
       2,
       3,
       1,
-      4
+      4,
+      2
     ],
     "scripts/review-trigger-reconcile.test.ts": [
       4,
@@ -439,25 +447,25 @@
       2
     ],
     "scripts/review-wake-trigger.test.ts": [
-      51,
       52,
       54,
       38,
-      53
+      53,
+      39
     ],
     "scripts/worker-message-submit-reconcile.test.ts": [
-      347,
       338,
       347,
       327,
-      347
+      347,
+      328
     ],
     "scripts/review-cycle-cap.test.ts": [
-      46,
       49,
       52,
       36,
-      50
+      50,
+      38
     ],
     "scripts/toolchain/create-issue-authoring-contract.test.ts": [
       3
@@ -488,53 +496,53 @@
       14
     ],
     "plugins/scope-guard/tests/agent_wrap.test.ts": [
-      117,
       109,
       116,
       98,
-      123
+      123,
+      117
     ],
     "plugins/scope-guard/tests/integration.test.ts": [
-      419,
       374,
       406,
       350,
-      416
+      416,
+      361
     ],
     "plugins/token-chain-ledger/tests/integration.test.ts": [
-      12,
       13,
       12,
       9,
-      13
+      13,
+      9
     ],
     "scripts/pr2-foundation/scheduler-process-integration.test.ts": [
-      86162,
       87277,
       91472,
       24745,
-      28815
+      28815,
+      25062
     ],
     "plugins/codex-pr-reviewer/tests/reviewer-budget.test.ts": [
-      3923,
       3911,
       3467,
       2552,
-      2100
+      2100,
+      2802
     ],
     "plugins/scope-guard/tests/denylist.test.ts": [
-      4,
       3,
       4,
       2,
-      4
+      4,
+      2
     ],
     "plugins/task-declaration/tests/declare.test.ts": [
-      228,
       253,
       245,
       184,
-      246
+      246,
+      193
     ],
     "scripts/pack-reviewer-preference.test.ts": [
       198,
@@ -576,11 +584,11 @@
       72
     ],
     "scripts/pester-retirement.test.ts": [
-      726,
       712,
       738,
       617,
-      783
+      783,
+      640
     ],
     "scripts/gate-runner/census-generator.test.ts": [
       9
@@ -643,11 +651,11 @@
       231
     ],
     "scripts/pr2a/final-conformance.test.ts": [
-      2,
       3,
       4,
       2,
-      3
+      3,
+      2
     ],
     "scripts/runtime-retirement/retired-surface-guard.test.ts": [
       112
@@ -668,41 +676,56 @@
       8970
     ],
     "scripts/merge-adoption-effect.test.ts": [
-      11049,
       5029,
       5148,
       4856,
-      5429
+      5429,
+      4926
     ],
     "scripts/chatgpt-browser-turn/orphan-recovery.test.ts": [
       10,
-      13
+      13,
+      10
     ],
     "scripts/lib/worker-smoke-core-base.test.ts": [
       5,
-      8
+      8,
+      5
     ],
     "scripts/opk-orch-start.test.ts": [
-      1393
+      1393,
+      1077
+    ],
+    "scripts/browser-gpt-weekly-report.test.ts": [
+      1069
+    ],
+    "scripts/chatgpt-browser-turn/owned-prompt-marker.test.ts": [
+      4
+    ],
+    "scripts/lib/pack-review-arbiter.test.ts": [
+      479
+    ],
+    "scripts/pr-scope-contract.test.ts": [
+      31
     ]
   },
   "fileChangedAt": {
-    "scripts/contract-evidence-legacy-list-guard.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/review-finding-delivery-submit.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/review-orchestrator-loop.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/contract-evidence-legacy-list-guard.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/review-finding-delivery-submit.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/review-orchestrator-loop.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/kernel/subprocess.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/review-start-claim-run-binding.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/review-start-claim.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/review-start-claim-run-binding.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/review-start-claim.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/review-trigger-reeval.test.ts": "2026-11-23T19:57:27.546Z",
     "scripts/session-runtime-liveness.test.ts": "2026-10-08T10:10:04.553Z",
-    "scripts/ci-green-wake-reconcile.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/ci-green-wake-reconcile.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/gh-wrapper.test.ts": "2026-11-23T19:57:27.546Z",
     "scripts/review-head-ready.test.ts": "2026-10-08T10:10:04.553Z",
-    "scripts/pr2-foundation/foundation.test.ts": "2026-11-02T17:59:21.849Z",
-    "scripts/review-start-claim-budget-semantics.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/pr2-foundation/foundation.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/review-start-claim-budget-semantics.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/review-trigger-reconcile.test.ts": "2026-10-01T12:31:03.982Z",
     "scripts/review-wake-trigger.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/worker-message-submit-reconcile.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/worker-message-submit-reconcile.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/review-cycle-cap.test.ts": "2026-11-23T19:57:27.546Z",
     "scripts/toolchain/create-issue-authoring-contract.test.ts": "2026-08-02T14:14:16.197Z",
     "scripts/pr-scope-declaration.test.ts": "2026-08-02T14:54:18.508Z",
@@ -713,11 +736,11 @@
     "scripts/pack-review-runner-issue-898.test.ts": "2026-08-03T00:26:20.938Z",
     "scripts/pack-review-state.test.ts": "2026-08-03T03:45:39.625Z",
     "plugins/scope-guard/tests/agent_wrap.test.ts": "2026-11-23T19:57:27.546Z",
-    "plugins/scope-guard/tests/integration.test.ts": "2026-11-23T19:57:27.546Z",
+    "plugins/scope-guard/tests/integration.test.ts": "2026-11-30T20:56:19.311Z",
     "plugins/token-chain-ledger/tests/integration.test.ts": "2026-11-02T17:59:21.849Z",
-    "scripts/pr2-foundation/scheduler-process-integration.test.ts": "2026-11-02T17:59:21.849Z",
-    "plugins/codex-pr-reviewer/tests/reviewer-budget.test.ts": "2026-11-02T17:59:21.849Z",
-    "plugins/scope-guard/tests/denylist.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/pr2-foundation/scheduler-process-integration.test.ts": "2026-11-30T20:56:19.311Z",
+    "plugins/codex-pr-reviewer/tests/reviewer-budget.test.ts": "2026-11-30T20:56:19.311Z",
+    "plugins/scope-guard/tests/denylist.test.ts": "2026-11-30T20:56:19.311Z",
     "plugins/task-declaration/tests/declare.test.ts": "2026-11-23T19:57:27.546Z",
     "scripts/pack-reviewer-preference.test.ts": "2026-08-05T18:09:59.245Z",
     "scripts/gate-runner/bulk-declarative-gates.test.ts": "2026-08-07T20:26:00.017Z",
@@ -731,7 +754,7 @@
     "scripts/json-producers/worker-status-report.test.ts": "2026-08-18T01:29:00.000Z",
     "scripts/lib/worker-assignment-runtime.test.ts": "2026-08-18T06:29:07.033Z",
     "scripts/pr2-foundation/remote-worker-assignment.test.ts": "2026-08-24T15:13:45.402Z",
-    "scripts/pester-retirement.test.ts": "2026-11-23T19:57:27.546Z",
+    "scripts/pester-retirement.test.ts": "2026-11-30T20:56:19.311Z",
     "scripts/gate-runner/census-generator.test.ts": "2026-08-24T15:13:45.401Z",
     "scripts/gate-runner/contracts.test.ts": "2026-08-24T15:13:45.401Z",
     "scripts/gate-runner/custom/bulk-static-gates.test.ts": "2026-08-24T15:13:45.401Z",
@@ -759,9 +782,13 @@
     "scripts/toolchain/chatgpt-browser-turn.issue-1010.test.ts": "2026-08-24T15:13:45.402Z",
     "scripts/toolchain/chatgpt-browser-turn.review-fixes.test.ts": "2026-08-24T15:13:45.402Z",
     "scripts/toolchain/chatgpt-browser-turn.test.ts": "2026-08-24T15:13:45.402Z",
-    "scripts/merge-adoption-effect.test.ts": "2026-11-02T17:59:21.849Z",
-    "scripts/chatgpt-browser-turn/orphan-recovery.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/lib/worker-smoke-core-base.test.ts": "2026-11-23T19:57:27.546Z",
-    "scripts/opk-orch-start.test.ts": "2026-11-23T19:57:27.546Z"
+    "scripts/merge-adoption-effect.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/chatgpt-browser-turn/orphan-recovery.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/lib/worker-smoke-core-base.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/opk-orch-start.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/browser-gpt-weekly-report.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/chatgpt-browser-turn/owned-prompt-marker.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/lib/pack-review-arbiter.test.ts": "2026-11-30T20:56:19.311Z",
+    "scripts/pr-scope-contract.test.ts": "2026-11-30T20:56:19.311Z"
   }
 }
