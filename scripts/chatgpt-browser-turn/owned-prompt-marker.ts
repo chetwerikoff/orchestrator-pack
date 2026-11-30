@@ -73,10 +73,14 @@ export function classifyOwnedReplyEnd(reply: string, marker: string): OwnedReply
   return { complete: true, text: lines.slice(0, keep).join('\n') };
 }
 
-/** Next step for an incomplete reply: one same-chat continuation turn, never a fresh chat or resend. */
-export function replyIncompleteNextAction(marker: string): string {
+/**
+ * Next step for an incomplete reply: one same-chat continuation turn, never a fresh chat or resend.
+ * The continuation is a new owned turn whose wrapper appends its own end line, so this text names none.
+ */
+export function replyIncompleteNextAction(): string {
   return 'reply_incomplete: the reply reached the page without its end line. Send ONE continuation turn in the same chat '
-    + `(--chat-url <conversation_locator>) asking GPT to continue from its last complete line and end with ${ownedPromptEndLine(marker)}. `
+    + '(--chat-url <conversation_locator>) asking GPT to continue from its last complete line; '
+    + 'the continuation turn adds its own end-line instruction, so name no end line in the request. '
     + 'Do not open a fresh chat and do not resend the original prompt.';
 }
 

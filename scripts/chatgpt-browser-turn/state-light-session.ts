@@ -663,7 +663,7 @@ function activeTerminalRecord(payload: MutablePayloadState): SessionPayloadRecor
       cause: payload.terminal.cause,
     } : {}),
     ...(payload.terminal?.state === 'reply_incomplete' && payload.expectedMarker
-      ? { next_action: replyIncompleteNextAction(payload.expectedMarker) } : {}),
+      ? { next_action: replyIncompleteNextAction() } : {}),
     ...(payload.output ? { output: payload.output } : {}),
   };
 }

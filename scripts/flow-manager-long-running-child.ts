@@ -1306,7 +1306,7 @@ async function persistedTerminalEvidence(
     observed_invocation_id: record.invocation_id,
     ...(record.send_count !== undefined ? { send_count: record.send_count } : {}),
     delivery: observed.delivery,
-    ...(observed.harvestedReplyIncomplete ? { next_action: replyIncompleteNextAction(record.marker) } : {}),
+    ...(observed.harvestedReplyIncomplete ? { next_action: replyIncompleteNextAction() } : {}),
     recovery_available: Boolean(locator),
     ...(locator ? { conversation_locator: locator } : {}),
     ...turnTargetEnvelopeFields(undefined, record),
@@ -1667,7 +1667,7 @@ async function finalizeCandidatePath(
         ...cut,
         state: 'reply_incomplete' as const,
         cause: 'reply_end_line_missing',
-        next_action: replyIncompleteNextAction(candidateObservation!.record.marker),
+        next_action: replyIncompleteNextAction(),
       }))(capturedCandidate)
       : capturedCandidate;
   const provenNoDispatch = affirmativelyNotDispatched(candidate, candidateObservation);
@@ -2922,7 +2922,7 @@ async function ownerWaitReap(input: {
     // Read-first: the exact baseline-bound target, then the original reconciliation; a redirect is
     // never a fresh-chat recommendation and never disproves an earlier Send.
     next_action: ownerWaitIncomplete && record
-      ? replyIncompleteNextAction(record.marker)
+      ? replyIncompleteNextAction()
       : (page.state === 'conversation_unavailable'
         ? 'conversation unavailable (redirect; any earlier Send remains possibly delivered, no resend authority). ' : '')
       + boundTargetReadFirstNextAction(baselineBoundTarget(baseline)),

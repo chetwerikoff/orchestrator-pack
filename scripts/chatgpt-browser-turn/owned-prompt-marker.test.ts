@@ -53,10 +53,23 @@ describe('#2907 owned prompt end line', () => {
   });
 
   it('AC3: the next action names one same-chat continuation and forbids a fresh chat or resend', () => {
-    const action = replyIncompleteNextAction(MARKER);
+    const action = replyIncompleteNextAction();
     expect(action).toMatch(/ONE continuation turn in the same chat/u);
     expect(action).toMatch(/continue from its last complete line/u);
-    expect(action).toContain(END);
+    expect(action).not.toContain('OPKTURNEND');
     expect(action).toMatch(/Do not open a fresh chat and do not resend the original prompt/u);
+  });
+
+  it('the continuation is judged only against its own end line: the advice names none, the new wrapper supplies it', () => {
+    const MARKER_B = `OPKTURNV1${'cd'.repeat(16)}`;
+    const END_B = `OPKTURNEND${'cd'.repeat(16)}`;
+    const action = replyIncompleteNextAction();
+    const continuation = wrapOwnedPromptPayload(MARKER_B, 'continue from your last complete line');
+    expect(continuation).toContain(END_B);
+    expect(continuation).not.toContain(END);
+    expect(action).not.toContain(END);
+    // A continuation ending with its own end line is complete and published without it; the old end line is not accepted.
+    expect(classifyOwnedReplyEnd(`rest of the code\n${END_B}`, MARKER_B)).toEqual({ complete: true, text: 'rest of the code' });
+    expect(classifyOwnedReplyEnd(`rest of the code\n${END}`, MARKER_B).complete).toBe(false);
   });
 });

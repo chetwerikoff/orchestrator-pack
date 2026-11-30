@@ -1613,7 +1613,7 @@ describe('Issue #2873: a completed marked reply survives later proof gaps and th
       expect(run.published).toBe(CUT_REPLY);
       expect(run.sends).toBe(1);
       expect(String(run.result.next_action)).toMatch(/ONE continuation turn in the same chat/u);
-      expect(String(run.result.next_action)).toContain(TEST_OWNED_END_LINE);
+      expect(String(run.result.next_action)).not.toContain('OPKTURNEND');
       expect(deriveDelivery({ ...run.result, resolved_send_count: run.result.send_count } as any, false))
         .toBe('delivered-incomplete');
     },

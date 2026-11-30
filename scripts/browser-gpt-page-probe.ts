@@ -2750,7 +2750,7 @@ async function runHarvestCore(
         reply_state: 'reply_incomplete',
         reply_complete: false,
         delivery: 'delivered-incomplete',
-        next_action: replyIncompleteNextAction(record.marker),
+        next_action: replyIncompleteNextAction(),
       }
       : replyEnd ? { reply_complete: true } : {}),
     ...(finalized.retirement_cleanup_required ? { retirement_cleanup_required: true } : {}),

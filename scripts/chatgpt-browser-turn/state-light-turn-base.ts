@@ -7243,7 +7243,7 @@ async function runTurnCore(
             ...(sendAttempted ? { send_attempted: true } : {}),
             ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
             output: { byte_length: verified.byteLength, sha256: verified.sha256 },
-            ...(incomplete ? { next_action: replyIncompleteNextAction(marker) } : {}),
+            ...(incomplete ? { next_action: replyIncompleteNextAction() } : {}),
           },
           journalWriteFailed,
         ),
@@ -7375,7 +7375,7 @@ async function runTurnCore(
             replyEnd.complete ? 'completed_page_only' : 'reply_end_line_missing',
             invocationId, profileKey, sendCount, pollCount, navigation, incidents,
             {
-              ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction(marker) }),
+              ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction() }),
               ...(owned.conversationId ? { conversation_id: owned.conversationId } : {}),
               output: { byte_length: publication.output_bytes!, sha256: publication.output_sha256! },
             },
@@ -8830,7 +8830,7 @@ async function runTurnCore(
                 sendCount,
                 pollCount, navigation, incidents,
                 {
-                  ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction(marker) }),
+                  ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction() }),
                   ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
                   output: {
                     byte_length: publication.output_bytes!,

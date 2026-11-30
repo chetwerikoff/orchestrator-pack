@@ -2514,7 +2514,7 @@ test('#2907 harvest: a reply cut mid code block is reply_incomplete with one sam
   assert.equal(result.reply_state, 'reply_incomplete');
   assert.equal(result.delivery, 'delivered-incomplete');
   assert.match(String(result.next_action), /ONE continuation turn in the same chat/u);
-  assert.match(String(result.next_action), /OPKTURNEND3333/u);
+  assert.doesNotMatch(String(result.next_action), /OPKTURNEND/u);
   assert.equal(published, partial);
 });
 
