@@ -1,5 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync as mkdtempSync2907, rmSync as rmSync2907 } from 'node:fs';
+import { tmpdir as tmpdir2907 } from 'node:os';
+import { join as join2907 } from 'node:path';
+import { beforeEach as beforeEach2907 } from 'vitest';
+import { configuredProfileKey as configuredProfileKey2907 } from './storage-common.ts';
+import {
+  admitStateLightTurnObservation as admit2907,
+  finalizeStateLightPrimaryPublication as finalize2907,
+  readStateLightTurnObservation as read2907,
+  readVerifiedStateLightHarvestedPrimary as readVerified2907,
+  transitionStateLightTurnObservation as transition2907,
+} from './state-light-turn-observation.ts';
+import { publishStateLightReply as publish2907 } from './state-light-turn-base.ts';
 
 import './too-many-requests-capture.test-cases.ts';
 import {
@@ -3283,5 +3296,84 @@ describe('Issue #2873: visible owned marker plus a finished reply is the outcome
     expect(isPostSendProofVeto('driver_error', 'transcript_continuity_unproven')).toBe(false);
     expect(isPostSendProofVeto('send_failed', 'post_send_absolute_deadline_elapsed')).toBe(false);
     expect(POST_SEND_PROOF_VETO_CAUSES).toBe(FLOW_MANAGER_PROOF_VETO_CAUSES);
+  });
+});
+
+const OBSERVATION_2907_MARKER = `OPKTURNV1${'44'.repeat(16)}`;
+
+describe('#2907 observation: primary binding stores reply completeness with the bytes', () => {
+  let root = '';
+  let previous: string | undefined;
+  let counter = 0;
+
+  beforeEach2907(() => {
+    root = mkdtempSync2907(join2907(tmpdir2907(), 'opk-2907-observation-'));
+    previous = process.env.CHATGPT_BROWSER_TURN_STATE_DIR;
+    process.env.CHATGPT_BROWSER_TURN_STATE_DIR = join2907(root, 'state');
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.CHATGPT_BROWSER_TURN_STATE_DIR;
+    else process.env.CHATGPT_BROWSER_TURN_STATE_DIR = previous;
+    rmSync2907(root, { recursive: true, force: true });
+  });
+
+  function sentInvocation(): { profileKey: string; invocationId: string; target: string } {
+    counter += 1;
+    const profileKey = configuredProfileKey2907(join2907(root, 'profile'), 'http://127.0.0.1:9222');
+    const invocationId = `22222222-2222-4222-8222-${String(counter).padStart(12, '0')}`;
+    admit2907({ profileKey, invocationId, marker: OBSERVATION_2907_MARKER });
+    transition2907({ profileKey, invocationId, phase: 'dispatching', reason: 'test_dispatch' });
+    transition2907({
+      profileKey, invocationId, phase: 'sent_unharvested', reason: 'test_send',
+      sendCount: 1, sendWitness: 'numeric_send_count', conversationUrl: 'https://chatgpt.com/c/test',
+    });
+    return { profileKey, invocationId, target: join2907(root, `reply-${counter}.txt`) };
+  }
+
+  async function finalize(
+    input: { profileKey: string; invocationId: string; target: string },
+    reply: string,
+    replyComplete?: boolean,
+  ) {
+    return finalize2907({
+      profileKey: input.profileKey,
+      invocationId: input.invocationId,
+      target: input.target,
+      bytes: reply,
+      ...(replyComplete === undefined ? {} : { replyComplete }),
+      publish: () => publish2907(input.target, input.invocationId, reply),
+    });
+  }
+
+  it.each([[true], [false]])('persists reply_complete=%s in the binding and returns it from the verified read', async (complete) => {
+    const inv = sentInvocation();
+    expect((await finalize(inv, 'bytes', complete)).state).toBe('committed_ok');
+    const record = read2907(inv.profileKey, inv.invocationId);
+    expect(record.phase).toBe('harvested');
+    expect(record.primary?.reply_complete).toBe(complete);
+    expect(readVerified2907({ ...inv, marker: OBSERVATION_2907_MARKER })).toMatchObject({ replyComplete: complete });
+  });
+
+  it('keeps a binding without a classification legacy: replyComplete is absent', async () => {
+    const inv = sentInvocation();
+    await finalize(inv, 'bytes');
+    const verified = readVerified2907({ ...inv, marker: OBSERVATION_2907_MARKER });
+    expect(verified).not.toBeNull();
+    expect(verified).not.toHaveProperty('replyComplete');
+    expect(read2907(inv.profileKey, inv.invocationId).primary).not.toHaveProperty('reply_complete');
+  });
+
+  it('refuses a second publisher of identical bytes that disagrees on completeness', async () => {
+    const inv = sentInvocation();
+    await finalize(inv, 'same bytes', false);
+    await expect(finalize(inv, 'same bytes', true)).rejects.toThrow('observation_primary_binding_conflict');
+    expect(read2907(inv.profileKey, inv.invocationId).primary?.reply_complete).toBe(false);
+  });
+
+  it('converges when a second publisher agrees on completeness or does not state it', async () => {
+    const inv = sentInvocation();
+    await finalize(inv, 'same bytes', false);
+    expect((await finalize(inv, 'same bytes', false)).state).toBe('committed_ok');
+    expect((await finalize(inv, 'same bytes')).state).toBe('committed_ok');
   });
 });
