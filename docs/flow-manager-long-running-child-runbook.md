@@ -214,15 +214,10 @@ publication; the v1 record schemas and filenames are unchanged.
   alone is insufficient for `landed`;
 - `landed` — authoritative witness/owned-prompt evidence in the child
   `turn-result/v1`;
-- `delivered-incomplete` — the child result is `reply_incomplete` with a proven
-  Send: the reply reached the page but its last non-empty line is not the
-  pack-owned end line `OPKTURNEND<hex>` (the hex of the start marker) that every
-  owned prompt asks for. The output file holds the partial text. The one next step
-  is a continuation turn in the same chat (`--chat-url` from `conversation_locator`)
-  asking GPT to continue from its last complete line and end with the end line;
-  never a fresh chat and never a resend of the original prompt. A reply that
-  carries the end line is complete and is published with that line removed.
-  Envelopes of prompts sent before the end line existed are classified as before.
+- `delivered-incomplete` — `reply_incomplete` with a proven Send: the last
+  non-empty line of the reply is not the end line `OPKTURNEND<hex>` that every
+  owned prompt asks for. The output file keeps the partial text. The one next
+  step is a continuation turn in the same chat; never a fresh chat or a resend.
 
 Ambiguous post-send loss never authorizes blind re-send. A closed or
 unobservable original chat tab while child heartbeats are healthy is not
