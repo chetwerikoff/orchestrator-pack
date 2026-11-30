@@ -2,7 +2,6 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2907,
   "declared_paths": [
-    "docs/declarations/2907.pr-scope.json",
     "docs/flow-manager-long-running-child-runbook.md",
     "scripts/browser-gpt-page-probe.test.ts",
     "scripts/browser-gpt-page-probe.ts",
@@ -20,10 +19,10 @@
     "scripts/toolchain/chatgpt-browser-turn.test.ts"
   ],
   "denylist": [
-    ".orchestrator-pack/",
+    ".claude/skills/discuss-with-gpt/driver.mjs",
     "credentials/",
     "packages/core/",
-    "scripts/lib/github-review-reconciliation.js",
+    "scripts/lib/reviewer-contract-mapping.ts",
     "secrets/",
     "vendor/"
   ],
@@ -38,6 +37,8 @@
     "scripts/chatgpt-browser-turn/state-light-fresh-conversation.test.ts",
     "scripts/chatgpt-browser-turn/state-light-page-observation.test.ts",
     "scripts/chatgpt-browser-turn/state-light-send-delivery.test.ts",
+    "scripts/chatgpt-browser-turn/state-light-session.test.ts",
+    "scripts/chatgpt-browser-turn/state-light-session.ts",
     "scripts/chatgpt-browser-turn/state-light-turn-base.ts",
     "scripts/chatgpt-browser-turn/state-light-turn.test-fixtures.ts",
     "scripts/flow-manager-long-running-child.test.ts",
@@ -45,5 +46,5 @@
     "scripts/lib/execute-issue-manager-boundary.ts",
     "scripts/toolchain/chatgpt-browser-turn.test.ts"
   ],
-  "source_revision": "9a2fd89738a66cb8a54f2b3d623aa83f847b4b1a"
+  "source_revision": "2ac7b0e49977ce49ccc559892d056d36957281fd"
 }
