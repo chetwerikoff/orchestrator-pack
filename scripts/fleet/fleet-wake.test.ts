@@ -7412,30 +7412,35 @@ describe('Issue #2908: unverified manager still gets its own producer wake, and 
     expect(textsTo(done.calls, 'one')[0]).toContain('pack-review on ' + head + ' finished with state failure');
   });
 
-  it('AC3: an undeliverable unknown-producer alarm logs the refusal reason and the redacted joined park text', async () => {
+  it('AC3: an undeliverable unknown-producer alarm logs the refusal reason and the projected joined park text', async () => {
     const parkLogged = (line: string): string => JSON.parse(/park-text=("(?:[^"\\]|\\.)*")/u.exec(line)![1]!) as string;
-    const plain = 'PARKED on the moon ' + 'landing site '.repeat(20);
+    const logOf = (result: Awaited<ReturnType<typeof unverified>>) =>
+      result.logs.find((entry) => entry.includes('unknown parked producer'))!;
+    // Grammar words and #N survive; any other value is redacted; the cap is 160 characters.
+    const plain = 'PARKED on merged into main for #2902 landing site';
     const result = await unverified(plain);
-    const line = result.logs.find((entry) => entry.includes('unknown parked producer'))!;
-    expect(line).toContain('no exact coordinator for one');
-    expect(line).toContain('coordinator-refusal="selected project file has no OPK_RUN_ID"');
-    expect(parkLogged(line)).toBe(plain.trim().slice(0, 160));
+    expect(logOf(result)).toContain('no exact coordinator for one');
+    expect(logOf(result)).toContain('coordinator-refusal="selected project file has no OPK_RUN_ID"');
+    expect(parkLogged(logOf(result))).toBe('PARKED on merged into main for #2902 [redacted] [redacted]');
+    expect(parkLogged(logOf(await unverified('PARKED on ' + 'review '.repeat(40)))).length).toBe(160);
     expect(sendsTo(result.calls, 'one')).toHaveLength(0);
     // A park wrapped across rows logs the joined line, not its last row.
-    const wrapped = await unverified('work\n\nPARKED on the moon landing\nsite tonight\n');
-    expect(parkLogged(wrapped.logs.find((entry) => entry.includes('unknown parked producer'))!))
-      .toBe('PARKED on the moon landing site tonight');
-    // Credentials, paths, URLs and control bytes never reach the log.
-    const hostile = 'PARKED on unknown token=secret-123 /tmp/private/.env /home/operator/.ssh/id_ed25519 '
-      + 'https://user:hunter2@example.com/x ghp_AbCdEf0123456789AbCdEf0123456789AbCd \u001b[31m\u202e done';
-    const risky = await unverified(hostile);
-    const riskyLine = risky.logs.find((entry) => entry.includes('unknown parked producer'))!;
-    const text = parkLogged(riskyLine);
-    expect(text).toContain('PARKED on unknown');
-    expect(text).toContain('[redacted]');
-    for (const secret of ['secret-123', '/tmp/private', '/home/operator', '.ssh', 'id_ed25519', 'hunter2', 'ghp_', 'example.com']) {
-      expect(riskyLine).not.toContain(secret);
+    const wrapped = await unverified('work\n\nPARKED on merged into\nmain tonight\n');
+    expect(parkLogged(logOf(wrapped))).toBe('PARKED on merged into main [redacted]');
+    // No pane-derived value reaches the log: assignments, paths, URLs, standalone words,
+    // short codes and 40-hex strings, on the same row or on an earlier wrapped row.
+    const secrets = ['secret-123', '/tmp/private', '/home/operator', '.ssh', 'id_ed25519', 'hunter2', 'ghp_',
+      'example.com', 'example-secret', '482913', 'correcthorse', 'c0ffee'.repeat(6) + 'c0ff'];
+    for (const screen of [
+      'PARKED on unknown token=secret-123 /tmp/private/.env /home/operator/.ssh/id_ed25519 '
+        + 'https://user:hunter2@example.com/x ghp_AbCdEf0123456789AbCdEf0123456789AbCd \u001b[31m\u202e done',
+      'work\n\nPARKED on unknown password: example-secret\nwaiting for 482913 correcthorse ' + 'c0ffee'.repeat(6) + 'c0ff',
+    ]) {
+      const line = logOf(await unverified(screen));
+      const text = parkLogged(line);
+      expect(text).toContain('PARKED on [redacted]');
+      for (const secret of secrets) expect(line).not.toContain(secret);
+      expect(text).not.toMatch(/[\u001b\u0000-\u001f\u202e]/u);
     }
-    expect(text).not.toMatch(/[\u001b\u0000-\u001f\u202e]/u);
   });
 });

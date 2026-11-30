@@ -2207,15 +2207,21 @@ function safeParkExcerpt(observation: string): string {
   return ('PARKED on ' + label + (source.slice(consumed).trim() ? ' [redacted]' : '')).slice(0, 256);
 }
 
+// Fixed diagnostic vocabulary of park grammar; nothing else from a pane reaches the log.
+const LOG_PARK_VOCABULARY = new Set(['parked', 'on', 'ci', 'pr', 'pack-review', 'review', 'head', 'merge', 'merged',
+  'into', 'main', 'gpt', 'turn', 'turns', 'time', 'process', 'pid', 'startticks', 'terminal', 'incarnation', 'unit',
+  'smoke', 'run', 'resume', 'step', 'agent', 'orchestrator', 'answer', 'operator', 'gate', 'for', 'and', 'the', 'then']);
+
 /**
- * Park text for the undeliverable-alarm log: pane text only, cut to 160 characters after redaction.
- * Only plain words, `#N`, short numbers and 40-hex heads survive; every other token (assignments,
- * paths, URLs, mixed or long identifiers) becomes `[redacted]`, so credentials never reach the log.
+ * Park text for the undeliverable-alarm log: pane text only, cut to 160 characters after projection.
+ * Only fixed park-grammar words and `#N` survive; every other token (names, values, numbers, hex
+ * strings, assignments, paths, URLs) becomes `[redacted]`, so no pane-derived value reaches the log.
  */
 function logParkText(text: string): string {
-  const safe = /^(?:[A-Za-z]{1,24}(?:-[A-Za-z]{1,24}){0,3}|#[1-9]\d{0,9}|\d{1,6}|[0-9a-f]{40})$/u;
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/gu, ' ')
-    .split(/\s+/u).filter(Boolean).map((token) => safe.test(token) ? token : '[redacted]').join(' ').slice(0, 160);
+    .split(/\s+/u).filter(Boolean)
+    .map((token) => LOG_PARK_VOCABULARY.has(token.toLowerCase()) || /^#[1-9]\d{0,9}$/u.test(token) ? token : '[redacted]')
+    .join(' ').slice(0, 160);
 }
 
 /** Why the selected project file did not yield a coordinator, when that file is the cause. */

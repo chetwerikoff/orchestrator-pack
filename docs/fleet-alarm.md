@@ -140,8 +140,8 @@ your own producer" correction to the verified parking manager only), or
   `coordinator uncertainty alarm not delivered` log line adds
   `coordinator-refusal="<selected project file refusal>"` when that file is the
   cause, and `park-text="<joined park line, first 160 characters>"` for `unknown parked
-  producer`; only plain words, `#N`, short numbers and 40-hex heads are kept, every
-  other token (assignments, paths, URLs, identifiers) logs as `[redacted]`.
+  producer`; only fixed park-grammar words (`PARKED on`, `CI`, `PR`, `head`, `merged`, ...)
+  and `#N` are kept, every other token logs as `[redacted]`.
 - **Review run `prr-<id>`.** One selected-project run record supplies H0 =
   `targetSha`. `headSha` is normalized by the production record parser, and a
   legacy record without a raw `headSha` reads back as `targetSha`; equal
