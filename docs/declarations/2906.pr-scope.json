@@ -3,17 +3,15 @@
   "issue_number": 2906,
   "declared_paths": [
     "docs/declarations/2906.pr-scope.json",
-    "scripts/lib/pack-review-run-store.ts",
-    "scripts/pack-review-no-review-reconcile.test.ts",
-    "scripts/pack-review-no-review-reconcile.ts",
-    "scripts/pack-review-runner-gpt.test.ts",
     "scripts/pack-review-runner.test.ts",
     "scripts/pack-review-runner.ts"
   ],
   "denylist": [
-    "packages/core/**",
-    "scripts/fleet/**",
-    "vendor/**"
+    "credentials/",
+    "packages/core/",
+    "scripts/fleet/",
+    "secrets/",
+    "vendor/"
   ],
   "allowed_roots": [
     "docs/declarations/2906.pr-scope.json",
@@ -23,5 +21,6 @@
     "scripts/pack-review-runner-gpt.test.ts",
     "scripts/pack-review-runner.test.ts",
     "scripts/pack-review-runner.ts"
-  ]
+  ],
+  "source_revision": "21624920171d35481950337700dc1dd77cb9dfaf"
 }
