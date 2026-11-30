@@ -101,6 +101,7 @@ import {
 import {
   PACK_REVIEW_LOGICAL_CAPS,
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+  PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
   commitPackReviewTerminal,
   createNewPackReviewCycle,
   initializePackReviewAuthority,
@@ -420,6 +421,26 @@ describe('Issue #1826 reviewer-native replacement observation', () => {
     it('allows one retry of the lone missing-result slot after exact GitHub absence', async () => {
       const observed = await observeGptPackReviewAttempt(partialRun(), Date.parse('2026-08-30T00:20:00.000Z'), unobservable());
       expect(observed).toMatchObject({ state: 'replacement_eligible', replacementEligible: true, replacementEligibleSlotIds: ['slot-02'] });
+    });
+
+    it('Issue #2906: a lost slot with a readable observation and a gone target is retried once', async () => {
+      const now = Date.parse('2026-08-30T00:20:00.000Z');
+      for (const deps of [
+        { ...gptObservationDeps({ markerPresent: true, generating: false }), listTargets: (async () => []) as never },
+        { ...gptObservationDeps({ markerPresent: false, generating: false }) },
+      ]) {
+        expect(await observeGptPackReviewAttempt(partialRun(), now, deps)).toMatchObject({
+          state: 'replacement_eligible', replacementEligible: true, replacementEligibleSlotIds: ['slot-02'],
+        });
+      }
+    });
+
+    it('Issue #2906: a lost slot whose GitHub comment is present is hydrated, never retried', async () => {
+      const observed = await observeGptPackReviewAttempt(partialRun(), Date.parse('2026-08-30T00:20:00.000Z'), {
+        ...gptObservationDeps({ markerPresent: false, generating: false }),
+        resolveSourceComment: (async () => ({ kind: 'credentialed' as const })) as never,
+      });
+      expect(observed).toMatchObject({ state: 'reply_recovery_required', replacementEligible: false });
     });
 
     it('never retries a slot whose GitHub census is not exactly missing', async () => {
@@ -2775,7 +2796,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       });
       expect(refused.results).toContainEqual(expect.objectContaining({
         settled: false, reason: 'final_cap_review_binding_unverified',
-        nextAction: expect.stringContaining('audited review-cycle reset'),
+        nextAction: expect.stringContaining('open a new PR from the same head'),
       }));
       expect(f.statusWrites).not.toContain('success');
     });
@@ -4512,6 +4533,39 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(unbound).toContain('(5) merge with');
     expect(finalCapBoundReachedNextAction(2897, 'escalated_ambiguous')).toContain('notification state: escalated_ambiguous');
     expect(finalCapFindingsNextAction(2897, 'submitted')).not.toContain('notification state');
+  });
+
+  it('Issue #2906: no runner text names an audited review-cycle reset', () => {
+    const source = readFileSync(join(process.cwd(), 'scripts/pack-review-runner.ts'), 'utf8');
+    expect(source).not.toContain('review-cycle reset');
+  });
+
+  it('Issue #2906: unclaimed scoped reconcile of the PR 803 state names the PR-led command, and that command does not point back', async () => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    delete (f.input as { deltaClaimOwned?: unknown }).deltaClaimOwned;
+    const runsBefore = listPackReviewRuns(f.options).length;
+    const refused = await reconcileStalePackReviewRuns(f.input);
+    const row = refused.results.find((entry) => entry.headSha === f.g.h3);
+    expect(row, JSON.stringify(refused)).toMatchObject({
+      settled: false, reason: 'final_cap_delta_requires_claimed_pr_led_review',
+    });
+    const command = `OPK_PROJECT_ID=${f.options.projectId} npm run --silent pack-gpt-review -- --project ${f.options.projectId} --pr-number ${prNumber}`;
+    expect(String(row!.nextAction)).toContain(command);
+    expect(listPackReviewRuns(f.options)).toHaveLength(runsBefore);
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+    // Follow it once: the claimed PR-led runner takes the delta claim and runs the delta
+    // reviewer (the offline harness has no credentialed source comments, so delivery
+    // stops later; that later refusal must not send the caller back to the PR-led runner).
+    const { immediate: _immediate, ...startInput } = f.input;
+    const claimed = await startPackReview({
+      ...startInput, headSha: f.g.h3, claimMode: 'acquire',
+      fixtureRepoSlug: f.input.repoSlug, fixturePostReviewHeadSha: f.g.h3,
+      fixturePostReviewPrBody: `Closes #${issueNumber}`,
+      fixtureReviewStdout: JSON.stringify({ verdict: 'clean', findingCount: 0, findings: [] }),
+    } as never);
+    expect(JSON.stringify(claimed)).not.toContain('final_cap_delta_requires_claimed_pr_led_review');
+    expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta?.toSha === f.g.h3)).toHaveLength(1);
+    expect(String(claimed.nextAction ?? '')).not.toContain('pack-gpt-review');
   });
 
   it('PR 2852: a clean final-cap delta still admits the next ordinary delta on a new head', async () => {
@@ -9496,4 +9550,145 @@ describe('Issue #2835 pure base-merge safety proof', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+});
+
+describe('Issue #2906 lost GPT source slot reconcile route', () => {
+  const repository = 'chetwerikoff/orchestrator-pack';
+  const issueBody = '# Synthetic lost source slot';
+
+  async function lostSlotFixture(prNumber: number, mode: 'dead' | 'live' | 'present') {
+    const root = mkdtempSync(join(tmpdir(), 'pack-review-2906-lost-slot-'));
+    roots.push(root);
+    const storeRoot = join(root, 'store');
+    setupHarness(storeRoot);
+    process.env.PACK_REVIEWER = 'gpt';
+    process.env.PACK_REVIEW_BOUND_REVIEWER = 'gpt';
+    const options = { projectId: 'orchestrator-pack', storeRoot };
+    const authority = initializePackReviewAuthority({
+      prNumber, headSha: HEAD, tier: 'T2',
+      capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options: { storeRoot },
+    });
+    const round: PackReviewGptRoundRecord = {
+      schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T2', roundOrdinal: 1, cardinality: 2,
+      accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+      issueNumber: prNumber, boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(issueBody),
+      sourceSlots: [1, 2].map((ordinal) => ({
+        slotId: 'source-' + String(ordinal).padStart(2, '0'), ordinal, lifecycle: 'planned' as const,
+      })),
+    };
+    const run = createPackReviewRun({
+      ...options, prNumber, headSha: HEAD,
+      trustedPackRoot: process.cwd(), sourceRepoRoot: process.cwd(), canonicalRepository: repository,
+      reviewCycleId: authority.cycle!.cycleId, logicalRoundOrdinal: 1, logicalRoundCap: 1,
+      resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume', reviewRound: round,
+      accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+    }).run;
+    const comments: PackGptSourceGithubComment[] = [];
+    const transport: PackGptSourceCommentTransport = {
+      resolveActorLogin: async () => 'synthetic-gpt-reviewer',
+      listComments: async () => [...comments],
+      getComment: async (id) => {
+        const comment = comments.find((item) => item.id === id);
+        if (!comment) throw new Error('missing synthetic source comment');
+        return comment;
+      },
+    };
+    const publish = async (slotId: string, invocationId: string, commentId: number) => {
+      const identity: PackGptSourceIdentity = {
+        repository, prNumber, headSha: HEAD, runId: run.id, slotId, invocationId,
+      };
+      comments.push({
+        id: commentId, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+        url: 'https://github.com/' + repository + '/pull/' + prNumber + '#issuecomment-' + commentId,
+        issueUrl: 'https://api.github.com/repos/' + repository + '/issues/' + prNumber,
+        actorLogin: 'synthetic-gpt-reviewer', createdAt: '2026-10-14T00:00:00Z', updatedAt: '2026-10-14T00:00:00Z',
+      });
+      const witnessed = await resolvePackGptSourceComment({ identity, transport });
+      if (witnessed.kind !== 'credentialed') throw new Error('synthetic source was not credentialed');
+      return witnessed;
+    };
+    const inv1 = '29062906-2906-4290-8290-000000000001';
+    const inv2 = '29062906-2906-4290-8290-000000000002';
+    const first = await publish('source-01', inv1, 29060100);
+    if (mode === 'present') await publish('source-02', inv2, 29060101);
+    const sourceSlots = [
+      {
+        ...round.sourceSlots[0]!, lifecycle: 'terminal' as const, invocationId: inv1,
+        attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T00:00:00Z', terminalClass: 'complete_clean',
+        terminalResult: {
+          schema: 'turn-result/v1', state: 'ok', scope: 'none', cause: 'github_source_comment_credentialed',
+          invocation_id: inv1, send_count: 1, source_comment_authority: 'credentialed_github',
+          source_comment_receipt: first.receipt,
+        },
+        payload: first.payload,
+      },
+      {
+        ...round.sourceSlots[1]!, lifecycle: 'terminal' as const, invocationId: inv2,
+        attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T00:00:00Z',
+        terminalClass: 'possible_delivery/missing_result',
+        terminalResult: { kind: 'missing_terminal_result', noResend: true },
+        launchProfileKey: 'profile-01', launchCdpUrl: 'http://127.0.0.1:9222',
+      },
+    ];
+    updatePackReviewRun(run.id, {
+      status: 'reviewing', latestRunStatus: 'reviewing',
+      runnerPid: mode === 'live' ? process.pid : 2147483647,
+      reviewRound: { ...round, sourceSlots },
+    }, mode === 'live' ? options : { ...options, now: new Date('2000-01-01T00:00:00.000Z') });
+    const reconcile = () => reconcileStalePackReviewRuns({
+      ...options, sourceRepoRoot: process.cwd(), repoSlug: repository,
+      prNumber, immediate: true, fixtureCurrentPrHeadSha: HEAD,
+      fixtureGptSourceCommentTransport: transport,
+      fixtureGithubReviewTransport: {
+        resolveActorLogin: async () => 'synthetic-final-reviewer',
+        listReviews: async () => [],
+        postReview: async () => ({ id: 1, url: 'https://github.com/' + repository + '/pull/' + prNumber + '#pullrequestreview-1' }),
+        dismissReview: async () => {},
+      },
+      fixtureRequiredStatusReader: async () => 'pending',
+      fixtureRequiredStatusWriter: async () => {},
+      fixtureWorkerNotifier: async () => ({ state: 'delivered' as const, reason: 'fixture' }),
+      fixtureIssueTitle: '[T2] Synthetic lost source', fixtureIssueBody: issueBody, fixtureIssueNumber: prNumber,
+      fixtureChangedPaths: ['scripts/pack-review-runner.ts'],
+      fixtureBoundIssueSnapshotBytes: issueBody,
+      resolveRepositorySlug: async () => repository,
+    });
+    return { runId: run.id, options, transport, reconcile };
+  }
+
+  const command = (prNumber: number) =>
+    `OPK_PROJECT_ID=orchestrator-pack npm run --silent pack-gpt-review -- --project orchestrator-pack --pr-number ${prNumber}`;
+
+  it('a dead-owner lost source with no comment names the PR-led command, and the observer then admits exactly that slot once', async () => {
+    const f = await lostSlotFixture(290602, 'dead');
+    const result = await f.reconcile();
+    const row = result.results.find((entry) => entry.runId === f.runId);
+    expect(row, JSON.stringify(result)).toBeDefined();
+    expect(String(row!.nextAction)).toContain(command(290602));
+    expect(String(row!.nextAction)).toContain('source-02');
+    expect(String(row!.nextAction)).not.toContain('reconcile --source-repo-root');
+    // Follow it: the start path's observer admits that one slot for the single replacement.
+    const stored = getPackReviewRun(f.runId, f.options)!;
+    const observed = await observeGptPackReviewAttempt(stored, Date.parse('2026-10-14T01:00:00.000Z'), {
+      resolveSourceComment: (identity) => resolvePackGptSourceComment({ identity, transport: f.transport }),
+      readObservation: (() => { throw new Error('observation_gone'); }) as never,
+      listTargets: (async () => []) as never,
+    });
+    expect(observed).toMatchObject({ replacementEligible: true, replacementEligibleSlotIds: ['source-02'] });
+  });
+
+  it('a live owner keeps the observe-and-wait route and names no replacement command', async () => {
+    const f = await lostSlotFixture(290603, 'live');
+    const result = await f.reconcile();
+    const row = result.results.find((entry) => entry.runId === f.runId);
+    expect(String(row?.nextAction ?? '')).not.toContain('pack-gpt-review');
+  });
+
+  it('a present source comment is hydrated and settles without a replacement command', async () => {
+    const f = await lostSlotFixture(290604, 'present');
+    const result = await f.reconcile();
+    const row = result.results.find((entry) => entry.runId === f.runId);
+    expect(row, JSON.stringify(result)).toMatchObject({ recovered: true });
+    expect(String(row?.nextAction ?? '')).not.toContain('pack-gpt-review');
+  });
 });
