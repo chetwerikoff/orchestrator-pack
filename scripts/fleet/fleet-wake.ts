@@ -1062,7 +1062,7 @@ export function parseNamedParkedProducer(wait: string): NamedProducer | undefine
   if (match) return { kind: 'ci', label: 'CI-PR-' + match[1], number: Number(match[1]), sha: match[2] };
   match = /^PARKED on CI on ([0-9a-f]{7,40})$/u.exec(source);
   if (match) return { kind: 'ci', label: 'CI-' + match[1], sha: match[1] };
-  match = /^PARKED on (?:merge-([1-9]\d*)|PR #([1-9]\d*) merged|#([1-9]\d*) merged(?: into main)?)$/u.exec(source);
+  match = /^PARKED on (?:merge-([1-9]\d*)|PR #([1-9]\d*) merged|#([1-9]\d*) merged(?: into (?:[A-Za-z0-9][A-Za-z0-9_.-]* )?main)?)$/u.exec(source);
   if (match) {
     const number = Number(match[1] ?? match[2] ?? match[3]);
     return { kind: 'merge', label: 'merge-PR-' + number, number };
@@ -1666,7 +1666,15 @@ type ParkDecision =
   | { readonly kind: 'pending' }
   | { readonly kind: 'wake'; readonly match: ProducerResolution; readonly manager?: ParkingManager; readonly recheck?: () => boolean }
   | { readonly kind: 'correct'; readonly eventId: string; readonly text: string; readonly manager: ParkingManager; readonly recheck?: () => boolean }
-  | { readonly kind: 'unverified'; readonly reason: string };
+  | { readonly kind: 'unverified'; readonly reason: string;
+    /** Finished own-head producer fact for an unverified manager: one advisory pane wake, no Task authority. */
+    readonly advisory?: AdvisoryProducer };
+
+/** Producer fact an unverified parking manager still gets told about, once per (pane incarnation, head, producer). */
+interface AdvisoryProducer {
+  readonly eventId: string;
+  readonly text: string;
+}
 
 const PENDING: ParkDecision = { kind: 'pending' };
 
@@ -1725,8 +1733,51 @@ function decidePullPark(
   return atHead(pull, manager!);
 }
 
-// Named, exact events alone can authorize a direct re-check; no substring or filename fallback.
+/**
+ * An unverified parking manager cannot get a Task-bound wake, but its own parked PR head still
+ * finishing is a plain public fact: report it once, in advisory wording that grants no authority.
+ */
+function advisoryForUnverifiedPark(
+  producer: NamedProducer,
+  pane: FleetPaneObservation,
+  options: FleetAlarmTickOptions,
+): AdvisoryProducer | undefined {
+  const repo = namedRepository(options.config);
+  const sha = producer.sha;
+  if (!repo || !sha || !pane.incarnationId || (producer.kind !== 'ci' && producer.kind !== 'pack-review')) return undefined;
+  const subject = producer.number ? ' for PR #' + producer.number : '';
+  const tail = ' - re-check only if you own this PR; no new Task authority';
+  if (producer.kind === 'ci') {
+    const completed = (options.checkRunsFinishedAt ?? checkRunsFinishedAt)(repo, sha);
+    return completed !== undefined && Number.isFinite(completed)
+      ? { eventId: 'advisory-ci:' + pane.incarnationId + ':' + sha,
+        text: 'Advisory: CI on ' + sha + ' finished' + subject + tail } : undefined;
+  }
+  const stage = (options.readPackReviewStage ?? readPackReviewStatus)(repo, sha);
+  return stage && (stage.state === 'success' || stage.state === 'failure')
+    ? { eventId: 'advisory-pack-review:' + pane.incarnationId + ':' + sha,
+      text: 'Advisory: pack-review on ' + sha + ' finished with state ' + stage.state + subject + tail } : undefined;
+}
+
 function decideNamedPark(
+  producer: NamedProducer,
+  pane: FleetPaneObservation,
+  manager: ParkingManager | undefined,
+  envelopes: readonly TerminalEnvelopeEvent[],
+  terminals: readonly FleetTerminal[],
+  options: FleetAlarmTickOptions,
+  log: (line: string) => void,
+  now: number,
+): ParkDecision {
+  const decision = decideNamedParkCore(producer, pane, manager, envelopes, terminals, options, log, now);
+  // Only an unbound pane: a verified manager already has its own wake routes for this PR.
+  if (manager || decision.kind !== 'unverified' || (producer.kind !== 'ci' && producer.kind !== 'pack-review')) return decision;
+  const advisory = advisoryForUnverifiedPark(producer, pane, options);
+  return advisory ? { ...decision, advisory } : decision;
+}
+
+// Named, exact events alone can authorize a direct re-check; no substring or filename fallback.
+function decideNamedParkCore(
   producer: NamedProducer,
   pane: FleetPaneObservation,
   manager: ParkingManager | undefined,
@@ -2156,6 +2207,19 @@ function safeParkExcerpt(observation: string): string {
   return ('PARKED on ' + label + (source.slice(consumed).trim() ? ' [redacted]' : '')).slice(0, 256);
 }
 
+/** Pane text only: control bytes become spaces and the first 160 characters are kept. */
+function logParkText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, ' ').trim().slice(0, 160);
+}
+
+/** Why the selected project file did not yield a coordinator, when that file is the cause. */
+function coordinatorRefusalReason(config: FleetWakeConfig): string | undefined {
+  if (!config.coordinatorPinFile) return undefined;
+  const selection = readSelectedProjectFile(config.coordinatorPinFile);
+  if (!selection.ok) return selection.reason;
+  return selection.handle ? undefined : 'selected project file has no ORCH_HANDLE';
+}
+
 async function alarmParkUncertainty(
   reason: string,
   pane: FleetPaneObservation,
@@ -2174,7 +2238,10 @@ async function alarmParkUncertainty(
   try { coordinator = resolveCoordinatorPane(listFleetTerminals(executor), options.config, executor); }
   catch { /* Unknown coordinator is non-delivery. */ }
   if (!coordinator || coordinator.status?.toLowerCase() === 'exited') {
-    log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason);
+    const refusal = coordinator ? undefined : coordinatorRefusalReason(options.config);
+    log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason
+      + (refusal ? ' coordinator-refusal=' + JSON.stringify(refusal) : '')
+      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(excerpt)) : ''));
     return;
   }
   const legacyDigest = createHash('sha256').update(JSON.stringify([
@@ -2405,6 +2472,22 @@ async function wakeNamedParkedProducers(
     if (decision.kind === 'unverified') {
       await alarmParkUncertainty(decision.reason, pane, pane.wait, epoch, options, store,
         executor, sleepMs, log, counts, stillParkedOwner, episodeIdentity);
+    }
+    if (decision.kind === 'unverified' && decision.advisory) {
+      // The coordinator alarm above is independent; a missing coordinator never silences the manager's own wake.
+      const advisoryKey = 'event:' + pane.handle + ':' + decision.advisory.eventId;
+      if (!store.hasParkedWakeEvent(advisoryKey)) {
+        const advisorySelected = (): boolean => {
+          try { return parkedOwner(true) && freshSendSafePane(pane, listFleetTerminals(executor), options, executor, store); }
+          catch { return false; }
+        };
+        if (await sendMarkedUnitMessage(store, advisoryKey, pane, decision.advisory.text,
+          executor, sleepMs, log, counts, advisorySelected, decision.advisory.eventId)) {
+          if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
+          store.clearPaneWait?.(pane.handle);
+          continue;
+        }
+      }
     }
     if (!producer) {
       // Coordinator-answer has an independent, already-marked coordinator route.

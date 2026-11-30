@@ -126,6 +126,20 @@ your own producer" correction to the verified parking manager only), or
   pack-review #N` cannot invent a historic H0 or inherit a current-head
   result. A verified parking manager gets one request to re-park as
   `CI PR #N head <sha40>` or `pack-review PR #N head <sha40>`.
+- **Unverified manager (Issue #2908).** A pane that parks on `CI on <sha>`,
+  `CI PR #N head <sha40>` or `pack-review PR #N head <sha40>` while no live
+  exact Task/Dispatch binds it still gets one advisory pane wake when every
+  check-run on that head completes or the pack-review status is final: `Advisory:
+  CI on <sha> finished for PR #N - re-check only if you own this PR; no new Task
+  authority`. The event id is distinct (`advisory-ci:` / `advisory-pack-review:`
+  plus pane incarnation and head), so it sends once per (incarnation, head,
+  producer), and it does not depend on a resolvable coordinator. A verified
+  manager keeps its own wake and the foreign-PR correction. A park line wrapped
+  across pane rows is joined before parsing, rejoining a 40-hex head split by
+  the wrap. When the coordinator alarm cannot be delivered, the
+  `coordinator uncertainty alarm not delivered` log line adds
+  `coordinator-refusal="<selected project file refusal>"` when that file is the
+  cause, and `park-text="<first 160 characters>"` for `unknown parked producer`.
 - **Review run `prr-<id>`.** One selected-project run record supplies H0 =
   `targetSha`. `headSha` is normalized by the production record parser, and a
   legacy record without a raw `headSha` reads back as `targetSha`; equal
