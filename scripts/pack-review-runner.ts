@@ -363,6 +363,8 @@ interface DirectCliStartInput extends StartInput {
 }
 
 export interface ReconcileStalePackReviewRunsInput {
+  /** Offline seam: the per-slot observation used before advertising a lost-source replacement. */
+  fixtureGptAttemptObserver?: StartInput['fixtureGptAttemptObserver'];
   repoSlug: string;
   sourceRepoRoot: string;
   projectId?: string;
@@ -4412,6 +4414,11 @@ async function proveRateLimitOriginalZeroSend(input: {
     && provenFirstAttemptZeroSendCensus(current, verifiedMissing));
 }
 
+function packGptReviewCommand(projectId: string, prNumber: number): string {
+  return 'OPK_PROJECT_ID=' + projectId + ' npm run --silent pack-gpt-review -- --project ' + projectId
+    + ' --pr-number ' + prNumber;
+}
+
 function rateLimitFreshReviewNextAction(run: PackReviewRunRecord, projectId: string, retryMissing = false): string {
   const command = 'OPK_PROJECT_ID=' + projectId
     + ' npm run --silent pack-gpt-review -- --project ' + projectId
@@ -4762,6 +4769,41 @@ async function recoverStaleGptSourceComments(options: {
       ? new Date(heartbeatMs + packReviewRunStaleMinutes() * 60_000).toISOString() : 'unknown';
     const ownerTerminal = ['failed', 'timed_out', 'cancelled'].includes(persisted.status);
     const ownerStale = ownerTerminal || isPackReviewRunStale(options.run);
+    // Advertise the single replacement only when the start path would admit it:
+    // the runner PID is dead past grace (the start-side incumbentOwnerDead test)
+    // and the per-slot observer finds the original source gone. A generating or
+    // replied original names the observe/recover route, never a command that
+    // start would refuse back to reconcile.
+    let retryAdvice: string | undefined;
+    const retrySlotId = ownerStale ? gptMissingResultRetrySlotId(persisted) : undefined;
+    if (retrySlotId) {
+      const ownerDead = isPackReviewRunStale({ ...persisted, status: 'reviewing' })
+        || isPackReviewRunStale({ ...options.run, status: 'reviewing' });
+      let observed: PackReviewGptAttemptObservation | null = null;
+      if (ownerDead) {
+        const observerTransport = options.input.fixtureGptSourceCommentTransport
+          ?? createPackGptSourceCommentTransport({
+            repoRoot: options.input.sourceRepoRoot, repoSlug: options.repoSlug,
+            prNumber: options.run.prNumber,
+          });
+        try {
+          observed = options.input.fixtureGptAttemptObserver
+            ? await options.input.fixtureGptAttemptObserver(persisted)
+            : await observeGptPackReviewAttempt(persisted, Date.now(), {
+              resolveSourceComment: (identity) => resolvePackGptSourceComment({
+                identity, transport: observerTransport,
+              }),
+            });
+        } catch { observed = null; }
+      }
+      const eligible = observed?.replacementEligible === true
+        && (observed.replacementEligibleSlotIds ?? [observed.slotId]).includes(retrySlotId);
+      retryAdvice = eligible
+        ? `source ${retrySlotId} has no GitHub comment, its owner is dead and its original target is gone; run the PR-led runner once, which spends the single replacement invocation for that source only: ${packGptReviewCommand(options.projectId, options.run.prNumber)}`
+        : ownerDead
+        ? `source ${retrySlotId} has no GitHub comment but its original conversation is ${observed?.state ?? 'unobservable'}; observe or publish the original source for ${retrySlotId}, then rerun scoped reconcile; do not resend and do not run the PR-led runner for it`
+        : undefined;
+    }
     return {
       recovered: false,
       reason,
@@ -4773,7 +4815,8 @@ async function recoverStaleGptSourceComments(options: {
         ? `observe the original run ${persisted.id} and let its live or unproven owner finish; graceEndsAtUtc=${graceEndsAtUtc}; rerun scoped reconcile when the source publishes or the owner is stale; do not resend sources`
         : degradedEligible && !graceExpired
         ? 'rerun scoped reconcile after the shared grace threshold or when the missing source publishes'
-        : `reconcile or retry the missing source work (${unresolved.join(', ') || 'missing source comment'})`,
+        : retryAdvice
+        ?? `reconcile or retry the missing source work (${unresolved.join(', ') || 'missing source comment'})`,
     };
   }
 
@@ -7468,7 +7511,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
   // At the findings cap, review completion and required success use the old
   // preflight body snapshot, not a revision tag or an amended current Issue.
   let verifiedFinalIssue: { issueNumber: number; digest: string } | undefined;
-  let bindingNextAction = 'restore the original exact terminal, Issue snapshot and Issue body named in detail, then rerun scoped reconcile; if that evidence cannot be restored, the architect decides an audited review-cycle reset (final-cap success is never published without it)';
+  let bindingNextAction = 'restore the original exact terminal, Issue snapshot and Issue body named in detail, then rerun scoped reconcile; if that evidence cannot be restored, open a new PR from the same head; it starts a fresh review cycle (final-cap success is never published without the original evidence)';
   let verifiedScopeCorrection = false;
   let sameHeadPublicationDigest: string | undefined;
   if (logicalAccounting && (authority.cycle.frozenTier !== 'T1' || sourceBoundT1)
@@ -7778,7 +7821,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
     } catch (error) {
       return { prNumber, headSha: currentHead, finalCapSettlement: true, settled: false,
         reason: 'final_cap_review_binding_unverified', detail: describeError(error),
-        nextAction: 'restore original credentialed sources, native delivery and terminal REVIEW plus current-head CI named in detail, then rerun scoped reconcile without another round; if the original evidence cannot be restored, the architect decides an audited review-cycle reset' };
+        nextAction: 'restore original credentialed sources, native delivery and terminal REVIEW plus current-head CI named in detail, then rerun scoped reconcile without another round; if the original evidence cannot be restored, open a new PR from the same head; it starts a fresh review cycle' };
     }
   }
 
@@ -8122,7 +8165,13 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
             ? finalCapBoundReachedNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'findings'
             ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state)
-            : 'reconcile the existing exact-head delta run/source census or use the PR-led claimed runner; never resend uncertain output',
+            : deltaOutcome.reason === 'final_cap_delta_requires_claimed_pr_led_review'
+            ? 'scoped reconcile holds no review claim for the final-cap delta on this head; run the PR-led claimed runner once: '
+              + packGptReviewCommand(options.projectId, prNumber)
+              + ' (it claims the head, then runs or reuses the delta; never resend uncertain output)'
+            : input.deltaClaimOwned?.()
+            ? 'reconcile the existing exact-head delta run/source census with scoped reconcile; the PR-led claim is already held, so do not rerun the PR-led runner; never resend uncertain output'
+            : 'reconcile the existing exact-head delta run/source census, or run the PR-led claimed runner once: ' + packGptReviewCommand(options.projectId, prNumber) + '; never resend uncertain output',
         };
       }
       if (deltaOutcome.zeroCall && finalCapCurrentHeadCiGreen === false) {

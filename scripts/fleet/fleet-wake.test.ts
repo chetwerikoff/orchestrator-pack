@@ -7313,3 +7313,134 @@ describe('Issue #2896 STOPPED projection: lost own PARKED-on-process wait', () =
     }
   });
 });
+
+describe('Issue #2908: unverified manager still gets its own producer wake, and refusals say why', () => {
+  const head = '9c'.repeat(20);
+  const repository = 'test/project';
+  const pinDir = mkdtempSync(join(tmpdir(), 'fleet-wake-2908-'));
+  const pinWithoutRun = join(pinDir, 'project.env');
+  writeFileSync(pinWithoutRun, 'ORCH_HANDLE=coord\n');
+  const textsTo = (calls: readonly string[][], handle: string) => sendsTo(calls, handle)
+    .filter((row) => row.includes('--text')).map((row) => row[row.indexOf('--text') + 1]!);
+  // No assignment row: the parking manager Task/Dispatch cannot be verified.
+  const unverified = (screen: string, extra: Partial<Parameters<typeof tick>[0]> = {}) => tick({
+    config: config({ selectedRepository: repository, coordinatorPinFile: pinWithoutRun }),
+    terminals: [terminals[0]!, terminals[1]!], screens: { coord: 'idle', one: screen },
+    extra: { readCurrentAssignments: () => [] }, ...extra,
+  });
+
+  it('AC4: PR 789 sequence - unverified manager, unresolvable coordinator, CI completes - wakes the pane once', async () => {
+    const store = new MemoryWakeStore();
+    const wait = 'PARKED on CI PR #789 head ' + head;
+    const pending = await unverified(wait, { store, checkRunsFinishedAt: () => undefined });
+    expect(sendsTo(pending.calls, 'one')).toHaveLength(0);
+    const done = await unverified(wait, { store, checkRunsFinishedAt: () => 1_000 });
+    expect(textsTo(done.calls, 'one')).toEqual([
+      'Advisory: CI on ' + head + ' finished for PR #789 - re-check only if you own this PR; no new Task authority']);
+    expect(done.logs.join('\n')).toContain('no exact coordinator for one reason=parking manager Task/Dispatch unverified');
+    expect(done.logs.join('\n')).toContain('coordinator-refusal="selected project file has no OPK_RUN_ID"');
+    const again = await unverified(wait, { store, checkRunsFinishedAt: () => 1_000 });
+    expect(sendsTo(again.calls, 'one')).toHaveLength(0);
+    // A re-run of the checks on the same head is the same (incarnation, head, producer): still once.
+    const rerun = await unverified(wait, { store, checkRunsFinishedAt: () => 2_000 });
+    expect(sendsTo(rerun.calls, 'one')).toHaveLength(0);
+  });
+
+  it.each([
+    ['PARKED on CI on ' + head, 'Advisory: CI on ' + head + ' finished - re-check only'],
+    ['PARKED on pack-review PR #789 head ' + head,
+      'Advisory: pack-review on ' + head + ' finished with state success for PR #789 - re-check only'],
+  ])('AC1: %s wakes an unverified manager when its producer is final', async (wait, prefix) => {
+    const open = await unverified(wait, { checkRunsFinishedAt: () => undefined,
+      readPackReviewStage: () => ({ state: 'pending', description: 'running' }) });
+    expect(sendsTo(open.calls, 'one')).toHaveLength(0);
+    const final = await unverified(wait, { checkRunsFinishedAt: () => 5,
+      readPackReviewStage: () => ({ state: 'success', description: 'done' }) });
+    const text = textsTo(final.calls, 'one');
+    expect(text).toHaveLength(1);
+    expect(text[0]).toContain(prefix);
+    expect(text[0]).toContain('no new Task authority');
+  });
+
+  it('AC1: a verified manager keeps today\'s wake and a foreign PR keeps today\'s correction', async () => {
+    const owner = { ...terminals[1]!, branch: 'refs/heads/own' };
+    const owned = parkFixture([{ pane: owner, issue: 42 }], repository);
+    const rows = [terminals[0]!, owner];
+    const run = (pull: ReturnType<typeof closingPull>) => {
+      const screens = { coord: 'idle', one: 'PARKED on CI PR #42 head ' + head };
+      return tick({ config: config({ selectedRepository: repository }), terminals: rows, screens,
+        executor: owned.executor(fakeOrca(screens, [], rows)), extra: owned.options,
+        readNamedPull: () => pull, checkRunsFinishedAt: () => 17 });
+    };
+    const own = await run(closingPull(42, 42, head));
+    expect(textsTo(own.calls, 'one')).toEqual([expect.stringContaining('ended state checks-completed')]);
+    expect(textsTo(own.calls, 'one')[0]).not.toContain('Advisory');
+    const foreign = await run(closingPull(42, 43, head));
+    expect(textsTo(foreign.calls, 'one')).toEqual([expect.stringContaining('is not your own producer')]);
+  });
+
+  it('AC2: a PARKED line wrapped across pane rows joins before parsing', async () => {
+    const wrapped = (screen: string) => runFleetSweep({
+      primary, terminals: [terminals[1]!], store: { hasPollingMark: () => false, setPollingMark: () => {}, clearPollingMark: () => {} },
+      executor: fakeOrca({ one: screen }, [], [terminals[1]!]),
+    })[0]!.wait;
+    const merge = wrapped('work\n\nPARKED on #2902 merged into orchestrator-pack main; resume step:\nmerge agent adopts\n')!;
+    expect(merge).toBe('PARKED on #2902 merged into orchestrator-pack main; resume step: merge agent adopts');
+    // The parser sees the actual joined sweep wait, not a shortened literal.
+    expect(parseNamedParkedProducer(merge)).toMatchObject({ kind: 'merge', number: 2902 });
+    expect(parseNamedParkedProducer('PARKED on #2902 merged into orchestrator-pack main.')).toBeUndefined();
+    // A verified manager whose own PR merged gets the named merge wake from the wrapped park.
+    const owner = { ...terminals[1]!, branch: 'refs/heads/own' };
+    const owned = parkFixture([{ pane: owner, issue: 2902 }], repository);
+    const rows = [terminals[0]!, owner];
+    const screens = { coord: 'idle', one: 'work\n\nPARKED on #2902 merged into orchestrator-pack main; resume step:\nmerge agent adopts\n' };
+    const merged = await tick({ config: config({ selectedRepository: repository }), terminals: rows, screens,
+      executor: owned.executor(fakeOrca(screens, [], rows)), extra: owned.options,
+      readNamedPull: () => closingPull(2902, 2902, head, 'closed', true) });
+    expect(textsTo(merged.calls, 'one')).toEqual([expect.stringContaining('ended state merged')]);
+    for (const screen of [
+      'work\n\nPARKED on CI PR #789 head\n' + head + '\n',
+      'work\n\nPARKED on CI PR #789 head ' + head.slice(0, 17) + '\n' + head.slice(17) + '\n',
+    ]) {
+      const wait = wrapped(screen);
+      expect(wait).toBe('PARKED on CI PR #789 head ' + head);
+      expect(parseNamedParkedProducer(wait!)).toMatchObject({ kind: 'ci', number: 789, sha: head });
+    }
+    // A wrapped park wakes the pane like an unwrapped one.
+    const done = await unverified('work\n\nPARKED on pack-review PR #789 head ' + head.slice(0, 9) + '\n' + head.slice(9) + '\n',
+      { readPackReviewStage: () => ({ state: 'failure', description: 'x' }) });
+    expect(textsTo(done.calls, 'one')[0]).toContain('pack-review on ' + head + ' finished with state failure');
+  });
+
+  it('AC3: an undeliverable unknown-producer alarm logs the refusal reason and the projected joined park text', async () => {
+    const parkLogged = (line: string): string => JSON.parse(/park-text=("(?:[^"\\]|\\.)*")/u.exec(line)![1]!) as string;
+    const logOf = (result: Awaited<ReturnType<typeof unverified>>) =>
+      result.logs.find((entry) => entry.includes('unknown parked producer'))!;
+    // Grammar words and #N survive; any other value is redacted; the cap is 160 characters.
+    const plain = 'PARKED on merged into main for #2902 landing site';
+    const result = await unverified(plain);
+    expect(logOf(result)).toContain('no exact coordinator for one');
+    expect(logOf(result)).toContain('coordinator-refusal="selected project file has no OPK_RUN_ID"');
+    expect(parkLogged(logOf(result))).toBe('PARKED on merged into main for #2902 [redacted] [redacted]');
+    expect(parkLogged(logOf(await unverified('PARKED on ' + 'review '.repeat(40)))).length).toBe(160);
+    expect(sendsTo(result.calls, 'one')).toHaveLength(0);
+    // A park wrapped across rows logs the joined line, not its last row.
+    const wrapped = await unverified('work\n\nPARKED on merged into\nmain tonight\n');
+    expect(parkLogged(logOf(wrapped))).toBe('PARKED on merged into main [redacted]');
+    // No pane-derived value reaches the log: assignments, paths, URLs, standalone words,
+    // short codes and 40-hex strings, on the same row or on an earlier wrapped row.
+    const secrets = ['secret-123', '/tmp/private', '/home/operator', '.ssh', 'id_ed25519', 'hunter2', 'ghp_',
+      'example.com', 'example-secret', '482913', 'correcthorse', 'c0ffee'.repeat(6) + 'c0ff'];
+    for (const screen of [
+      'PARKED on unknown token=secret-123 /tmp/private/.env /home/operator/.ssh/id_ed25519 '
+        + 'https://user:hunter2@example.com/x ghp_AbCdEf0123456789AbCdEf0123456789AbCd \u001b[31m\u202e done',
+      'work\n\nPARKED on unknown password: example-secret\nwaiting for 482913 correcthorse ' + 'c0ffee'.repeat(6) + 'c0ff',
+    ]) {
+      const line = logOf(await unverified(screen));
+      const text = parkLogged(line);
+      expect(text).toContain('PARKED on [redacted]');
+      for (const secret of secrets) expect(line).not.toContain(secret);
+      expect(text).not.toMatch(/[\u001b\u0000-\u001f\u202e]/u);
+    }
+  });
+});
