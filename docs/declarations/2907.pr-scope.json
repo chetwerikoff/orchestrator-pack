@@ -53,5 +53,5 @@
     "scripts/lib/execute-issue-manager-boundary.ts",
     "scripts/toolchain/chatgpt-browser-turn.test.ts"
   ],
-  "source_revision": "b60af1bf73339402275b53c12fb2c20bcf0c2d20"
+  "source_revision": "eb6735c4fba6022cc44b66f3649d751295f9126f"
 }
