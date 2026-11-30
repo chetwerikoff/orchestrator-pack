@@ -32,12 +32,14 @@ import {
 import {
   generateOwnedPromptMarker,
   isOwnedPromptMarker,
+  ownedPromptEndLine,
   wrapOwnedPromptPayload,
 } from './owned-prompt-marker.ts';
 import {
   collectionLocator,
   messageLocator,
   proseMirrorEditorSurface,
+  renderedAssistantText,
   scalarLocator,
   TEST_OWNED_MARKER,
   type StateLightTestMessage,
@@ -288,8 +290,10 @@ describe('marker ownership classification', () => {
     const result = await runCollapsedDuplicateFixture();
     expect(result.payload.length).toBeGreaterThan(18_000);
     expect(result.userTexts).toHaveLength(2);
-    expect(result.userTexts[0]?.slice(result.userTexts[0].indexOf('\n\n') + 2))
-      .toBe(result.userTexts[1]?.slice(result.userTexts[1].indexOf('\n\n') + 2));
+    // The payload body is byte-identical; only the per-marker end instruction differs.
+    const body = (text: string | undefined) => text?.slice(text.indexOf('\n\n') + 2)
+      .replace(/\n\nEnd your reply with a last line .*$/su, '');
+    expect(body(result.userTexts[0])).toBe(body(result.userTexts[1]));
     expect(result.markerHeads).toEqual([`OPKTURNV1${'22'.repeat(16)}`, marker]);
     expect(result.collapsedShapes).toEqual([
       { collapsed: true, showMore: true },
@@ -324,8 +328,8 @@ describe('owned marker primitive', () => {
     expect(first).not.toBe(second);
     expect(isOwnedPromptMarker(first)).toBe(true);
     expect(isOwnedPromptMarker(second)).toBe(true);
-    expect(wrapOwnedPromptPayload(first, payload).endsWith(`\n\n${payload}`)).toBe(true);
-    expect(wrapOwnedPromptPayload(second, payload).endsWith(`\n\n${payload}`)).toBe(true);
+    expect(wrapOwnedPromptPayload(first, payload)).toContain(`\n\n${payload}\n\n`);
+    expect(wrapOwnedPromptPayload(second, payload)).toContain(`\n\n${payload}\n\n`);
     expect(source).toHaveBeenCalledTimes(2);
     expect(source).toHaveBeenNthCalledWith(1, 16);
     expect(source).toHaveBeenNthCalledWith(2, 16);
@@ -335,7 +339,8 @@ describe('owned marker primitive', () => {
     const payload = '# table\n\n| a | b |\n|---|---|\n| 1 | 2 |';
     const wrapped = wrapOwnedPromptPayload(marker, payload);
 
-    expect(wrapped).toBe(`${marker}\n\n${payload}`);
+    expect(wrapped.startsWith(`${marker}\n\n${payload}\n\n`)).toBe(true);
+    expect(wrapped.endsWith(`${ownedPromptEndLine(marker)} and nothing else.`)).toBe(true);
   });
 });
 
@@ -2243,7 +2248,7 @@ describe('Issue #2457 unproven terminal locator', () => {
               return Object.assign(fixture.collectionLocator(messages), {
                 evaluateAll: vi.fn(async () => ({
                   rows: messages.map((message, domIndex) => ({
-                    role: message.role, text: message.text, key: `historical-user-2457-${domIndex}`,
+                    role: message.role, text: renderedAssistantText(message), key: `historical-user-2457-${domIndex}`,
                     domIndex, complete: true,
                     completionReady: Boolean('finalActionInTurnContainer' in message && message.finalActionInTurnContainer),
                     continuationVisible: false,

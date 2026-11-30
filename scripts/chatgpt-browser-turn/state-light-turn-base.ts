@@ -50,6 +50,8 @@ import {
   isOwnedPromptMarker,
   generateOwnedPromptMarker,
   ownedPromptMarkerMatches,
+  classifyOwnedReplyEnd,
+  replyIncompleteNextAction,
   wrapOwnedPromptPayload,
 } from './owned-prompt-marker.ts';
 import {
@@ -3531,6 +3533,12 @@ function lastTurnCompleted(observed: PageObservationResult): boolean {
 
 /** Fail closed when the existing Continue generating control is visible or unreadable.
  * This is an observational guard, never an instruction to click the control. */
+/** #2907: the primary holds the reply without the pack-owned end line; a page reply that ends with it compares equal. */
+function publishedReplyText(pageText: string, marker: string): string {
+  const end = classifyOwnedReplyEnd(pageText, marker);
+  return end.complete ? end.text : pageText;
+}
+
 /** Compare only a fresh complete attributed own reply with the exact committed
  * bytes. It detects a completed foreign replacement even when Stop is gone;
  * identical-text historical interaction has no current observable witness. */
@@ -3543,7 +3551,7 @@ async function currentHarvestedAssistantMatchesCommitted(
     const window = resolveOwnedReplyWindow(observed.messages, 0, marker);
     const assistants = window.replyWindow.filter((row) => row.role === 'assistant');
     return !window.uncertainCause && assistants.length === 1
-      && assistants[0]!.text === readFileSync(target, 'utf8');
+      && publishedReplyText(assistants[0]!.text, marker) === readFileSync(target, 'utf8');
   } catch {
     return false;
   }
@@ -3559,7 +3567,7 @@ async function currentUnrenderedOwnAssistantMatchesCommitted(
     if (observed.transcriptIncomplete || observed.snapshot?.complete !== true) return false;
     const assistants = observed.messages.filter((row) => row.role === 'assistant');
     return observed.messages.every((row) => row.role !== 'user') && assistants.length === 1
-      && assistants[0]!.text === readFileSync(target, 'utf8');
+      && publishedReplyText(assistants[0]!.text, marker) === readFileSync(target, 'utf8');
   } catch {
     return false;
   }
@@ -7316,11 +7324,15 @@ async function runTurnCore(
     // `conversationId` is the URL the ownership guard verified before this
     // await; the Page URL is not re-read after publication.
     const publishObservedCompletion = async (
-      reply: string,
+      observedReply: string,
       owned: ObservedCompletionOwnership,
     ): Promise<TurnRunOutcome> => {
+      let reply = observedReply;
       const committed = verifiedExternalPrimary();
       if (committed) return committed;
+      // #2907: every owned prompt asks for the end line; a reply without it was cut short.
+      const replyEnd = classifyOwnedReplyEnd(reply, marker);
+      reply = replyEnd.text;
       const publication = await finalizeStateLightPrimaryPublication({
         profileKey,
         invocationId,
@@ -7352,9 +7364,11 @@ async function runTurnCore(
         ...(ownershipForfeited ? { ownershipForfeited: true } : {}),
         result: {
           ...compactResult(
-            'ok', 'none', 'completed_page_only',
+            replyEnd.complete ? 'ok' : 'reply_incomplete', replyEnd.complete ? 'none' : 'invocation',
+            replyEnd.complete ? 'completed_page_only' : 'reply_end_line_missing',
             invocationId, profileKey, sendCount, pollCount, navigation, incidents,
             {
+              ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction(marker) }),
               ...(owned.conversationId ? { conversation_id: owned.conversationId } : {}),
               output: { byte_length: publication.output_bytes!, sha256: publication.output_sha256! },
             },
@@ -8756,15 +8770,17 @@ async function runTurnCore(
             await postSendSleep(INITIAL_POLL_MS);
             continue;
           }
+          const replyEnd = classifyOwnedReplyEnd(managerReply, marker);
+          const publishedReply = replyEnd.text;
           const publication = await finalizeStateLightPrimaryPublication({
             profileKey,
             invocationId,
             target: destination.finalPath,
-            bytes: managerReply,
+            bytes: publishedReply,
             publish: () => publishStateLightReply(
               destination.finalPath,
               invocationId,
-              managerReply,
+              publishedReply,
             ),
           });
           if (publication.state !== 'committed_ok') {
@@ -8798,14 +8814,15 @@ async function runTurnCore(
             ...(ownershipForfeited ? { ownershipForfeited: true } : {}),
             result: {
               ...compactResult(
-                'ok',
-                'none',
-                'completed_page_only',
+                replyEnd.complete ? 'ok' : 'reply_incomplete',
+                replyEnd.complete ? 'none' : 'invocation',
+                replyEnd.complete ? 'completed_page_only' : 'reply_end_line_missing',
                 invocationId,
                 profileKey,
                 sendCount,
                 pollCount, navigation, incidents,
                 {
+                  ...(replyEnd.complete ? {} : { next_action: replyIncompleteNextAction(marker) }),
                   ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
                   output: {
                     byte_length: publication.output_bytes!,

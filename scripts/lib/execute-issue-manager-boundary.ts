@@ -69,6 +69,7 @@ export const EXECUTE_ISSUE_TURN_CLASSIFICATION = {
   conversation_busy: 'recoverable',
   profile_busy: 'recoverable',
   incompatible_record: 'conditional',
+  reply_incomplete: 'recoverable',
 } as const satisfies Record<TurnState, ClassificationClass>;
 
 export const EXECUTE_ISSUE_PROBE_CLASSIFICATION = {
@@ -422,6 +423,7 @@ function classifyTurn(
     case 'conversation_busy':
     case 'profile_busy':
     case 'send_failed':
+    case 'reply_incomplete':
       return recoverObservation(context, producer, value, 'execute_owned_turn_reobserve');
     case 'rate_limit':
       return exactRetainedIssueIdentity(value, context)

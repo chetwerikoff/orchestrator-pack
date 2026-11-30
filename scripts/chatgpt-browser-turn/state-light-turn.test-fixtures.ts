@@ -7,6 +7,16 @@ vi.mock('node:crypto', async (importOriginal) => ({
 }));
 
 export const TEST_OWNED_MARKER = 'OPKTURNV1' + '11'.repeat(16);
+export const TEST_OWNED_END_LINE = 'OPKTURNEND' + '11'.repeat(16);
+
+/** #2907: a finished fake assistant reply ends with the pack-owned end line, as the real prompt asks. */
+export function renderedAssistantText(
+  message: { role: string; text: string; finalAction?: boolean; finalActionInTurnContainer?: boolean; endLine?: false },
+): string {
+  if (message.role !== 'assistant' || !(message.finalAction || message.finalActionInTurnContainer)
+    || message.endLine === false) return message.text;
+  return `${message.text}\n\n${TEST_OWNED_END_LINE}`;
+}
 
 import {
   ASSISTANT_TURN_ANCESTOR_XPATH,
@@ -84,6 +94,8 @@ export type StateLightTestMessage = {
   finalAction?: boolean;
   finalActionInTurnContainer?: boolean;
   inProgress?: boolean;
+  /** Set false for a fake reply that was cut short and lacks the end line (#2907). */
+  endLine?: false;
 };
 
 export type StateLightTestSnapshot = {
@@ -121,8 +133,8 @@ export function messageLocator(message: StateLightTestMessage, generating = fals
       }
       return scalarLocator();
     }),
-    innerText: vi.fn(async () => message.text),
-    textContent: vi.fn(async () => message.domTextContent ?? message.text),
+    innerText: vi.fn(async () => renderedAssistantText(message)),
+    textContent: vi.fn(async () => message.domTextContent ?? renderedAssistantText(message)),
   });
 }
 

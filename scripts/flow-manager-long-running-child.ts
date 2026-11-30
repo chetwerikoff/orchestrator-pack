@@ -321,7 +321,7 @@ export function unwakeableTerminalEnvelopeHint(path: string): { suggested_path: 
   };
 }
 
-export type DeliveryState = 'not-sent' | 'POSSIBLY_DELIVERED' | 'landed';
+export type DeliveryState = 'not-sent' | 'POSSIBLY_DELIVERED' | 'landed' | 'delivered-incomplete';
 
 export type ChildExitDiagnostic = 'exited_within_grace' | 'retained_after_result';
 
@@ -881,6 +881,8 @@ export function deriveDelivery(result: ParsedTurnResult | null, childStartFailed
   if (childStartFailed) return 'not-sent';
   if (!result) return 'not-sent';
   const sendCount = result.resolved_send_count;
+  // #2907: the reply reached the page but was cut short; the Send is proven, the reply is not complete.
+  if (result.state === 'reply_incomplete' && sendCount >= 1) return 'delivered-incomplete';
   if (sendCount === 0 && result.send_attempted === true) return 'POSSIBLY_DELIVERED';
   // A unique owned marker proves physical Send independently of whether
   // the assistant output file can be published. Conflict remains the true
@@ -3021,7 +3023,7 @@ export async function runWait(options: {
       && typeof candidate.launcher_started_at === 'string' && Boolean(candidate.launcher_started_at.trim())
       && typeof candidate.handoff_committed_at === 'string' && Boolean(candidate.handoff_committed_at.trim())
       && ['success', 'incident'].includes(candidate.lifecycle_outcome)
-      && ['not-sent', 'POSSIBLY_DELIVERED', 'landed'].includes(candidate.delivery)
+      && ['not-sent', 'POSSIBLY_DELIVERED', 'landed', 'delivered-incomplete'].includes(candidate.delivery)
       && typeof candidate.recovery_available === 'boolean'
       && typeof candidate.handoff_receipt_path === 'string'
       && candidate.handoff_receipt_path.length > 0;

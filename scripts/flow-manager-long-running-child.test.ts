@@ -1065,6 +1065,57 @@ describe('flow-manager long-running child (#1164)', () => {
     },
   );
 
+  it('#2907 AC3: a reply_incomplete result is delivered-incomplete, never landed, and keeps its same-chat next action', async () => {
+    const root = tempDir('opk-2907-incomplete-');
+    const paths = launchPaths(root, 'terminal-reply-incomplete');
+    const nextAction = 'reply_incomplete: send ONE continuation turn in the same chat (--chat-url <conversation_locator>)';
+    const turnResult = {
+      ...makeTurnResult({
+        state: 'reply_incomplete', cause: 'reply_end_line_missing', scope: 'invocation',
+        next_action: nextAction, conversation_id: 'https://chatgpt.com/c/11111111-1111-1111-1111-111111111111',
+      }),
+      send_count: 1, owned_marker_confirmed: true, send_witness: 'owned_marker',
+    };
+    const fixture = nodeFixture(
+      'process.stdout.write(JSON.stringify(' + JSON.stringify(turnResult)
+      + ') + "\\n", () => process.exit(10));',
+    );
+    const code = await runFixtureLaunch(root, {
+      runIdentity: 'run-2907-incomplete',
+      attemptIdentity: 'attempt-2907-incomplete',
+      handoffReceiptPath: paths.receipt,
+      terminalEnvelopePath: paths.envelope,
+      browserOutputPath: paths.output,
+      cwd: repoRoot,
+      childCommand: fixture.command,
+      childArgs: fixture.args,
+    });
+
+    expect(code).toBe(1);
+    const terminal = readTerminalEnvelope(paths.envelope);
+    expect(terminal).toMatchObject({
+      lifecycle_outcome: 'incident',
+      incident: 'child_turn_state:reply_incomplete',
+      turn_result_state: 'reply_incomplete',
+      turn_result_cause: 'reply_end_line_missing',
+      delivery: 'delivered-incomplete',
+      send_count: 1,
+      next_action: nextAction,
+    });
+    expect(terminal?.delivery).not.toBe('landed');
+  });
+
+  it('#2907 AC3: delivered-incomplete needs a proven Send; a zero-send reply_incomplete is not delivered', () => {
+    const incomplete = { state: 'reply_incomplete' as const, cause: 'reply_end_line_missing' };
+    expect(deriveDelivery({ ...makeParsedTurnResult(incomplete), resolved_send_count: 1, owned_marker_confirmed: true }, false))
+      .toBe('delivered-incomplete');
+    expect(deriveDelivery({ ...makeParsedTurnResult(incomplete), resolved_send_count: 1, send_witness: 'owned_marker' }, false))
+      .toBe('delivered-incomplete');
+    expect(deriveDelivery({ ...makeParsedTurnResult(incomplete), resolved_send_count: 0 }, false)).toBe('not-sent');
+    // A complete reply with the same Send witness is still landed.
+    expect(deriveDelivery({ ...makeParsedTurnResult(), owned_marker_confirmed: true, resolved_send_count: 1 }, false)).toBe('landed');
+  });
+
   it('treats exit zero without turn-result as missing after stdout EOF', async () => {
     const root = tempDir();
     const paths = launchPaths(root, 'missing');

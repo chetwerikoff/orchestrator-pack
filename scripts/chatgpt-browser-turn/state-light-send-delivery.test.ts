@@ -45,7 +45,7 @@ vi.mock('./ui-adapter.ts', async (original) => buildUiAdapterTestMock(
 ));
 
 import { buildUiAdapterTestMock, collectionLocator, createBrowserSessionModuleMock, createCoordinationModuleMock, enqueueBrowserForTurn, runStateLightTurnWithStdoutCapture, scalarLocator, stableTurnInput } from './state-light-turn.test-fixtures.ts';
-import { messageLocator, proseMirrorEditorSurface, readyTurnObservationFrames } from './state-light-turn.test-fixtures.ts';
+import { messageLocator, proseMirrorEditorSurface, readyTurnObservationFrames, renderedAssistantText, TEST_OWNED_END_LINE } from './state-light-turn.test-fixtures.ts';
 import {
   COMPOSER_SELECTOR, SEND_BUTTON_SELECTOR, MESSAGE_NODE_SELECTOR,
   MESSAGE_AUTHOR_ROLE_ATTR, USER_MESSAGE_STYLE, RENDERED_CONVERSATION_TURN_SECTION_SELECTOR,
@@ -855,7 +855,7 @@ describe('production attempted-send result and durable envelope', () => {
       ...collectionLocator(messages as any[]),
       evaluateAll: vi.fn(async () => ({
         rows: messages.map((message, domIndex) => ({
-          role: message.role, text: message.text, key: message.key, domIndex,
+          role: message.role, text: renderedAssistantText(message), key: message.key, domIndex,
           complete: message.complete !== false, completionReady: message.role === 'assistant',
           continuationVisible: false,
         })),
@@ -1088,7 +1088,7 @@ describe('production attempted-send result and durable envelope', () => {
               return Object.assign(collectionLocator(users), {
                 evaluateAll: vi.fn(async () => ({
                   rows: users.map((message, domIndex) => ({
-                    role: message.role, text: message.text, key: `historical-user-2541-${domIndex}`,
+                    role: message.role, text: renderedAssistantText(message), key: `historical-user-2541-${domIndex}`,
                     domIndex, complete: true, completionReady: message.role === 'assistant', continuationVisible: false,
                   })),
                   pageTurnEvidence: {
@@ -1222,7 +1222,7 @@ describe('production attempted-send result and durable envelope', () => {
             return Object.assign(collectionLocator(rows), {
               evaluateAll: vi.fn(async () => ({
                 rows: rows.map((message, domIndex) => ({
-                  role: message.role, text: message.text, key: `historical-2772-k5-${domIndex}`,
+                  role: message.role, text: renderedAssistantText(message), key: `historical-2772-k5-${domIndex}`,
                   domIndex, complete: true, completionReady: message.role === 'assistant', continuationVisible: false,
                 })),
                 pageTurnEvidence: {
@@ -1373,8 +1373,8 @@ describe('Issue #2536 ordinary end-to-end: one owned Send in a long reused conve
           ? [
             ...rows,
             { role: 'user', text: deliveredText, key: userKey },
-            { role: 'assistant', text: reply, key: 'data-message-id:current-assistant-x-2536' },
-            ...(competing ? [{ role: 'assistant' as const, text: 'OTHER', key: 'data-message-id:current-assistant-y-2536' }] : []),
+            { role: 'assistant', text: `${reply}\n\n${TEST_OWNED_END_LINE}`, key: 'data-message-id:current-assistant-x-2536' },
+            ...(competing ? [{ role: 'assistant' as const, text: `OTHER\n\n${TEST_OWNED_END_LINE}`, key: 'data-message-id:current-assistant-y-2536' }] : []),
           ]
           : rows;
         return {
@@ -1444,7 +1444,8 @@ describe('Issue #2873: a completed marked reply survives later proof gaps and th
   type Scenario = 'completed_then_unreadable' | 'streaming_until_deadline' | 'marker_missing' | 'empty_reply'
     | 'redirect_after_latch' | 'final_read_streaming' | 'final_read_changed' | 'final_read_throws'
     | 'final_read_markerless_streaming' | 'final_read_markerless_changed' | 'final_read_history_only'
-    | 'redirect_during_publication';
+    | 'redirect_during_publication' | 'cut_reply_latched' | 'cut_reply_final';
+  const CUT_REPLY = 'def main():\n    if ready:\n        retur';
   // Reads 1-3 latch the finished reply after two stable reads; read 4 is the
   // pre-publication final reread.
   const FINAL_READ = 4;
@@ -1489,14 +1490,16 @@ describe('Issue #2873: a completed marked reply survives later proof gaps and th
         // Reads 1-3 show the finished reply (two stable reads); from the final
         // pre-publication read on, every read is an incomplete (unreadable)
         // transcript: the old route ended transcript_continuity_unproven.
-        const unreadable = scenario === 'completed_then_unreadable' || scenario === 'redirect_after_latch'
+        const unreadable = scenario === 'completed_then_unreadable' || scenario === 'redirect_after_latch' || scenario === 'cut_reply_latched'
           || scenario === 'redirect_during_publication'
           || finalReadThrew
           ? postSendReads >= FINAL_READ
           : scenario !== 'streaming_until_deadline' && scenario !== 'marker_missing'
             && scenario !== 'empty_reply' && postSendReads > FINAL_READ;
         const userText = scenario === 'marker_missing' || markerGone ? 'a prompt without the owned marker' : deliveredText;
+        const cutReply = scenario === 'cut_reply_latched' || scenario === 'cut_reply_final';
         const reply = scenario === 'empty_reply' ? '' : streaming ? `partial ${postSendReads}`
+          : cutReply ? CUT_REPLY
           : (scenario === 'final_read_changed' || scenario === 'final_read_markerless_changed') && postSendReads >= FINAL_READ
             ? 'OTHER-2873' : 'DONE-2873';
         // A complete final reread that renders only the pre-Send history.
@@ -1505,7 +1508,7 @@ describe('Issue #2873: a completed marked reply survives later proof gaps and th
           ? [
             ...history,
             { role: 'user', text: userText, key: 'data-message-id:current-user-2873' },
-            { role: 'assistant', text: reply, key: `data-message-id:current-assistant-${postSendReads}-2873` },
+            { role: 'assistant', text: reply && !streaming && !cutReply ? `${reply}\n\n${TEST_OWNED_END_LINE}` : reply, key: `data-message-id:current-assistant-${postSendReads}-2873` },
           ]
           : history;
         return {
@@ -1598,6 +1601,24 @@ describe('Issue #2873: a completed marked reply survives later proof gaps and th
     expect(run.sends).toBe(1);
   });
 
+  // #2907 AC2/AC3: a reply that reached the page without the end line is reply_incomplete on both publication routes.
+  it.each(['cut_reply_latched', 'cut_reply_final'] as const)(
+    '#2907: %s is reply_incomplete, keeps the partial text, is delivered-incomplete and names the same-chat continuation',
+    async (scenario) => {
+      const run = await runScenario(scenario);
+      expect(run.result, JSON.stringify(run.result)).toMatchObject({
+        state: 'reply_incomplete', cause: 'reply_end_line_missing', send_count: 1,
+        output: { byte_length: Buffer.byteLength(CUT_REPLY) },
+      });
+      expect(run.published).toBe(CUT_REPLY);
+      expect(run.sends).toBe(1);
+      expect(String(run.result.next_action)).toMatch(/ONE continuation turn in the same chat/u);
+      expect(String(run.result.next_action)).toContain(TEST_OWNED_END_LINE);
+      expect(deriveDelivery({ ...run.result, resolved_send_count: run.result.send_count } as any, false))
+        .toBe('delivered-incomplete');
+    },
+  );
+
   // cap delta issue2873:latch-publication-url-tocou
   it('publishes only the conversation the guard verified when the Page moves during publication', async () => {
     const run = await runScenario('redirect_during_publication');
@@ -1682,7 +1703,7 @@ describe('Issue #2636: delayed Send delivery on the original exact owned convers
         ? [
           ...prior,
           { role: 'user' as const, text: composerText, key: 'data-message-id:d46-current-user' },
-          { role: 'assistant' as const, text: reply, key: 'data-message-id:d46-current-assistant' },
+          { role: 'assistant' as const, text: `${reply}\n\n${TEST_OWNED_END_LINE}`, key: 'data-message-id:d46-current-assistant' },
         ]
         : prior;
       const events = new EventEmitter();
@@ -1741,7 +1762,7 @@ describe('Issue #2636: delayed Send delivery on the original exact owned convers
       const successorRows = () => scenario === 'lost-near-deadline' ? prior : [
         ...prior,
         { role: 'user' as const, text: composerText, key: 'data-message-id:d46-successor-user' },
-        { role: 'assistant' as const, text: reply, key: 'data-message-id:d46-successor-assistant' },
+        { role: 'assistant' as const, text: `${reply}\n\n${TEST_OWNED_END_LINE}`, key: 'data-message-id:d46-successor-assistant' },
       ];
       const successorNodes = {
         count: vi.fn(async () => successorRows().length),
@@ -2142,7 +2163,9 @@ describe('Issue #2560: 60-second owned existing-chat composer recovery', () => {
       expect(run.sentAt! - run.startedAt).toBeGreaterThanOrEqual(6_000);
       expect(run.sentAt! - run.startedAt).toBeLessThan(60_000);
       expect(run.sentText).toMatch(/^OPKTURNV1[0-9a-f]{32}\n\n/u);
-      expect(run.sentText.slice(run.sentText.indexOf('\n\n') + 2)).toBe(prompt);
+      expect(run.sentText.slice(run.sentText.indexOf('\n\n') + 2)).toBe(
+        `${prompt}\n\nEnd your reply with a last line that contains exactly OPKTURNEND${'11'.repeat(16)} and nothing else.`,
+      );
       expect(run.result.send_count).toBe(1);
       expect(run.goto).not.toHaveBeenCalled();
     },
@@ -2188,7 +2211,7 @@ describe('Issue #2560: 60-second owned existing-chat composer recovery', () => {
     expect(run.lastGotoAt).toBeDefined();
     expect(run.sentAt! - run.lastGotoAt!).toBeGreaterThanOrEqual(30_000);
     expect(run.sentAt! - run.startedAt).toBeLessThan(90_000);
-    expect(run.sentText).toMatch(/^OPKTURNV1[0-9a-f]{32}\n\nPROMPT$/u);
+    expect(run.sentText).toMatch(/^OPKTURNV1[0-9a-f]{32}\n\nPROMPT\n\nEnd your reply with a last line that contains exactly OPKTURNEND[0-9a-f]{32} and nothing else\.$/u);
     expect(run.send).toHaveBeenCalledTimes(1);
     expect(run.fill).toHaveBeenCalledTimes(1);
     expect(run.result.send_count).toBe(1);
@@ -2711,7 +2734,7 @@ describe('conversation fetch HTTP 429 — fresh preparation and same-Page owners
             activeMessages = options.existing ? history : [];
             const nodes = collectionLocator(activeMessages);
             if (options.existing) Object.assign(nodes, { evaluateAll: async () => ({
-              rows: activeMessages.map((message, domIndex) => ({ ...message, domIndex,
+              rows: activeMessages.map((message, domIndex) => ({ ...message, text: renderedAssistantText(message), domIndex,
                 key: `data-message-id:history-${domIndex}`, complete: true,
                 completionReady: message.role === 'assistant', continuationVisible: false })),
               pageTurnEvidence: { generationInProgress: false, observedAssistantNodes: 1, continueGeneratingVisible: false },
@@ -2721,7 +2744,7 @@ describe('conversation fetch HTTP 429 — fresh preparation and same-Page owners
           activeMessages = [...(options.existing ? history : []), ...frames[Math.min(observationIndex++, frames.length - 1)]!];
           const nodes = collectionLocator(activeMessages, observationIndex < 3);
           if (options.existing) Object.assign(nodes, { evaluateAll: async () => ({
-            rows: activeMessages.map((message, domIndex) => ({ ...message, domIndex,
+            rows: activeMessages.map((message, domIndex) => ({ ...message, text: renderedAssistantText(message), domIndex,
               key: `data-message-id:history-${domIndex}`, complete: true,
               completionReady: Boolean(message.finalActionInTurnContainer), continuationVisible: false })),
             pageTurnEvidence: { generationInProgress: observationIndex < 3, observedAssistantNodes: 2, continueGeneratingVisible: false },
@@ -3375,7 +3398,7 @@ describe('Issue #2651 integrated held-Page server-checked recovery and delivery 
     const historic = Object.assign(collectionLocator(prior), {
       evaluateAll: vi.fn(async () => ({
         rows: prior.map((message, index) => ({
-          role: message.role, text: message.text, domIndex: index,
+          role: message.role, text: renderedAssistantText(message), domIndex: index,
           key: 'data-message-id:2651-historical-' + index, complete: true,
           completionReady: message.role === 'assistant', continuationVisible: false,
         })),
@@ -4164,7 +4187,7 @@ describe('Issue #2718 PR-author PRE-SEND gate in the production turn', () => {
       ...collectionLocator(messages as any[]),
       evaluateAll: vi.fn(async () => ({
         rows: messages.map((message, domIndex) => ({
-          role: message.role, text: message.text, key: message.key, domIndex,
+          role: message.role, text: renderedAssistantText(message), key: message.key, domIndex,
           complete: true, completionReady: message.role === 'assistant', continuationVisible: false,
         })),
         pageTurnEvidence: { generationInProgress: false, observedAssistantNodes: 1, continueGeneratingVisible: false },
@@ -4738,7 +4761,8 @@ describe('Issue #2750 AC22 finished long CodeMirror-virtualized reply and AC9 at
     append(cmContent, 'DIV', '', { class: 'cm-gap' });
     append(relative, 'BUTTON', '', { 'aria-hidden': 'true', 'aria-label': 'Scroll to bottom' });
     prose(TAIL);
-    outer.innerText = HEAD + '\n\nPython\nRun\n' + rendered.join('\n') + '\n\n' + TAIL;
+    prose(TEST_OWNED_END_LINE);
+    outer.innerText = HEAD + '\n\nPython\nRun\n' + rendered.join('\n') + '\n\n' + TAIL + '\n\n' + TEST_OWNED_END_LINE;
     outer.textContent = outer.innerText;
     if (options.cmDoc) {
       // CodeMirror 6: the editor view hangs off the content element; a read-only
@@ -4821,7 +4845,7 @@ describe('Issue #2750 AC22 finished long CodeMirror-virtualized reply and AC9 at
     const plainRows = () => sends
       ? [
         { role: 'user' as const, text: 'older user' }, { role: 'assistant' as const, text: 'older assistant' },
-        { role: 'user' as const, text: deliveredText }, { role: 'assistant' as const, text: assembleReply(LONG_DOC) },
+        { role: 'user' as const, text: deliveredText }, { role: 'assistant' as const, text: `${assembleReply(LONG_DOC)}\n\n${TEST_OWNED_END_LINE}` },
       ]
       : [{ role: 'user' as const, text: 'older user' }, { role: 'assistant' as const, text: 'older assistant' }];
     const messageNodes = {
@@ -4971,7 +4995,7 @@ describe('Issue #2750 AC22 finished long CodeMirror-virtualized reply and AC9 at
     const currentRows = () => sends ? [
       ...rows,
       { role: 'user' as const, text: deliveredText, key: 'data-message-id:own-user-2750-ac9' },
-      { role: 'assistant' as const, text: reply, key: 'data-message-id:own-assistant-2750-ac9' },
+      { role: 'assistant' as const, text: `${reply}\n\n${TEST_OWNED_END_LINE}`, key: 'data-message-id:own-assistant-2750-ac9' },
     ] : rows;
     const messageNodes = {
       count: async () => currentRows().length,

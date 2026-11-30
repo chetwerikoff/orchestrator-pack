@@ -206,14 +206,23 @@ proof/build scratch retain their existing caller-selected lifecycle. The
 launcher commits each JSON artifact complete-before-visible with exclusive
 publication; the v1 record schemas and filenames are unchanged.
 
-### Delivery (three states)
+### Delivery (four states)
 
 - `not-sent` — positive pre-send evidence, including `output_conflict` with
   `send_count: 0` and post-handoff child start failure;
 - `POSSIBLY_DELIVERED` — send attempted or cannot be excluded; `send_count: 1`
   alone is insufficient for `landed`;
 - `landed` — authoritative witness/owned-prompt evidence in the child
-  `turn-result/v1`.
+  `turn-result/v1`;
+- `delivered-incomplete` — the child result is `reply_incomplete` with a proven
+  Send: the reply reached the page but its last non-empty line is not the
+  pack-owned end line `OPKTURNEND<hex>` (the hex of the start marker) that every
+  owned prompt asks for. The output file holds the partial text. The one next step
+  is a continuation turn in the same chat (`--chat-url` from `conversation_locator`)
+  asking GPT to continue from its last complete line and end with the end line;
+  never a fresh chat and never a resend of the original prompt. A reply that
+  carries the end line is complete and is published with that line removed.
+  Envelopes of prompts sent before the end line existed are classified as before.
 
 Ambiguous post-send loss never authorizes blind re-send. A closed or
 unobservable original chat tab while child heartbeats are healthy is not

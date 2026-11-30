@@ -124,11 +124,13 @@ import {
   enqueueBrowserForTurn,
   messageLocator,
   proseMirrorEditorSurface,
+  renderedAssistantText,
   readyTurnObservationFrames,
   runStateLightTurnWithStdoutCapture,
   scalarLocator,
   stableTurnInput,
   STATE_LIGHT_TURN_BASE_ARGV,
+  TEST_OWNED_END_LINE,
   TEST_OWNED_MARKER,
   type StateLightTestMessage,
   type CapturedStateLightTurnResult,
@@ -241,7 +243,7 @@ function makeLoserPage(
     Object.assign(collectionLocator(messages, generating), {
       evaluateAll: vi.fn(async () => ({
         rows: messages.map((message, domIndex) => ({
-          role: message.role, text: message.text, key: `fixture-turn-${domIndex}`, domIndex,
+          role: message.role, text: renderedAssistantText(message), key: `fixture-turn-${domIndex}`, domIndex,
           complete: true, completionReady: Boolean(message.finalActionInTurnContainer),
           continuationVisible: false,
         })),
@@ -3162,7 +3164,7 @@ describe('state-light fresh conversation collision recovery', () => {
                 if (observationOverrides.incompleteReads?.includes(state.reads) && message.role === 'assistant') {
                   throw new Error('injected_incomplete_assistant_text');
                 }
-                return message.text;
+                return renderedAssistantText(message);
               },
               querySelector: (query: string) => {
                 if (query === `[${MESSAGE_AUTHOR_ROLE_ATTR}]`) return { getAttribute: () => message.role === 'user' ? 'user-message' : 'assistant-message' };
@@ -3258,6 +3260,7 @@ describe('state-light fresh conversation collision recovery', () => {
               })();
               attach(root, node('P', secondPre ? 'After diff blocks\nEXECUTION_STATUS: complete'
                 : 'Following  prose\nEXECUTION_STATUS: complete'));
+              attach(root, node('P', TEST_OWNED_END_LINE));
               const originalQuerySelector = outer.querySelector;
               outer.querySelector = (selector: string) => selector === '.markdown'
                 ? root : originalQuerySelector(selector);
