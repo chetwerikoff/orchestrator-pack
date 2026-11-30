@@ -774,6 +774,7 @@ describe('issue 964 normative terminal-state matrix', () => {
     { state: 'input_invalid', exit: 10, scope: 'invocation', incident: 'none', unblock: 'new-valid-input' },
     { state: 'send_failed', exit: 10, scope: 'invocation', incident: 'none', unblock: 'proven-non-delivery' },
     { state: 'ui_contract_mismatch', exit: 10, scope: 'invocation', incident: 'none', unblock: 'compatible-ui-evidence' },
+    { state: 'reply_incomplete', exit: 10, scope: 'invocation', incident: 'none', unblock: 'same-chat-continuation-turn' },
     { state: 'output_conflict', exit: 10, scope: 'invocation', incident: 'none', unblock: 'distinct-destination' },
     { state: 'quota', exit: 12, scope: 'profile', incident: 'wall', unblock: 'positive-ready-probe-plus-clear' },
     { state: 'rate_limit', exit: 12, scope: 'invocation', incident: 'wall', unblock: 'wait-for-throttle-window' },

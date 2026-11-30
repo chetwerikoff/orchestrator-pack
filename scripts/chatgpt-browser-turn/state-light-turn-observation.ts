@@ -35,6 +35,11 @@ export interface StateLightTurnPrimaryBinding {
   readonly target: string;
   readonly byte_length: number;
   readonly sha256: string;
+  /**
+   * #2907: stored with the bytes. true = the reply carried its end line, false = it did not,
+   * absent = a binding written before the end line existed (classified as before).
+   */
+  readonly reply_complete?: boolean;
 }
 
 export interface StateLightTurnObservationRecord {
@@ -115,12 +120,17 @@ export function observationRecordPath(profileKey: string, invocationId: string):
   return join(profileStatePaths(profileKey).root, 'observations', `${observationRecordKey(invocationId)}.json`);
 }
 
-function bindingFor(target: string, bytes: Uint8Array | string): StateLightTurnPrimaryBinding {
+function bindingFor(
+  target: string,
+  bytes: Uint8Array | string,
+  replyComplete?: boolean,
+): StateLightTurnPrimaryBinding {
   const payload = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : Buffer.from(bytes);
   return {
     target: resolve(target),
     byte_length: payload.byteLength,
     sha256: createHash('sha256').update(payload).digest('hex'),
+    ...(replyComplete === undefined ? {} : { reply_complete: replyComplete }),
   };
 }
 
@@ -129,9 +139,13 @@ function sameBinding(
   right: StateLightTurnPrimaryBinding | undefined,
 ): boolean {
   if (!left || !right) return left === right;
+  // Two publishers of the same bytes must agree on completeness when both state it. A binding
+  // without it is a pre-#2907 record and keeps its legacy meaning.
   return left.target === right.target
     && left.byte_length === right.byte_length
-    && left.sha256 === right.sha256;
+    && left.sha256 === right.sha256
+    && (left.reply_complete === undefined || right.reply_complete === undefined
+      || left.reply_complete === right.reply_complete);
 }
 
 function parseRecord(raw: string): StateLightTurnObservationRecord {
@@ -176,7 +190,8 @@ function parseRecord(raw: string): StateLightTurnObservationRecord {
       || resolve(value.primary.target) !== value.primary.target
       || !Number.isSafeInteger(value.primary.byte_length)
       || value.primary.byte_length < 0
-      || !/^[0-9a-f]{64}$/u.test(value.primary.sha256)) {
+      || !/^[0-9a-f]{64}$/u.test(value.primary.sha256)
+      || (value.primary.reply_complete !== undefined && typeof value.primary.reply_complete !== 'boolean')) {
       throw new Error('observation_primary_binding_invalid');
     }
   }
@@ -531,8 +546,9 @@ export function bindPrimaryPublication(input: {
   readonly invocationId: string;
   readonly target: string;
   readonly bytes: Uint8Array | string;
+  readonly replyComplete?: boolean;
 }): StateLightTurnObservationRecord {
-  const binding = bindingFor(input.target, input.bytes);
+  const binding = bindingFor(input.target, input.bytes, input.replyComplete);
   return mutateStateLightTurnObservation(input.profileKey, input.invocationId, (current) => {
     if (current.phase !== 'sent_unbound' && current.phase !== 'sent_unharvested' && current.phase !== 'harvested') {
       throw new Error('observation_primary_binding_phase_invalid');
@@ -602,7 +618,13 @@ export function readVerifiedStateLightHarvestedPrimary(input: {
   readonly invocationId: string;
   readonly marker: string;
   readonly target: string;
-}): { readonly byteLength: number; readonly sha256: string; readonly sendWitness: StateLightTurnSendWitness } | null {
+}): {
+  readonly byteLength: number;
+  readonly sha256: string;
+  readonly sendWitness: StateLightTurnSendWitness;
+  /** #2907: stored completeness; absent for a pre-end-line binding. */
+  readonly replyComplete?: boolean;
+} | null {
   const record = readStateLightTurnObservation(input.profileKey, input.invocationId);
   if (record.phase !== 'harvested'
     || record.marker !== input.marker
@@ -615,7 +637,12 @@ export function readVerifiedStateLightHarvestedPrimary(input: {
   return actual.state === 'mismatch'
     && actual.byte_length === record.primary.byte_length
     && actual.sha256 === record.primary.sha256
-    ? { byteLength: record.primary.byte_length, sha256: record.primary.sha256, sendWitness: record.send_witness }
+    ? {
+      byteLength: record.primary.byte_length,
+      sha256: record.primary.sha256,
+      sendWitness: record.send_witness,
+      ...(record.primary.reply_complete === undefined ? {} : { replyComplete: record.primary.reply_complete }),
+    }
     : null;
 }
 
@@ -624,10 +651,12 @@ export async function finalizeStateLightPrimaryPublication(input: {
   readonly invocationId: string;
   readonly target: string;
   readonly bytes: Uint8Array | string;
+  /** #2907: end-line classification of the observed reply, persisted with the bytes. */
+  readonly replyComplete?: boolean;
   readonly publish: () => ObservationPrimaryPublisherResult | Promise<ObservationPrimaryPublisherResult>;
 }): Promise<ObservationPrimaryFinalizationResult> {
   const payload = typeof input.bytes === 'string' ? Buffer.from(input.bytes, 'utf8') : Buffer.from(input.bytes);
-  const binding = bindingFor(input.target, payload);
+  const binding = bindingFor(input.target, payload, input.replyComplete);
   const lease = acquireObservationMutation(input.profileKey, input.invocationId);
   let returned: ObservationPrimaryFinalizationResult | undefined;
   const finish = (result: ObservationPrimaryFinalizationResult): ObservationPrimaryFinalizationResult => {

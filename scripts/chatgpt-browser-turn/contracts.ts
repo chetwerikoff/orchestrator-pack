@@ -6,6 +6,7 @@ export const TURN_STATES = [
   'send_failed', 'no_reply', 'chrome_not_running', 'driver_error', 'profile_mismatch',
   'recovery_required', 'orphaned_fresh_turn', 'ui_contract_mismatch', 'foreign_activity',
   'observation_uncertain', 'output_conflict', 'conversation_busy', 'profile_busy', 'incompatible_record',
+  'reply_incomplete',
 ] as const;
 export type TurnState = (typeof TURN_STATES)[number];
 

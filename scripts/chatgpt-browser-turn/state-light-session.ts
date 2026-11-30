@@ -25,8 +25,10 @@ import {
 } from './contracts.ts';
 import { readStableInput, type InputSnapshot } from './input.ts';
 import {
+  classifyOwnedReplyEnd,
   generateOwnedPromptMarker,
   ownedPromptMarkerMatches,
+  replyIncompleteNextAction,
   wrapOwnedPromptPayload,
 } from './owned-prompt-marker.ts';
 import {
@@ -112,6 +114,8 @@ export interface SessionPayloadRecord {
   readonly state?: TurnState;
   readonly scope?: FailureScope;
   readonly cause?: string;
+  /** #2907: the one same-chat continuation step of a reply_incomplete payload. */
+  readonly next_action?: string;
   readonly output?: SessionDigest;
 }
 
@@ -125,6 +129,7 @@ export interface SessionPayloadSummary {
   readonly state?: TurnState;
   readonly scope?: FailureScope;
   readonly cause?: string;
+  readonly next_action?: string;
   readonly output?: SessionDigest;
 }
 
@@ -139,6 +144,8 @@ export interface SessionResultV1 {
   readonly state: TurnState;
   readonly scope: FailureScope;
   readonly cause: string;
+  /** #2907: the same-chat continuation step when the decisive payload ended reply_incomplete. */
+  readonly next_action?: string;
   readonly attach_attempts?: number;
   readonly exit_code: number;
   readonly cleanup: ResourceCleanupOutcome;
@@ -655,6 +662,8 @@ function activeTerminalRecord(payload: MutablePayloadState): SessionPayloadRecor
       scope: payload.terminal.scope,
       cause: payload.terminal.cause,
     } : {}),
+    ...(payload.terminal?.state === 'reply_incomplete' && payload.expectedMarker
+      ? { next_action: replyIncompleteNextAction() } : {}),
     ...(payload.output ? { output: payload.output } : {}),
   };
 }
@@ -1052,7 +1061,12 @@ async function observeAndPublish(
           }
           const finalIdentityFailure = conversationIdentityContinuity(state);
           if (finalIdentityFailure) return { terminal: finalIdentityFailure, markerCount };
-          const reply = decision.reply;
+          // #2907: every session prompt asks for the end line; publish the reply without it.
+          // A reply without it is published as-is and the payload ends reply_incomplete.
+          const replyEnd = payload.expectedMarker
+            ? classifyOwnedReplyEnd(decision.reply, payload.expectedMarker)
+            : { complete: true as const, text: decision.reply };
+          const reply = replyEnd.text;
           const publication = deps.publishReply(payload.item.outputPath, state.invocationId, reply);
           if (publication.state !== 'committed_ok') {
             return {
@@ -1065,6 +1079,13 @@ async function observeAndPublish(
             };
           }
           payload.output = publication.output;
+          if (!replyEnd.complete) {
+            return {
+              terminal: tuple('reply_incomplete', 'invocation', 'reply_end_line_missing'),
+              markerCount,
+              output: publication.output,
+            };
+          }
           return {
             terminal: harvestedDecision || deps.now() < state.wholeSessionDeadline
               ? tuple('ok', 'none', 'completed_page_only')
@@ -1346,6 +1367,7 @@ function buildSessionResult(
     state: aggregateTuple.state,
     scope: aggregateTuple.scope,
     cause: aggregateTuple.cause,
+    ...(firstNonClean?.next_action ? { next_action: firstNonClean.next_action } : {}),
     ...(state.attachAttempts !== undefined ? { attach_attempts: state.attachAttempts } : {}),
     exit_code: turnExitCode(aggregateTuple.state),
     cleanup,
@@ -1362,6 +1384,7 @@ function buildSessionResult(
       send_count: record.send_count,
       ...(record.expected_marker ? { expected_marker: record.expected_marker } : {}),
       ...(record.state ? { state: record.state, scope: record.scope!, cause: record.cause! } : {}),
+      ...(record.next_action ? { next_action: record.next_action } : {}),
       ...(record.output ? { output: record.output } : {}),
     })),
   };

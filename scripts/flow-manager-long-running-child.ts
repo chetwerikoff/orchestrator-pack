@@ -46,6 +46,7 @@ import { loadChromium, normalizeConversationUrl } from './chatgpt-browser-turn/u
 import { releaseCdpBrowser } from './chatgpt-browser-turn/browser-session.ts';
 import { recoveryMarkerCardinality } from './chatgpt-browser-turn/state-light-turn-recovery.ts';
 import { POST_SEND_PROOF_VETO_CAUSES } from './chatgpt-browser-turn/state-light-turn-base.ts';
+import { replyIncompleteNextAction } from './chatgpt-browser-turn/owned-prompt-marker.ts';
 import {
   listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath, withCurrentWorkerAssignmentFence,
   type WorkerAssignmentRecord,
@@ -321,7 +322,7 @@ export function unwakeableTerminalEnvelopeHint(path: string): { suggested_path: 
   };
 }
 
-export type DeliveryState = 'not-sent' | 'POSSIBLY_DELIVERED' | 'landed';
+export type DeliveryState = 'not-sent' | 'POSSIBLY_DELIVERED' | 'landed' | 'delivered-incomplete';
 
 export type ChildExitDiagnostic = 'exited_within_grace' | 'retained_after_result';
 
@@ -881,6 +882,8 @@ export function deriveDelivery(result: ParsedTurnResult | null, childStartFailed
   if (childStartFailed) return 'not-sent';
   if (!result) return 'not-sent';
   const sendCount = result.resolved_send_count;
+  // #2907: the reply reached the page but was cut short; the Send is proven, the reply is not complete.
+  if (result.state === 'reply_incomplete' && sendCount >= 1) return 'delivered-incomplete';
   if (sendCount === 0 && result.send_attempted === true) return 'POSSIBLY_DELIVERED';
   // A unique owned marker proves physical Send independently of whether
   // the assistant output file can be published. Conflict remains the true
@@ -1140,6 +1143,8 @@ interface FinalObservationProjection {
   readonly replyDiagnostics?: Record<string, unknown>;
   /** The exact observation record holds a harvested primary whose bytes still match. */
   readonly harvestedPrimaryVerified: boolean;
+  /** #2907: the harvested primary was stored as a reply without its end line (cut short). */
+  readonly harvestedReplyIncomplete: boolean;
 }
 
 /** #2873: the single post-send proof-veto list is owned by the turn base. */
@@ -1150,6 +1155,28 @@ export { POST_SEND_PROOF_VETO_CAUSES };
  * carries a verified harvested reply is that completed reply, not a recovery case.
  */
 export function completedDespiteProofVeto(
+  candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
+  observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'>
+    & Partial<Pick<FinalObservationProjection, 'harvestedReplyIncomplete'>> | null,
+): boolean {
+  return proofVetoWithVerifiedHarvest(candidate, observation)
+    && observation?.harvestedReplyIncomplete !== true;
+}
+
+/**
+ * #2907: the same proof-only result whose verified harvested reply was stored without its end
+ * line is a cut reply, not a completed one and not a recovery case.
+ */
+export function incompleteDespiteProofVeto(
+  candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
+  observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'>
+    & Partial<Pick<FinalObservationProjection, 'harvestedReplyIncomplete'>> | null,
+): boolean {
+  return proofVetoWithVerifiedHarvest(candidate, observation)
+    && observation?.harvestedReplyIncomplete === true;
+}
+
+function proofVetoWithVerifiedHarvest(
   candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
   observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'> | null,
 ): boolean {
@@ -1186,6 +1213,7 @@ function finalObservationProjection(
   )) return null;
 
   const harvestedPrimary = record.phase === 'harvested' && Boolean(record.primary);
+  const harvestedReplyIncomplete = harvestedPrimary && record.primary?.reply_complete === false;
   const preDispatch = candidate?.send_attempted !== true
     && (record.phase === 'prepared'
       || (record.phase === 'not_sent' && record.transition_reason === 'terminal_pre_send'))
@@ -1230,11 +1258,13 @@ function finalObservationProjection(
 
   return {
     record, cdp,
-    delivery: harvestedPrimary || ((record.send_count ?? 0) === 1
-      && (record.owned_marker_confirmed || record.send_witness === 'owned_marker'))
-      ? 'landed' : preDispatch ? 'not-sent' : 'POSSIBLY_DELIVERED',
+    delivery: harvestedReplyIncomplete ? 'delivered-incomplete'
+      : harvestedPrimary || ((record.send_count ?? 0) === 1
+        && (record.owned_marker_confirmed || record.send_witness === 'owned_marker'))
+        ? 'landed' : preDispatch ? 'not-sent' : 'POSSIBLY_DELIVERED',
     ...(replyDiagnostics ? { replyDiagnostics } : {}),
     harvestedPrimaryVerified,
+    harvestedReplyIncomplete,
   };
 }
 
@@ -1276,6 +1306,7 @@ async function persistedTerminalEvidence(
     observed_invocation_id: record.invocation_id,
     ...(record.send_count !== undefined ? { send_count: record.send_count } : {}),
     delivery: observed.delivery,
+    ...(observed.harvestedReplyIncomplete ? { next_action: replyIncompleteNextAction() } : {}),
     recovery_available: Boolean(locator),
     ...(locator ? { conversation_locator: locator } : {}),
     ...turnTargetEnvelopeFields(undefined, record),
@@ -1629,7 +1660,16 @@ async function finalizeCandidatePath(
   // #2873: keep the original cause for audit; the verified harvested reply makes the turn `ok`.
   const candidate: ParsedTurnResult = completedDespiteProofVeto(capturedCandidate, candidateObservation)
     ? (({ next_action: _staleRecoveryAction, ...completed }) => ({ ...completed, state: 'ok' as const }))(capturedCandidate)
-    : capturedCandidate;
+    : incompleteDespiteProofVeto(capturedCandidate, candidateObservation)
+      // #2907: a verified harvest stored without its end line is a cut reply; replace stale
+      // recovery advice with the one same-chat continuation step.
+      ? (({ next_action: _staleRecoveryAction, ...cut }) => ({
+        ...cut,
+        state: 'reply_incomplete' as const,
+        cause: 'reply_end_line_missing',
+        next_action: replyIncompleteNextAction(),
+      }))(capturedCandidate)
+      : capturedCandidate;
   const provenNoDispatch = affirmativelyNotDispatched(candidate, candidateObservation);
   const candidateBound = candidateBoundToInvocation(config, candidate, candidateObservation);
   const withEffect = (envelope: TerminalEnvelope): Promise<TerminalEnvelope> =>
@@ -2858,9 +2898,13 @@ async function ownerWaitReap(input: {
     try {
       const bytes = readFileSync(record.primary.target);
       if (bytes.byteLength === record.primary.byte_length
-        && createHash('sha256').update(bytes).digest('hex') === record.primary.sha256) delivery = 'landed';
+        && createHash('sha256').update(bytes).digest('hex') === record.primary.sha256) {
+        // #2907: a primary stored as a cut reply is delivered, never landed.
+        delivery = record.primary.reply_complete === false ? 'delivered-incomplete' : 'landed';
+      }
     } catch { /* unreadable primary stays possible delivery */ }
   }
+  const ownerWaitIncomplete = delivery === 'delivered-incomplete';
   const envelope: TerminalEnvelope = {
     schema: TERMINAL_SCHEMA,
     run_identity: input.runIdentity,
@@ -2877,8 +2921,10 @@ async function ownerWaitReap(input: {
     recovery_available: false,
     // Read-first: the exact baseline-bound target, then the original reconciliation; a redirect is
     // never a fresh-chat recommendation and never disproves an earlier Send.
-    next_action: (page.state === 'conversation_unavailable'
-      ? 'conversation unavailable (redirect; any earlier Send remains possibly delivered, no resend authority). ' : '')
+    next_action: ownerWaitIncomplete && record
+      ? replyIncompleteNextAction()
+      : (page.state === 'conversation_unavailable'
+        ? 'conversation unavailable (redirect; any earlier Send remains possibly delivered, no resend authority). ' : '')
       + boundTargetReadFirstNextAction(baselineBoundTarget(baseline)),
     ...(record ? turnTargetEnvelopeFields(undefined, record) : {}),
     ...(record?.send_count !== undefined ? { send_count: record.send_count } : {}),
@@ -3021,7 +3067,7 @@ export async function runWait(options: {
       && typeof candidate.launcher_started_at === 'string' && Boolean(candidate.launcher_started_at.trim())
       && typeof candidate.handoff_committed_at === 'string' && Boolean(candidate.handoff_committed_at.trim())
       && ['success', 'incident'].includes(candidate.lifecycle_outcome)
-      && ['not-sent', 'POSSIBLY_DELIVERED', 'landed'].includes(candidate.delivery)
+      && ['not-sent', 'POSSIBLY_DELIVERED', 'landed', 'delivered-incomplete'].includes(candidate.delivery)
       && typeof candidate.recovery_available === 'boolean'
       && typeof candidate.handoff_receipt_path === 'string'
       && candidate.handoff_receipt_path.length > 0;

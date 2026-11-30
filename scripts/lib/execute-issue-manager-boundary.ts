@@ -69,6 +69,7 @@ export const EXECUTE_ISSUE_TURN_CLASSIFICATION = {
   conversation_busy: 'recoverable',
   profile_busy: 'recoverable',
   incompatible_record: 'conditional',
+  reply_incomplete: 'recoverable',
 } as const satisfies Record<TurnState, ClassificationClass>;
 
 export const EXECUTE_ISSUE_PROBE_CLASSIFICATION = {
@@ -348,6 +349,24 @@ function recoverObservation(
     : defect(context, producer, 'read-only observation requires a retained CDP surface');
 }
 
+// #2907: a settled but cut reply needs one continuation turn in the same chat. The read-only
+// observation boundary cannot send, so it pauses with the producer's continuation step instead of
+// reobserving or accepting the partial text.
+function incompleteReplyPause(
+  context: ExecuteIssueManagerBoundaryContext,
+  producer: string,
+  value: JsonRecord,
+ ): ManagerBoundaryEvaluation {
+  return pause(
+    context,
+    producer,
+    'external:content_authority_conflict',
+    value,
+    text(value.next_action)
+      || 'the reply was cut short: send one continuation turn in the same chat; do not open a fresh chat or resend the original prompt',
+  );
+}
+
 function externalCauseFromText(value: string): ManagerExternalPauseCause | null {
   const lower = value.toLowerCase();
   if (/chrome|cdp|browser unavailable|browser_not_running/u.test(lower)) return 'external:chrome_not_running';
@@ -423,6 +442,8 @@ function classifyTurn(
     case 'profile_busy':
     case 'send_failed':
       return recoverObservation(context, producer, value, 'execute_owned_turn_reobserve');
+    case 'reply_incomplete':
+      return incompleteReplyPause(context, producer, value);
     case 'rate_limit':
       return exactRetainedIssueIdentity(value, context)
         ? recoverable(context, producer, 'execute_github_first_reconciliation', githubFirstAction(context))
@@ -543,6 +564,10 @@ function classifyProbe(
   const reason = text(value.reason);
   switch (status) {
     case 'ok': {
+      if (value.operation === 'harvest'
+        && (value.reply_state === 'reply_incomplete' || value.reply_complete === false)) {
+        return incompleteReplyPause(context, producer, value);
+      }
       // Only harvest commits an owned invocation's assistant reply. Its producer
       // reads the record by profile/invocation; the envelope has no identity echo.
       // Require the retained manager pair and the committed harvest result.

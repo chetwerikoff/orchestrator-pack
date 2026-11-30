@@ -1541,3 +1541,41 @@ describe('W3 ARCH17:36 retained-identity no-owned-prompt GitHub-first recheck', 
     }
   });
 });
+
+describe('#2907 cut reply is neither completed nor reobserved', () => {
+  const nextAction = 'reply_incomplete: send ONE continuation turn in the same chat';
+  const bound: ExecuteIssueManagerBoundaryContext = {
+    ...context, phase: 'implementation', targetId: 'target-2081', conversationUrl: undefined,
+    profile: '/operator/profile', invocationId: 'invocation-2907',
+  };
+
+  it('pauses on a reply_incomplete turn with the producer continuation step, not a read-only reobservation', () => {
+    const evaluated = classifyExecuteIssueManagerRecord(
+      turn('reply_incomplete', { cause: 'reply_end_line_missing', next_action: nextAction }), bound,
+    );
+    expect(evaluated.exitCode).not.toBe(0);
+    expect(evaluated.result).toMatchObject({ ok: false, cause: 'external:content_authority_conflict', pause: { remedy: nextAction } });
+    expect(actionOf(evaluated)).toBeNull();
+  });
+
+  it('does not accept a harvest envelope that reports reply_incomplete as completed', () => {
+    const harvested = probe('ok', {
+      operation: 'harvest', diagnostic_only: false, harvested: true, classifier: 'completed',
+      observation_phase: 'harvested', node: { role: 'assistant', ordinal: 1, message_id: 'owned-assistant-2907' },
+      output: '/tmp/owned-2907.txt', byte_length: 5, sha256: 'a'.repeat(64),
+    });
+    expect(classifyExecuteIssueManagerRecord(harvested, bound)).toMatchObject({
+      exitCode: 0, result: { ok: true, cause: 'execute_probe_observation_completed' },
+    });
+    for (const incomplete of [
+      { reply_state: 'reply_incomplete', reply_complete: false, delivery: 'delivered-incomplete', next_action: nextAction },
+      { reply_complete: false },
+    ]) {
+      const evaluated = classifyExecuteIssueManagerRecord({ ...harvested, ...incomplete }, bound);
+      expect(evaluated.exitCode).not.toBe(0);
+      expect(JSON.stringify(evaluated.result)).not.toContain('execute_probe_observation_completed');
+      expect(evaluated.result).toMatchObject({ ok: false, cause: 'external:content_authority_conflict' });
+    }
+    expect(classifyExecuteIssueManagerRecord({ ...harvested, reply_complete: true }, bound)).toMatchObject({ exitCode: 0 });
+  });
+});

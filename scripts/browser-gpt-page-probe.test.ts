@@ -34,6 +34,7 @@ import {
   type ProbeDependencies,
   type PublishOperations,
 } from './browser-gpt-page-probe.ts';
+import { wrapOwnedPromptPayload } from './chatgpt-browser-turn/owned-prompt-marker.ts';
 import { configuredProfileKey } from './chatgpt-browser-turn/storage-common.ts';
 import {
   admitStateLightTurnObservation,
@@ -2461,6 +2462,85 @@ test('harvest publishes a completed exact owned turn and remains workflow-author
     assert.equal(record.phase, 'harvested');
     assert.equal(record.primary?.sha256, sha256('FINAL'));
   });
+});
+
+async function harvestWithEndLinePrompt(
+  assistantText: string,
+  promptFor: (marker: string) => string,
+): Promise<{ result: Awaited<ReturnType<typeof runProbe>>; published: string; phase: string; storedComplete: boolean | undefined }> {
+  return withHarvestObservation('sent_unharvested', async ({ profile, cdp, invocationId, marker, output }) => {
+    let published = '';
+    const prompt = promptFor(marker);
+    const result = await runProbe({ operation: 'harvest', cdp, profile, invocationId, output }, deps({
+      listTargets: async () => [{
+        id: 'harvest-end-line', type: 'page', url: 'https://chatgpt.com/c/test', title: 'End line',
+        webSocketDebuggerUrl: 'ws://example/harvest-end-line',
+      }],
+      evaluate: async (_target, expression) => evaluateExpression(expression, [
+        new FakeNode('user', prompt, prompt, { 'data-message-id': 'u-end-line' }),
+        new FakeNode('assistant', assistantText, assistantText, { 'data-message-id': 'a-end-line' }),
+      ], false, 'https://chatgpt.com/c/test'),
+      publish: async (_destination, bytes) => { published = Buffer.from(bytes).toString('utf8'); },
+    }));
+    const record = readStateLightTurnObservation(configuredProfileKey(profile, cdp), invocationId);
+    return { result, published, phase: record.phase, storedComplete: record.primary?.reply_complete };
+  });
+}
+
+test('#2907 harvest: a reply ending with the end line is complete and published without it', async () => {
+  const end = `OPKTURNEND${'33'.repeat(16)}`;
+  const { result, published, phase, storedComplete } = await harvestWithEndLinePrompt(
+    `line one\n\n${end}`, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
+  );
+  assert.equal(result.status, 'ok');
+  assert.equal(result.harvested, true);
+  assert.equal(result.reply_complete, true);
+  assert.equal(result.reply_state, undefined);
+  assert.equal(published, 'line one');
+  assert.equal(phase, 'harvested');
+  assert.equal(storedComplete, true);
+});
+
+test('#2907 harvest: a reply cut mid code block is reply_incomplete with one same-chat continuation step', async () => {
+  const partial = '```python\ndef main():\n    retur';
+  const { result, published, storedComplete } = await harvestWithEndLinePrompt(
+    partial, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
+  );
+  // The cut classification is stored with the bytes, so a later reader never recovers it from the stripped file.
+  assert.equal(storedComplete, false);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.harvested, true);
+  assert.equal(result.reply_complete, false);
+  assert.equal(result.reply_state, 'reply_incomplete');
+  assert.equal(result.delivery, 'delivered-incomplete');
+  assert.match(String(result.next_action), /ONE continuation turn in the same chat/u);
+  assert.doesNotMatch(String(result.next_action), /OPKTURNEND/u);
+  assert.equal(published, partial);
+});
+
+test('#2907 harvest: an end line only quoted mid-reply is incomplete; quoted and repeated last is complete', async () => {
+  const end = `OPKTURNEND${'33'.repeat(16)}`;
+  const middle = await harvestWithEndLinePrompt(
+    `say ${end} at the end\nmore`, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
+  );
+  assert.equal(middle.result.reply_state, 'reply_incomplete');
+  const both = await harvestWithEndLinePrompt(
+    `say ${end} at the end\n${end}`, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
+  );
+  assert.equal(both.result.reply_complete, true);
+  assert.equal(both.published, `say ${end} at the end`);
+});
+
+test('#2907 harvest: a prompt sent before the end line existed is classified as before', async () => {
+  const { result, published, storedComplete } = await harvestWithEndLinePrompt(
+    'cut without any end line', (marker) => `${marker}\n\nold prompt`,
+  );
+  assert.equal(storedComplete, undefined);
+  assert.equal(result.harvested, true);
+  assert.equal(result.reply_state, undefined);
+  assert.equal(result.reply_complete, undefined);
+  assert.equal(result.delivery, undefined);
+  assert.equal(published, 'cut without any end line');
 });
 
 test('harvest recovers a sent_unbound observation from exactly one owned marker candidate', async () => {

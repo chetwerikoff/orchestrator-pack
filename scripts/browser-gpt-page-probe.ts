@@ -22,8 +22,11 @@ import {
   USER_MESSAGE_STYLE,
 } from './chatgpt-browser-turn/product-page-selectors.ts';
 import {
+  classifyOwnedReplyEnd,
   extractOwnedPromptMarkerToken,
   isOwnedPromptMarker,
+  promptCarriesEndLine,
+  replyIncompleteNextAction,
 } from './chatgpt-browser-turn/owned-prompt-marker.ts';
 import { configuredProfileKey } from './chatgpt-browser-turn/storage-common.ts';
 import {
@@ -2668,20 +2671,27 @@ async function runHarvestCore(
     window,
     deps,
   );
-  const bytes = Buffer.from(assistant.text, 'utf8');
-  if (bytes.byteLength !== assistant.byte_length || hashBytes(bytes) !== assistant.sha256) {
+  const witnessBytes = Buffer.from(assistant.text, 'utf8');
+  if (witnessBytes.byteLength !== assistant.byte_length || hashBytes(witnessBytes) !== assistant.sha256) {
     throw new ProbeError('stale_node', 'harvest_page_host_witness_mismatch');
   }
+  // #2907: a prompt that carried the end line owes a reply that ends with it. A prompt sent before
+  // the end line existed (no end line in the owned user row) is classified as before.
+  const endLineExpected = promptCarriesEndLine(window.owned.text, record.marker);
+  const replyEnd = endLineExpected ? classifyOwnedReplyEnd(assistant.text, record.marker) : undefined;
+  const outputText = replyEnd ? replyEnd.text : assistant.text;
+  const bytes = Buffer.from(outputText, 'utf8');
 
   const finalized = await finalizeStateLightPrimaryPublication({
     profileKey,
     invocationId: args.invocationId,
     target: args.output,
     bytes,
+    ...(replyEnd ? { replyComplete: replyEnd.complete } : {}),
     publish: async () => {
       if (deps.publishPrimary) {
         try {
-          return await deps.publishPrimary(args.output, args.invocationId, assistant.text);
+          return await deps.publishPrimary(args.output, args.invocationId, outputText);
         } catch (error) {
           return { state: 'error' as const, cause: boundedDetail(error) };
         }
@@ -2735,6 +2745,14 @@ async function runHarvestCore(
     byte_length: bytes.byteLength,
     sha256: hashBytes(bytes),
     converged: finalized.converged === true,
+    ...(replyEnd && !replyEnd.complete
+      ? {
+        reply_state: 'reply_incomplete',
+        reply_complete: false,
+        delivery: 'delivered-incomplete',
+        next_action: replyIncompleteNextAction(),
+      }
+      : replyEnd ? { reply_complete: true } : {}),
     ...(finalized.retirement_cleanup_required ? { retirement_cleanup_required: true } : {}),
     workflow_authority: 'none',
   };
