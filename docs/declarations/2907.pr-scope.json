@@ -14,6 +14,8 @@
     "scripts/chatgpt-browser-turn/state-light-session.test.ts",
     "scripts/chatgpt-browser-turn/state-light-session.ts",
     "scripts/chatgpt-browser-turn/state-light-turn-base.ts",
+    "scripts/chatgpt-browser-turn/state-light-turn-observation.test.ts",
+    "scripts/chatgpt-browser-turn/state-light-turn-observation.ts",
     "scripts/chatgpt-browser-turn/state-light-turn.test-fixtures.ts",
     "scripts/flow-manager-long-running-child.test.ts",
     "scripts/flow-manager-long-running-child.ts",
@@ -43,6 +45,8 @@
     "scripts/chatgpt-browser-turn/state-light-session.test.ts",
     "scripts/chatgpt-browser-turn/state-light-session.ts",
     "scripts/chatgpt-browser-turn/state-light-turn-base.ts",
+    "scripts/chatgpt-browser-turn/state-light-turn-observation.test.ts",
+    "scripts/chatgpt-browser-turn/state-light-turn-observation.ts",
     "scripts/chatgpt-browser-turn/state-light-turn.test-fixtures.ts",
     "scripts/flow-manager-long-running-child.test.ts",
     "scripts/flow-manager-long-running-child.ts",
@@ -50,5 +54,5 @@
     "scripts/lib/execute-issue-manager-boundary.ts",
     "scripts/toolchain/chatgpt-browser-turn.test.ts"
   ],
-  "source_revision": "7c1bd45631bcfb2bd5a2eee500052387badd8b0a"
+  "source_revision": "12e1b37ce8240e2219e6c3a831ca563ec3c7b07e"
 }
