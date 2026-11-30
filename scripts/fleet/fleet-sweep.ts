@@ -579,6 +579,22 @@ function withoutOpenCodeComposer(screen: string): string {
 // `✻ Cooked for 51s · done 11:01 AM`, OpenCode `▣  Build · glm-5.3 · 2m 3s`.
 const COMPLETION_BANNER_RE = /^(?:[✻✶✳✢✽*]\s+)?[A-Z][a-z]+ for \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*(?:\s+·\s+done(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)?$|^[A-Z][\w-]* · [^·]+ · \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*$/u;
 
+/**
+ * Join pane rows of one wrapped outcome. A row break normally stands for a space; a terminal that
+ * hard-wraps inside a 40-hex head SHA splits the token, so a hex tail and a hex head that together
+ * make exactly 40 digits rejoin without the space.
+ */
+export function joinWrappedRows(rows: readonly string[]): string {
+  let out = '';
+  for (const row of rows) {
+    if (!out) { out = row; continue; }
+    const tail = /(?:^|\s)([0-9a-f]{1,39})$/u.exec(out)?.[1];
+    const head = /^([0-9a-f]{1,39})(?=\s|$)/u.exec(row)?.[1];
+    out += tail && head && tail.length + head.length === 40 ? row : ' ' + row;
+  }
+  return out.trim();
+}
+
 // Only the final own response is an outcome. A park quoted in a tool result, instruction,
 // table or older response does not authorize waiting. Wrapped outcome lines are joined.
 export function ownPaneOutcome(screen: string): { wait?: string; acknowledgment: boolean } {
@@ -610,7 +626,7 @@ export function ownPaneOutcome(screen: string): { wait?: string; acknowledgment:
   // The last PARKED line wins over a trailing completion banner; the banner never joins its reason.
   const own = start < 0 ? spoken
     : [...spoken.slice(0, start + 1), ...spoken.slice(start + 1).filter((line) => !COMPLETION_BANNER_RE.test(line))];
-  const response = own.slice(Math.max(0, start)).join(' ').trim();
+  const response = joinWrappedRows(own.slice(Math.max(0, start)));
   const context = own.slice(0, Math.max(0, start));
   const newOutcome = /\?\s*$|\b(?:STOPPED|done|finished|handed[- ]off|worker_done|error)\b/iu;
   // A blank paragraph does not terminate a foreign tool or incoming User boundary.
