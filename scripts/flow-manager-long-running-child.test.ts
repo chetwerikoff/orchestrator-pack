@@ -48,6 +48,7 @@ import {
   resolveDurableArtifactPath,
   resolveDurableArtifactRoot,
   completedDespiteProofVeto,
+  incompleteDespiteProofVeto,
   sameHandoffIdentity,
   validateLaunchPreSpawn,
   invocationReceiptLocatorPath,
@@ -5296,6 +5297,8 @@ describe('Issue #2524: final persisted no-result terminal projection', () => {
     childResult?: TurnResultV1 | ((profileKey: string, invocationId: string) => TurnResultV1);
     cancellationDependencies?: LaunchConfig['cancellationDependencies'];
     conversationLocator?: string;
+    /** #2907: end-line classification stored with the harvested primary. */
+    replyComplete?: boolean;
   }) {
     const root = tempDir('opk-2524-terminal-');
     vi.stubEnv('CHATGPT_BROWSER_TURN_STATE_DIR', join(root, 'state'));
@@ -5305,7 +5308,7 @@ describe('Issue #2524: final persisted no-result terminal projection', () => {
     const cdp = 'http://127.0.0.1:1';
     const invocationId = 'inv-2524-synthetic';
     const profileKey = configuredProfileKey(profile, cdp);
-    let primary: { target: string; byte_length: number; sha256: string } | undefined;
+    let primary: { target: string; byte_length: number; sha256: string; reply_complete?: boolean } | undefined;
 
     if (input.phase) {
       admitStateLightTurnObservation({
@@ -5339,7 +5342,10 @@ describe('Issue #2524: final persisted no-result terminal projection', () => {
               const target = join(root, 'primary.txt');
               const bytes = Buffer.from(input.reply, 'utf8');
               writeFileSync(target, bytes);
-              primary = bindPrimaryPublication({ profileKey, invocationId, target, bytes }).primary;
+              primary = bindPrimaryPublication({
+                profileKey, invocationId, target, bytes,
+                ...(input.replyComplete === undefined ? {} : { replyComplete: input.replyComplete }),
+              }).primary;
             }
             transitionStateLightTurnObservation({
               profileKey, invocationId, phase: 'harvested', reason: 'fixture_harvested',
@@ -5425,6 +5431,19 @@ describe('Issue #2524: final persisted no-result terminal projection', () => {
       },
     });
     expect(JSON.stringify(envelope)).not.toContain(reply);
+  });
+
+  it('#2907: a child that never reports after a cut harvest is delivered-incomplete with the continuation, not landed', async () => {
+    const { envelope, exitCode } = await savedTerminal({
+      phase: 'harvested', sendCount: 1, reply: 'def f():\n    retur', replyComplete: false, heartbeat: true,
+    });
+    expect(exitCode).toBe(1);
+    expect(envelope).toMatchObject({
+      lifecycle_outcome: 'incident', incident: 'child_terminal_result_missing',
+      delivery: 'delivered-incomplete', send_count: 1,
+    });
+    expect(envelope.delivery).not.toBe('landed');
+    expect(String(envelope.next_action)).toMatch(/ONE continuation turn in the same chat/u);
   });
 
   it.each(['mutated', 'truncated', 'unreadable', 'symlink'] as const)(
@@ -5652,6 +5671,44 @@ describe('Issue #2524: final persisted no-result terminal projection', () => {
       });
       expect(exitCode).toBe(1);
       expect(envelope).toMatchObject({ lifecycle_outcome: 'incident', turn_result_state: 'no_reply' });
+    });
+
+    it.each(vetoes)('#2907: projects %s/%s with a verified harvested CUT reply as reply_incomplete, never success or landed', async (state, cause) => {
+      const { envelope, exitCode } = await savedTerminal({
+        phase: 'harvested', sendCount: 1, reply: 'def f():\n    retur', replyComplete: false, childResult: proofOnly(state, cause),
+      });
+      expect(exitCode).toBe(1);
+      expect(envelope).toMatchObject({
+        lifecycle_outcome: 'incident', incident: 'child_turn_state:reply_incomplete',
+        delivery: 'delivered-incomplete', turn_result_state: 'reply_incomplete',
+        turn_result_cause: 'reply_end_line_missing', send_count: 1,
+      });
+      expect(envelope.delivery).not.toBe('landed');
+      expect(String(envelope.next_action)).toMatch(/ONE continuation turn in the same chat/u);
+      expect(String(envelope.next_action)).not.toContain('stale recovery advice');
+    });
+
+    it('#2907: a harvested reply stored as complete still projects success, and a legacy binding is unchanged', async () => {
+      for (const replyComplete of [true, undefined]) {
+        const { envelope, exitCode } = await savedTerminal({
+          phase: 'harvested', sendCount: 1, reply: 'synthetic reply!!',
+          ...(replyComplete === undefined ? {} : { replyComplete }),
+          childResult: proofOnly('observation_uncertain', 'transcript_continuity_unproven'),
+        });
+        expect(exitCode).toBe(0);
+        expect(envelope).toMatchObject({ lifecycle_outcome: 'success', delivery: 'landed', turn_result_state: 'ok' });
+      }
+    });
+
+    it('#2907: a verified cut harvest is decided incomplete, not completed', () => {
+      const cut = { harvestedPrimaryVerified: true, harvestedReplyIncomplete: true };
+      const base = { state: 'observation_uncertain', cause: 'transcript_continuity_unproven', resolved_send_count: 1 } as const;
+      expect(completedDespiteProofVeto(base, cut)).toBe(false);
+      expect(incompleteDespiteProofVeto(base, cut)).toBe(true);
+      expect(incompleteDespiteProofVeto(base, { harvestedPrimaryVerified: true, harvestedReplyIncomplete: false })).toBe(false);
+      expect(incompleteDespiteProofVeto(base, { harvestedPrimaryVerified: true })).toBe(false);
+      expect(incompleteDespiteProofVeto(base, { harvestedPrimaryVerified: false, harvestedReplyIncomplete: true })).toBe(false);
+      expect(incompleteDespiteProofVeto({ ...base, resolved_send_count: 0 }, cut)).toBe(false);
     });
 
     it('decides from the verified harvest flag and a counted Send only', () => {

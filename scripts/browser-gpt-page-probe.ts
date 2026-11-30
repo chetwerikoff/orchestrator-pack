@@ -2687,6 +2687,7 @@ async function runHarvestCore(
     invocationId: args.invocationId,
     target: args.output,
     bytes,
+    ...(replyEnd ? { replyComplete: replyEnd.complete } : {}),
     publish: async () => {
       if (deps.publishPrimary) {
         try {

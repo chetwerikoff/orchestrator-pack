@@ -7226,18 +7226,24 @@ async function runTurnCore(
       sendCount = 1;
       ownedPromptEverSeen = true;
       markerDerivedSend = verified.sendWitness === 'owned_marker';
+      // #2907: the probe stored the reply's end-line classification with the bytes. A cut reply is
+      // never reported ok; the output holds its partial text.
+      const incomplete = verified.replyComplete === false;
       return {
         page, browser,
         publicationState: 'committed_ok',
         ...(ownedConversationUrl ? { profileKey, ownedConversationUrl } : {}),
         ...(ownershipForfeited ? { ownershipForfeited: true } : {}),
         result: compactResult(
-          'ok', 'none', 'completed_page_probe_primary',
+          incomplete ? 'reply_incomplete' : 'ok',
+          incomplete ? 'invocation' : 'none',
+          incomplete ? 'reply_end_line_missing' : 'completed_page_probe_primary',
           invocationId, profileKey, 1, pollCount, navigation, incidents,
           {
             ...(sendAttempted ? { send_attempted: true } : {}),
             ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
             output: { byte_length: verified.byteLength, sha256: verified.sha256 },
+            ...(incomplete ? { next_action: replyIncompleteNextAction(marker) } : {}),
           },
           journalWriteFailed,
         ),
@@ -7338,6 +7344,7 @@ async function runTurnCore(
         invocationId,
         target: destination.finalPath,
         bytes: reply,
+        replyComplete: replyEnd.complete,
         publish: () => publishStateLightReply(destination.finalPath, invocationId, reply),
       });
       if (publication.state !== 'committed_ok') {
@@ -8777,6 +8784,7 @@ async function runTurnCore(
             invocationId,
             target: destination.finalPath,
             bytes: publishedReply,
+            replyComplete: replyEnd.complete,
             publish: () => publishStateLightReply(
               destination.finalPath,
               invocationId,

@@ -2467,7 +2467,7 @@ test('harvest publishes a completed exact owned turn and remains workflow-author
 async function harvestWithEndLinePrompt(
   assistantText: string,
   promptFor: (marker: string) => string,
-): Promise<{ result: Awaited<ReturnType<typeof runProbe>>; published: string; phase: string }> {
+): Promise<{ result: Awaited<ReturnType<typeof runProbe>>; published: string; phase: string; storedComplete: boolean | undefined }> {
   return withHarvestObservation('sent_unharvested', async ({ profile, cdp, invocationId, marker, output }) => {
     let published = '';
     const prompt = promptFor(marker);
@@ -2483,13 +2483,13 @@ async function harvestWithEndLinePrompt(
       publish: async (_destination, bytes) => { published = Buffer.from(bytes).toString('utf8'); },
     }));
     const record = readStateLightTurnObservation(configuredProfileKey(profile, cdp), invocationId);
-    return { result, published, phase: record.phase };
+    return { result, published, phase: record.phase, storedComplete: record.primary?.reply_complete };
   });
 }
 
 test('#2907 harvest: a reply ending with the end line is complete and published without it', async () => {
   const end = `OPKTURNEND${'33'.repeat(16)}`;
-  const { result, published, phase } = await harvestWithEndLinePrompt(
+  const { result, published, phase, storedComplete } = await harvestWithEndLinePrompt(
     `line one\n\n${end}`, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
   );
   assert.equal(result.status, 'ok');
@@ -2498,13 +2498,16 @@ test('#2907 harvest: a reply ending with the end line is complete and published 
   assert.equal(result.reply_state, undefined);
   assert.equal(published, 'line one');
   assert.equal(phase, 'harvested');
+  assert.equal(storedComplete, true);
 });
 
 test('#2907 harvest: a reply cut mid code block is reply_incomplete with one same-chat continuation step', async () => {
   const partial = '```python\ndef main():\n    retur';
-  const { result, published } = await harvestWithEndLinePrompt(
+  const { result, published, storedComplete } = await harvestWithEndLinePrompt(
     partial, (marker) => wrapOwnedPromptPayload(marker, 'prompt'),
   );
+  // The cut classification is stored with the bytes, so a later reader never recovers it from the stripped file.
+  assert.equal(storedComplete, false);
   assert.equal(result.status, 'ok');
   assert.equal(result.harvested, true);
   assert.equal(result.reply_complete, false);
@@ -2529,9 +2532,10 @@ test('#2907 harvest: an end line only quoted mid-reply is incomplete; quoted and
 });
 
 test('#2907 harvest: a prompt sent before the end line existed is classified as before', async () => {
-  const { result, published } = await harvestWithEndLinePrompt(
+  const { result, published, storedComplete } = await harvestWithEndLinePrompt(
     'cut without any end line', (marker) => `${marker}\n\nold prompt`,
   );
+  assert.equal(storedComplete, undefined);
   assert.equal(result.harvested, true);
   assert.equal(result.reply_state, undefined);
   assert.equal(result.reply_complete, undefined);

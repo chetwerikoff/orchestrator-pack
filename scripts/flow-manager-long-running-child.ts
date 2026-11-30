@@ -46,6 +46,7 @@ import { loadChromium, normalizeConversationUrl } from './chatgpt-browser-turn/u
 import { releaseCdpBrowser } from './chatgpt-browser-turn/browser-session.ts';
 import { recoveryMarkerCardinality } from './chatgpt-browser-turn/state-light-turn-recovery.ts';
 import { POST_SEND_PROOF_VETO_CAUSES } from './chatgpt-browser-turn/state-light-turn-base.ts';
+import { replyIncompleteNextAction } from './chatgpt-browser-turn/owned-prompt-marker.ts';
 import {
   listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath, withCurrentWorkerAssignmentFence,
   type WorkerAssignmentRecord,
@@ -1142,6 +1143,8 @@ interface FinalObservationProjection {
   readonly replyDiagnostics?: Record<string, unknown>;
   /** The exact observation record holds a harvested primary whose bytes still match. */
   readonly harvestedPrimaryVerified: boolean;
+  /** #2907: the harvested primary was stored as a reply without its end line (cut short). */
+  readonly harvestedReplyIncomplete: boolean;
 }
 
 /** #2873: the single post-send proof-veto list is owned by the turn base. */
@@ -1152,6 +1155,28 @@ export { POST_SEND_PROOF_VETO_CAUSES };
  * carries a verified harvested reply is that completed reply, not a recovery case.
  */
 export function completedDespiteProofVeto(
+  candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
+  observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'>
+    & Partial<Pick<FinalObservationProjection, 'harvestedReplyIncomplete'>> | null,
+): boolean {
+  return proofVetoWithVerifiedHarvest(candidate, observation)
+    && observation?.harvestedReplyIncomplete !== true;
+}
+
+/**
+ * #2907: the same proof-only result whose verified harvested reply was stored without its end
+ * line is a cut reply, not a completed one and not a recovery case.
+ */
+export function incompleteDespiteProofVeto(
+  candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
+  observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'>
+    & Partial<Pick<FinalObservationProjection, 'harvestedReplyIncomplete'>> | null,
+): boolean {
+  return proofVetoWithVerifiedHarvest(candidate, observation)
+    && observation?.harvestedReplyIncomplete === true;
+}
+
+function proofVetoWithVerifiedHarvest(
   candidate: Pick<ParsedTurnResult, 'state' | 'cause' | 'resolved_send_count'>,
   observation: Pick<FinalObservationProjection, 'harvestedPrimaryVerified'> | null,
 ): boolean {
@@ -1188,6 +1213,7 @@ function finalObservationProjection(
   )) return null;
 
   const harvestedPrimary = record.phase === 'harvested' && Boolean(record.primary);
+  const harvestedReplyIncomplete = harvestedPrimary && record.primary?.reply_complete === false;
   const preDispatch = candidate?.send_attempted !== true
     && (record.phase === 'prepared'
       || (record.phase === 'not_sent' && record.transition_reason === 'terminal_pre_send'))
@@ -1232,11 +1258,13 @@ function finalObservationProjection(
 
   return {
     record, cdp,
-    delivery: harvestedPrimary || ((record.send_count ?? 0) === 1
-      && (record.owned_marker_confirmed || record.send_witness === 'owned_marker'))
-      ? 'landed' : preDispatch ? 'not-sent' : 'POSSIBLY_DELIVERED',
+    delivery: harvestedReplyIncomplete ? 'delivered-incomplete'
+      : harvestedPrimary || ((record.send_count ?? 0) === 1
+        && (record.owned_marker_confirmed || record.send_witness === 'owned_marker'))
+        ? 'landed' : preDispatch ? 'not-sent' : 'POSSIBLY_DELIVERED',
     ...(replyDiagnostics ? { replyDiagnostics } : {}),
     harvestedPrimaryVerified,
+    harvestedReplyIncomplete,
   };
 }
 
@@ -1278,6 +1306,7 @@ async function persistedTerminalEvidence(
     observed_invocation_id: record.invocation_id,
     ...(record.send_count !== undefined ? { send_count: record.send_count } : {}),
     delivery: observed.delivery,
+    ...(observed.harvestedReplyIncomplete ? { next_action: replyIncompleteNextAction(record.marker) } : {}),
     recovery_available: Boolean(locator),
     ...(locator ? { conversation_locator: locator } : {}),
     ...turnTargetEnvelopeFields(undefined, record),
@@ -1631,7 +1660,16 @@ async function finalizeCandidatePath(
   // #2873: keep the original cause for audit; the verified harvested reply makes the turn `ok`.
   const candidate: ParsedTurnResult = completedDespiteProofVeto(capturedCandidate, candidateObservation)
     ? (({ next_action: _staleRecoveryAction, ...completed }) => ({ ...completed, state: 'ok' as const }))(capturedCandidate)
-    : capturedCandidate;
+    : incompleteDespiteProofVeto(capturedCandidate, candidateObservation)
+      // #2907: a verified harvest stored without its end line is a cut reply; replace stale
+      // recovery advice with the one same-chat continuation step.
+      ? (({ next_action: _staleRecoveryAction, ...cut }) => ({
+        ...cut,
+        state: 'reply_incomplete' as const,
+        cause: 'reply_end_line_missing',
+        next_action: replyIncompleteNextAction(candidateObservation!.record.marker),
+      }))(capturedCandidate)
+      : capturedCandidate;
   const provenNoDispatch = affirmativelyNotDispatched(candidate, candidateObservation);
   const candidateBound = candidateBoundToInvocation(config, candidate, candidateObservation);
   const withEffect = (envelope: TerminalEnvelope): Promise<TerminalEnvelope> =>
@@ -2860,9 +2898,13 @@ async function ownerWaitReap(input: {
     try {
       const bytes = readFileSync(record.primary.target);
       if (bytes.byteLength === record.primary.byte_length
-        && createHash('sha256').update(bytes).digest('hex') === record.primary.sha256) delivery = 'landed';
+        && createHash('sha256').update(bytes).digest('hex') === record.primary.sha256) {
+        // #2907: a primary stored as a cut reply is delivered, never landed.
+        delivery = record.primary.reply_complete === false ? 'delivered-incomplete' : 'landed';
+      }
     } catch { /* unreadable primary stays possible delivery */ }
   }
+  const ownerWaitIncomplete = delivery === 'delivered-incomplete';
   const envelope: TerminalEnvelope = {
     schema: TERMINAL_SCHEMA,
     run_identity: input.runIdentity,
@@ -2879,8 +2921,10 @@ async function ownerWaitReap(input: {
     recovery_available: false,
     // Read-first: the exact baseline-bound target, then the original reconciliation; a redirect is
     // never a fresh-chat recommendation and never disproves an earlier Send.
-    next_action: (page.state === 'conversation_unavailable'
-      ? 'conversation unavailable (redirect; any earlier Send remains possibly delivered, no resend authority). ' : '')
+    next_action: ownerWaitIncomplete && record
+      ? replyIncompleteNextAction(record.marker)
+      : (page.state === 'conversation_unavailable'
+        ? 'conversation unavailable (redirect; any earlier Send remains possibly delivered, no resend authority). ' : '')
       + boundTargetReadFirstNextAction(baselineBoundTarget(baseline)),
     ...(record ? turnTargetEnvelopeFields(undefined, record) : {}),
     ...(record?.send_count !== undefined ? { send_count: record.send_count } : {}),

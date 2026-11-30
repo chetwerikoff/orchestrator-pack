@@ -28,6 +28,7 @@ import {
   classifyOwnedReplyEnd,
   generateOwnedPromptMarker,
   ownedPromptMarkerMatches,
+  replyIncompleteNextAction,
   wrapOwnedPromptPayload,
 } from './owned-prompt-marker.ts';
 import {
@@ -113,6 +114,8 @@ export interface SessionPayloadRecord {
   readonly state?: TurnState;
   readonly scope?: FailureScope;
   readonly cause?: string;
+  /** #2907: the one same-chat continuation step of a reply_incomplete payload. */
+  readonly next_action?: string;
   readonly output?: SessionDigest;
 }
 
@@ -126,6 +129,7 @@ export interface SessionPayloadSummary {
   readonly state?: TurnState;
   readonly scope?: FailureScope;
   readonly cause?: string;
+  readonly next_action?: string;
   readonly output?: SessionDigest;
 }
 
@@ -140,6 +144,8 @@ export interface SessionResultV1 {
   readonly state: TurnState;
   readonly scope: FailureScope;
   readonly cause: string;
+  /** #2907: the same-chat continuation step when the decisive payload ended reply_incomplete. */
+  readonly next_action?: string;
   readonly attach_attempts?: number;
   readonly exit_code: number;
   readonly cleanup: ResourceCleanupOutcome;
@@ -656,6 +662,8 @@ function activeTerminalRecord(payload: MutablePayloadState): SessionPayloadRecor
       scope: payload.terminal.scope,
       cause: payload.terminal.cause,
     } : {}),
+    ...(payload.terminal?.state === 'reply_incomplete' && payload.expectedMarker
+      ? { next_action: replyIncompleteNextAction(payload.expectedMarker) } : {}),
     ...(payload.output ? { output: payload.output } : {}),
   };
 }
@@ -1359,6 +1367,7 @@ function buildSessionResult(
     state: aggregateTuple.state,
     scope: aggregateTuple.scope,
     cause: aggregateTuple.cause,
+    ...(firstNonClean?.next_action ? { next_action: firstNonClean.next_action } : {}),
     ...(state.attachAttempts !== undefined ? { attach_attempts: state.attachAttempts } : {}),
     exit_code: turnExitCode(aggregateTuple.state),
     cleanup,
@@ -1375,6 +1384,7 @@ function buildSessionResult(
       send_count: record.send_count,
       ...(record.expected_marker ? { expected_marker: record.expected_marker } : {}),
       ...(record.state ? { state: record.state, scope: record.scope!, cause: record.cause! } : {}),
+      ...(record.next_action ? { next_action: record.next_action } : {}),
       ...(record.output ? { output: record.output } : {}),
     })),
   };

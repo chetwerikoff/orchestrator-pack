@@ -4863,6 +4863,55 @@ describe('state-light fresh conversation collision recovery', () => {
     expect(turn.getSends()).toBe(1);
   });
 
+  it('#2907: a probe primary stored as a cut reply during an in-flight post-Send transcript read stays reply_incomplete, never ok', async () => {
+    const prompt = 'POST-SEND-PROBE-RACE-CUT';
+    const invocationId = randomUUID();
+    const output = join(stateDir, 'external-harvest-mid-read-cut.txt');
+    const externalReply = 'def f():\n    retur';
+    const turn = makeLoserPage(prompt, 'LOCAL-UNTRUSTED', undefined, true);
+    const originalLocator = turn.page.locator.getMockImplementation()!;
+    let injected = false;
+    turn.page.locator.mockImplementation((selector: string) => {
+      const locator = originalLocator(selector);
+      if (selector !== MESSAGE_NODE_SELECTOR || typeof locator.evaluateAll !== 'function') return locator;
+      const observe = locator.evaluateAll.bind(locator);
+      return {
+        ...locator,
+        evaluateAll: async (...args: any[]) => {
+          if (!injected && turn.getSends() === 1) {
+            const record = readStateLightTurnObservation('collision-profile', invocationId);
+            if (record.phase === 'sent_unbound' || record.phase === 'sent_unharvested') {
+              injected = true;
+              const publication = await finalizeStateLightPrimaryPublication({
+                profileKey: 'collision-profile',
+                invocationId,
+                target: output,
+                bytes: Buffer.from(externalReply, 'utf8'),
+                replyComplete: false,
+                publish: () => publishStateLightReply(output, invocationId, externalReply),
+              });
+              expect(publication.state).toBe('committed_ok');
+              expect(readStateLightTurnObservation('collision-profile', invocationId).phase).toBe('harvested');
+            }
+          }
+          return observe(...args);
+        },
+      };
+    });
+    mocks.readStableInput.mockImplementationOnce(() => stableTurnInput(prompt));
+    const outcome = await runNewChatTurn(turn.page, output, '90000', invocationId);
+    expect(injected).toBe(true);
+    expect(outcome.result, JSON.stringify(outcome.result)).toMatchObject({
+      state: 'reply_incomplete', cause: 'reply_end_line_missing', scope: 'invocation', send_count: 1,
+      output: { byte_length: Buffer.byteLength(externalReply) },
+    });
+    expect(String(outcome.result.next_action)).toMatch(/ONE continuation turn in the same chat/u);
+    expect(outcome.code).not.toBe(0);
+    expect(readFileSync(output, 'utf8')).toBe(externalReply);
+    expect(readStateLightTurnObservation('collision-profile', invocationId).phase).toBe('harvested');
+    expect(turn.getSends()).toBe(1);
+  });
+
   it('surfaces committed post-send observation retirement cleanup without resend', async () => {
     const prompt = 'PROMPT-CLEANUP-POST-SEND';
     const invocationId = randomUUID();
@@ -6486,6 +6535,82 @@ describe('Issue #1283 production runStateLightTurn recovery integration', () => 
       state: 'ok', cause: 'completed_page_probe_primary', send_count: 1,
       cleanup: 'unconfirmed',
     });
+    expect(readStateLightTurnObservation('collision-profile', invocationId).phase).toBe('harvested');
+    expect(readFileSync(output, 'utf8')).toBe(reply);
+    expect(original.getSends()).toBe(1);
+    expect(original.page.close).not.toHaveBeenCalled();
+    expect(recoveredClose).not.toHaveBeenCalled();
+  });
+
+  it('#2907: a concurrently harvested probe primary stored as a cut reply ends reply_incomplete after recovery census, never ok', async () => {
+    const prompt = 'RECOVERY-PROBE-COMMIT-RACE-CUT';
+    const reply = 'def f():\n    retur';
+    const invocationId = randomUUID();
+    const output = join(integrationStateDir, 'recovery-probe-committed-cut.txt');
+    let lost = false;
+    let injected = false;
+    const original = makeLoserPage(prompt, 'UNTRUSTED-ORIGINAL', () => { lost = true; }, true);
+    proveCreatedPageRemainsVisibleToCdp(original.page);
+    // Admit a lost Page only after the physical Send was recorded. This
+    // specifically exercises a probe commit during recovery, not zero-witness
+    // dispatching recovery while the initial Page is still sending.
+    let admittedLoss = false;
+    original.page.isClosed.mockImplementation(() => {
+      if (admittedLoss) return true;
+      if (!lost) return false;
+      try {
+        admittedLoss = ['sent_unbound', 'sent_unharvested', 'harvested']
+          .includes(readStateLightTurnObservation('collision-profile', invocationId).phase);
+      } catch { /* Observation is not committed yet. */ }
+      return admittedLoss;
+    });
+    const originalLocator = original.page.locator.getMockImplementation()!;
+    original.page.locator.mockImplementation((selector: string) =>
+      lost && selector === USER_MESSAGE_SELECTOR
+        ? collectionLocator([]) : originalLocator(selector));
+    const recoveredClose = vi.fn(async () => undefined);
+    const recovered: any = {
+      __fakeBrowserGptPage: true,
+      url: () => SHARED_CONV,
+      isClosed: () => false,
+      close: recoveredClose,
+      locator: (selector: string) => {
+        if (selector === USER_MESSAGE_SELECTOR) {
+          return {
+            count: async () => 1,
+            nth: () => ({
+              innerText: async () => {
+                if (!injected) {
+                  injected = true;
+                  const before = readStateLightTurnObservation('collision-profile', invocationId);
+                  expect(['sent_unbound', 'sent_unharvested']).toContain(before.phase);
+                  const publication = await finalizeStateLightPrimaryPublication({
+                    profileKey: 'collision-profile', invocationId, target: output,
+                    bytes: Buffer.from(reply, 'utf8'),
+                    replyComplete: false,
+                    publish: () => publishStateLightReply(output, invocationId, reply),
+                  });
+                  expect(publication.state).toBe('committed_ok');
+                }
+                return `${TEST_OWNED_MARKER}\n\n${prompt}`;
+              },
+            }),
+          };
+        }
+        return scalarLocator();
+      },
+    };
+    const browser = browserWithPages(original.page, [recovered], () => true);
+    mocks.browserQueue.push(browser);
+    mocks.readStableInput.mockImplementationOnce(() => stableTurnInput(prompt));
+    const result = await runProductionNewChat(output, '90000', '1000', invocationId);
+    expect(injected).toBe(true);
+    expect(result.result, JSON.stringify(result.result)).toMatchObject({
+      state: 'reply_incomplete', cause: 'reply_end_line_missing', send_count: 1,
+      cleanup: 'unconfirmed',
+    });
+    expect(String(result.result.next_action)).toMatch(/ONE continuation turn in the same chat/u);
+    expect(result.code).not.toBe(0);
     expect(readStateLightTurnObservation('collision-profile', invocationId).phase).toBe('harvested');
     expect(readFileSync(output, 'utf8')).toBe(reply);
     expect(original.getSends()).toBe(1);

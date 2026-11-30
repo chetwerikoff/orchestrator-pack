@@ -1202,7 +1202,19 @@ describe('Issue #2536: current session harvest in a long reused chat', () => {
     if (!endLine) {
       expect(harness.metrics.sends).toBe(1);
       expect(published).toHaveLength(1);
-      expect(aggregate(harness.stream)).toMatchObject({ state: 'reply_incomplete', total_send_count: 1 });
+      const result = aggregate(harness.stream) as Record<string, any>;
+      expect(result).toMatchObject({ state: 'reply_incomplete', total_send_count: 1 });
+      // The one continuation step is exposed on the decisive aggregate and the payload, bound to this nonce.
+      const marker = result.payloads[0].expected_marker as string;
+      expect(marker).toMatch(/^OPKTURNV1[0-9a-f]{32}$/u);
+      expect(result.next_action).toMatch(/ONE continuation turn in the same chat/u);
+      expect(result.next_action).toContain(`OPKTURNEND${marker.slice('OPKTURNV1'.length)}`);
+      expect(result.payloads[0].next_action).toBe(result.next_action);
+      // Never resend; the remaining payload stays unattempted.
+      expect(result.payloads[1]).toMatchObject({ send_count: 0, delivery_state: 'not_attempted' });
+      expect(result.payloads[1]).not.toHaveProperty('next_action');
+    } else {
+      expect(aggregate(harness.stream)).not.toHaveProperty('next_action');
     }
   });
 
