@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { InputSnapshot } from './input.ts';
 import { STATE_LIGHT_NAVIGATION_TIMEOUT_MS, STATE_LIGHT_OWNER_PRE_DISPATCH_MS } from './state-light-fresh-conversation.ts';
 import { classifyPageObservation } from './state-light-turn-base.ts';
+import { ownedPromptEndLine } from './owned-prompt-marker.ts';
 import {
   COMPOSER_SELECTOR,
   MESSAGE_AUTHOR_ROLE_ATTR,
@@ -119,7 +120,7 @@ function makeHarness(
             expect(key).toBe('Enter');
             metrics.sends += 1;
             messages.push({ role: 'user', text: composerText });
-            messages.push({ role: 'assistant', text: `reply-${metrics.sends}` });
+            messages.push({ role: 'assistant', text: withEndLine(composerText, `reply-${metrics.sends}`) });
           },
         };
       }
@@ -128,7 +129,7 @@ function makeHarness(
         click: async () => {
           metrics.sends += 1;
           messages.push({ role: 'user', text: composerText });
-          messages.push({ role: 'assistant', text: `reply-${metrics.sends}` });
+          messages.push({ role: 'assistant', text: withEndLine(composerText, `reply-${metrics.sends}`) });
         },
       };
       if (selector === MESSAGE_NODE_SELECTOR && options.atomicRows) {
@@ -260,6 +261,12 @@ function records(stream: CaptureStream): SessionPayloadRecord[] {
 
 function aggregate(stream: CaptureStream): SessionResultV1 | undefined {
   return stream.lines.find((value): value is SessionResultV1 => (value as any).schema === 'session-result/v1');
+}
+
+/** #2907: a finished reply to an owned prompt ends with the end line the prompt asked for. */
+function withEndLine(ownedText: string, reply: string): string {
+  const marker = /OPKTURNV1[0-9a-f]{32}/u.exec(ownedText)?.[0];
+  return marker ? `${reply}\n\n${ownedPromptEndLine(marker)}` : reply;
 }
 
 describe('state-light explicit session mode', () => {
@@ -690,7 +697,7 @@ describe('state-light explicit session mode', () => {
         const key = predecessorSettled ? changedKey : predecessorKey;
         const messages = [
           { role: 'user' as const, text: markerText },
-          { role: 'assistant' as const, text: 'reply-1' },
+          { role: 'assistant' as const, text: withEndLine(markerText, 'reply-1') },
         ];
         return {
           messages,
@@ -700,7 +707,7 @@ describe('state-light explicit session mode', () => {
             complete: true,
             carriers: [
               { role: 'user' as const, text: markerText, key, fingerprint: 'user-1', domIndex: 0 },
-              { role: 'assistant' as const, text: 'reply-1', key: 'data-message-id:assistant-key-12345678', fingerprint: 'reply-1', domIndex: 1 },
+              { role: 'assistant' as const, text: withEndLine(markerText, 'reply-1'), key: 'data-message-id:assistant-key-12345678', fingerprint: 'reply-1', domIndex: 1 },
             ],
           },
         };
@@ -747,11 +754,11 @@ describe('state-light explicit session mode', () => {
         const messages = markerVisible
           ? [
             { role: 'user' as const, text: markerText },
-            { role: 'assistant' as const, text: 'reply-1' },
+            { role: 'assistant' as const, text: withEndLine(markerText, 'reply-1') },
           ]
           : [
             { role: 'user' as const, text: 'markerless predecessor' },
-            { role: 'assistant' as const, text: 'reply-1' },
+            { role: 'assistant' as const, text: withEndLine(markerText, 'reply-1') },
           ];
         return {
           messages,
@@ -761,7 +768,7 @@ describe('state-light explicit session mode', () => {
             complete: true,
             carriers: [
               { role: 'user' as const, text: messages[0]!.text, key: predecessorKey, fingerprint: 'user-1', domIndex: 0 },
-              { role: 'assistant' as const, text: 'reply-1', key: markerVisible ? 'data-message-id:assistant-key-12345678' : predecessorKey, fingerprint: 'reply-1', domIndex: 1 },
+              { role: 'assistant' as const, text: withEndLine(markerText, 'reply-1'), key: markerVisible ? 'data-message-id:assistant-key-12345678' : predecessorKey, fingerprint: 'reply-1', domIndex: 1 },
             ],
           },
         };
@@ -1119,7 +1126,7 @@ describe('Issue #2536: current session harvest in a long reused chat', () => {
         return harvestObservation2536([
           ...history,
           { role: 'user', text: ownedText, key },
-          { role: 'assistant', text: reply, key: 'data-message-id:current-assistant-x-2536' },
+          { role: 'assistant', text: withEndLine(ownedText, reply), key: 'data-message-id:current-assistant-x-2536' },
         ], true);
       },
       publishReply: (_path, _invocation, reply) => {
@@ -1150,7 +1157,7 @@ describe('Issue #2536: current session harvest in a long reused chat', () => {
           ...history,
           { role: 'user', text: harness.messages[0]!.text, key: 'data-message-id:current-user-a-2536' },
           { role: 'assistant', text: 'finished X', key: 'data-message-id:current-assistant-x-2536' },
-          { role: 'assistant', text: 'finished Y', key: 'data-message-id:current-assistant-y-2536' },
+          { role: 'assistant', text: withEndLine(harness.messages[0]!.text, 'finished Y'), key: 'data-message-id:current-assistant-y-2536' },
         ], true),
       publishReply: (_path, _invocation, reply) => {
         published.push(reply);
@@ -1161,6 +1168,42 @@ describe('Issue #2536: current session harvest in a long reused chat', () => {
     expect(harness.metrics.sends).toBe(1);
     expect(published).toEqual(['finished Y']);
     expect(aggregate(harness.stream)).toMatchObject({ state: 'ok', total_send_count: 1 });
+  });
+
+  it.each([
+    { name: 'a reply with the end line is published without it and the sequence continues', endLine: true },
+    { name: 'a reply cut without the end line is published as partial, ends reply_incomplete and stops the sequence', endLine: false },
+  ])('#2907: session $name', async ({ endLine }) => {
+    const history = harvestHistory2536();
+    const harness = makeHarness(['one', 'two'], { timeoutMs: 60 });
+    const published: string[] = [];
+    const dependencies: Partial<StateLightSessionDependencies> = {
+      ...harness.dependencies,
+      classifyObservation: classifyPageObservation,
+      readObservation: async () => harness.metrics.sends === 0
+        ? harvestObservation2536(history, false)
+        : harvestObservation2536([
+          ...history,
+          { role: 'user', text: harness.messages[harness.messages.length - 2]!.text, key: `data-message-id:current-user-${harness.metrics.sends}-2907` },
+          {
+            role: 'assistant',
+            text: endLine ? withEndLine(harness.messages[harness.messages.length - 2]!.text, 'whole reply') : 'def f():\n    retur',
+            key: `data-message-id:current-assistant-${harness.metrics.sends}-2907`,
+          },
+        ], true),
+      publishReply: (_path, _invocation, reply) => {
+        published.push(reply);
+        return { state: 'committed_ok', output: { byte_length: Buffer.byteLength(reply), sha256: `hash-${reply}` } };
+      },
+    };
+    await runStateLightSession(harness.argv, dependencies);
+    expect(published[0]).toBe(endLine ? 'whole reply' : 'def f():\n    retur');
+    expect(published[0]).not.toContain('OPKTURNEND');
+    if (!endLine) {
+      expect(harness.metrics.sends).toBe(1);
+      expect(published).toHaveLength(1);
+      expect(aggregate(harness.stream)).toMatchObject({ state: 'reply_incomplete', total_send_count: 1 });
+    }
   });
 
   it.each([false, true])('preserves strict markerless U bridge (competing X/Y: %s)', async (competing) => {
@@ -1188,8 +1231,8 @@ describe('Issue #2536: current session harvest in a long reused chat', () => {
         currentRows = [
           ...history,
           { role: 'user', text: hideMarker ? 'owned user re-render without marker' : harness.messages[0]!.text, key: ownKey },
-          assistantX,
-          ...(competing ? [assistantY] : []),
+          { ...assistantX, text: withEndLine(harness.messages[0]!.text, assistantX.text) },
+          ...(competing ? [{ ...assistantY, text: withEndLine(harness.messages[0]!.text, assistantY.text) }] : []),
         ];
         // Do not finish in the first marker-visible observation; exercise the
         // keyed bridge after delivery-bound and repeated markerless snapshots.

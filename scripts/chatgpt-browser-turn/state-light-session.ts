@@ -25,6 +25,7 @@ import {
 } from './contracts.ts';
 import { readStableInput, type InputSnapshot } from './input.ts';
 import {
+  classifyOwnedReplyEnd,
   generateOwnedPromptMarker,
   ownedPromptMarkerMatches,
   wrapOwnedPromptPayload,
@@ -1052,7 +1053,12 @@ async function observeAndPublish(
           }
           const finalIdentityFailure = conversationIdentityContinuity(state);
           if (finalIdentityFailure) return { terminal: finalIdentityFailure, markerCount };
-          const reply = decision.reply;
+          // #2907: every session prompt asks for the end line; publish the reply without it.
+          // A reply without it is published as-is and the payload ends reply_incomplete.
+          const replyEnd = payload.expectedMarker
+            ? classifyOwnedReplyEnd(decision.reply, payload.expectedMarker)
+            : { complete: true as const, text: decision.reply };
+          const reply = replyEnd.text;
           const publication = deps.publishReply(payload.item.outputPath, state.invocationId, reply);
           if (publication.state !== 'committed_ok') {
             return {
@@ -1065,6 +1071,13 @@ async function observeAndPublish(
             };
           }
           payload.output = publication.output;
+          if (!replyEnd.complete) {
+            return {
+              terminal: tuple('reply_incomplete', 'invocation', 'reply_end_line_missing'),
+              markerCount,
+              output: publication.output,
+            };
+          }
           return {
             terminal: harvestedDecision || deps.now() < state.wholeSessionDeadline
               ? tuple('ok', 'none', 'completed_page_only')
