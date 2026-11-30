@@ -7384,10 +7384,20 @@ describe('Issue #2908: unverified manager still gets its own producer wake, and 
       primary, terminals: [terminals[1]!], store: { hasPollingMark: () => false, setPollingMark: () => {}, clearPollingMark: () => {} },
       executor: fakeOrca({ one: screen }, [], [terminals[1]!]),
     })[0]!.wait;
-    const merge = wrapped('work\n\nPARKED on #2902 merged into orchestrator-pack main\n(resume step: merge agent adopts)\n');
-    expect(merge).toBe('PARKED on #2902 merged into orchestrator-pack main (resume step: merge agent adopts)');
-    expect(parseNamedParkedProducer('PARKED on #2902 merged into orchestrator-pack main')).toMatchObject({ kind: 'merge', number: 2902 });
+    const merge = wrapped('work\n\nPARKED on #2902 merged into orchestrator-pack main; resume step:\nmerge agent adopts\n')!;
+    expect(merge).toBe('PARKED on #2902 merged into orchestrator-pack main; resume step: merge agent adopts');
+    // The parser sees the actual joined sweep wait, not a shortened literal.
+    expect(parseNamedParkedProducer(merge)).toMatchObject({ kind: 'merge', number: 2902 });
     expect(parseNamedParkedProducer('PARKED on #2902 merged into orchestrator-pack main.')).toBeUndefined();
+    // A verified manager whose own PR merged gets the named merge wake from the wrapped park.
+    const owner = { ...terminals[1]!, branch: 'refs/heads/own' };
+    const owned = parkFixture([{ pane: owner, issue: 2902 }], repository);
+    const rows = [terminals[0]!, owner];
+    const screens = { coord: 'idle', one: 'work\n\nPARKED on #2902 merged into orchestrator-pack main; resume step:\nmerge agent adopts\n' };
+    const merged = await tick({ config: config({ selectedRepository: repository }), terminals: rows, screens,
+      executor: owned.executor(fakeOrca(screens, [], rows)), extra: owned.options,
+      readNamedPull: () => closingPull(2902, 2902, head, 'closed', true) });
+    expect(textsTo(merged.calls, 'one')).toEqual([expect.stringContaining('ended state merged')]);
     for (const screen of [
       'work\n\nPARKED on CI PR #789 head\n' + head + '\n',
       'work\n\nPARKED on CI PR #789 head ' + head.slice(0, 17) + '\n' + head.slice(17) + '\n',
@@ -7402,14 +7412,30 @@ describe('Issue #2908: unverified manager still gets its own producer wake, and 
     expect(textsTo(done.calls, 'one')[0]).toContain('pack-review on ' + head + ' finished with state failure');
   });
 
-  it('AC3: an undeliverable unknown-producer alarm logs the refusal reason and the park text', async () => {
-    const text = 'PARKED on the moon ' + 'x'.repeat(300);
-    const result = await unverified(text);
+  it('AC3: an undeliverable unknown-producer alarm logs the refusal reason and the redacted joined park text', async () => {
+    const parkLogged = (line: string): string => JSON.parse(/park-text=("(?:[^"\\]|\\.)*")/u.exec(line)![1]!) as string;
+    const plain = 'PARKED on the moon ' + 'landing site '.repeat(20);
+    const result = await unverified(plain);
     const line = result.logs.find((entry) => entry.includes('unknown parked producer'))!;
     expect(line).toContain('no exact coordinator for one');
     expect(line).toContain('coordinator-refusal="selected project file has no OPK_RUN_ID"');
-    const logged = /park-text=("(?:[^"\\]|\\.)*")/u.exec(line)![1]!;
-    expect(JSON.parse(logged)).toBe(text.slice(0, 160));
+    expect(parkLogged(line)).toBe(plain.trim().slice(0, 160));
     expect(sendsTo(result.calls, 'one')).toHaveLength(0);
+    // A park wrapped across rows logs the joined line, not its last row.
+    const wrapped = await unverified('work\n\nPARKED on the moon landing\nsite tonight\n');
+    expect(parkLogged(wrapped.logs.find((entry) => entry.includes('unknown parked producer'))!))
+      .toBe('PARKED on the moon landing site tonight');
+    // Credentials, paths, URLs and control bytes never reach the log.
+    const hostile = 'PARKED on unknown token=secret-123 /tmp/private/.env /home/operator/.ssh/id_ed25519 '
+      + 'https://user:hunter2@example.com/x ghp_AbCdEf0123456789AbCdEf0123456789AbCd \u001b[31m\u202e done';
+    const risky = await unverified(hostile);
+    const riskyLine = risky.logs.find((entry) => entry.includes('unknown parked producer'))!;
+    const text = parkLogged(riskyLine);
+    expect(text).toContain('PARKED on unknown');
+    expect(text).toContain('[redacted]');
+    for (const secret of ['secret-123', '/tmp/private', '/home/operator', '.ssh', 'id_ed25519', 'hunter2', 'ghp_', 'example.com']) {
+      expect(riskyLine).not.toContain(secret);
+    }
+    expect(text).not.toMatch(/[\u001b\u0000-\u001f\u202e]/u);
   });
 });

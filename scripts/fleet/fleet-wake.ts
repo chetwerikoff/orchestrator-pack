@@ -2207,9 +2207,15 @@ function safeParkExcerpt(observation: string): string {
   return ('PARKED on ' + label + (source.slice(consumed).trim() ? ' [redacted]' : '')).slice(0, 256);
 }
 
-/** Pane text only: control bytes become spaces and the first 160 characters are kept. */
+/**
+ * Park text for the undeliverable-alarm log: pane text only, cut to 160 characters after redaction.
+ * Only plain words, `#N`, short numbers and 40-hex heads survive; every other token (assignments,
+ * paths, URLs, mixed or long identifiers) becomes `[redacted]`, so credentials never reach the log.
+ */
 function logParkText(text: string): string {
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, ' ').trim().slice(0, 160);
+  const safe = /^(?:[A-Za-z]{1,24}(?:-[A-Za-z]{1,24}){0,3}|#[1-9]\d{0,9}|\d{1,6}|[0-9a-f]{40})$/u;
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/gu, ' ')
+    .split(/\s+/u).filter(Boolean).map((token) => safe.test(token) ? token : '[redacted]').join(' ').slice(0, 160);
 }
 
 /** Why the selected project file did not yield a coordinator, when that file is the cause. */
@@ -2241,7 +2247,7 @@ async function alarmParkUncertainty(
     const refusal = coordinator ? undefined : coordinatorRefusalReason(options.config);
     log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason
       + (refusal ? ' coordinator-refusal=' + JSON.stringify(refusal) : '')
-      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(excerpt)) : ''));
+      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(pane.wait ?? excerpt)) : ''));
     return;
   }
   const legacyDigest = createHash('sha256').update(JSON.stringify([
