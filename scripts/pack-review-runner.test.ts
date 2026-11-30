@@ -9556,7 +9556,13 @@ describe('Issue #2906 lost GPT source slot reconcile route', () => {
   const repository = 'chetwerikoff/orchestrator-pack';
   const issueBody = '# Synthetic lost source slot';
 
-  async function lostSlotFixture(prNumber: number, mode: 'dead' | 'live' | 'present') {
+  type LostSlotObserver = NonNullable<Parameters<typeof reconcileStalePackReviewRuns>[0]['fixtureGptAttemptObserver']>;
+  const goneTarget: LostSlotObserver = async () => ({
+    state: 'replacement_eligible' as const, replacementEligible: true,
+    slotId: 'source-02', replacementEligibleSlotIds: ['source-02'],
+  });
+  async function lostSlotFixture(prNumber: number, mode: 'dead' | 'live' | 'present',
+    observer: LostSlotObserver = goneTarget) {
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2906-lost-slot-'));
     roots.push(root);
     const storeRoot = join(root, 'store');
@@ -9638,7 +9644,7 @@ describe('Issue #2906 lost GPT source slot reconcile route', () => {
     const reconcile = () => reconcileStalePackReviewRuns({
       ...options, sourceRepoRoot: process.cwd(), repoSlug: repository,
       prNumber, immediate: true, fixtureCurrentPrHeadSha: HEAD,
-      fixtureGptSourceCommentTransport: transport,
+      fixtureGptSourceCommentTransport: transport, fixtureGptAttemptObserver: observer,
       fixtureGithubReviewTransport: {
         resolveActorLogin: async () => 'synthetic-final-reviewer',
         listReviews: async () => [],
@@ -9675,6 +9681,22 @@ describe('Issue #2906 lost GPT source slot reconcile route', () => {
       listTargets: (async () => []) as never,
     });
     expect(observed).toMatchObject({ replacementEligible: true, replacementEligibleSlotIds: ['source-02'] });
+  });
+
+  it.each([
+    ['generating', { state: 'generating' as const, replacementEligible: false, slotId: 'source-02', elapsedMs: 1000 }],
+    ['reply_recovery_required', { state: 'reply_recovery_required' as const, replacementEligible: false, slotId: 'source-02' }],
+    ['observation_unavailable', { state: 'observation_unavailable' as const, replacementEligible: false, slotId: 'source-02' }],
+  ] as const)('Issue #2906: a dead owner whose original conversation is %s names the observe route, not the PR-led command', async (state, observation) => {
+    const f = await lostSlotFixture(290605, 'dead', async () => observation);
+    const result = await f.reconcile();
+    const row = result.results.find((entry) => entry.runId === f.runId);
+    expect(row, JSON.stringify(result)).toBeDefined();
+    const next = String(row!.nextAction);
+    expect(next).not.toContain('pack-gpt-review');
+    expect(next).toContain('source-02');
+    expect(next).toContain(state);
+    expect(next).toContain('do not resend');
   });
 
   it('a live owner keeps the observe-and-wait route and names no replacement command', async () => {

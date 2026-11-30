@@ -363,6 +363,8 @@ interface DirectCliStartInput extends StartInput {
 }
 
 export interface ReconcileStalePackReviewRunsInput {
+  /** Offline seam: the per-slot observation used before advertising a lost-source replacement. */
+  fixtureGptAttemptObserver?: StartInput['fixtureGptAttemptObserver'];
   repoSlug: string;
   sourceRepoRoot: string;
   projectId?: string;
@@ -4767,6 +4769,41 @@ async function recoverStaleGptSourceComments(options: {
       ? new Date(heartbeatMs + packReviewRunStaleMinutes() * 60_000).toISOString() : 'unknown';
     const ownerTerminal = ['failed', 'timed_out', 'cancelled'].includes(persisted.status);
     const ownerStale = ownerTerminal || isPackReviewRunStale(options.run);
+    // Advertise the single replacement only when the start path would admit it:
+    // the runner PID is dead past grace (the start-side incumbentOwnerDead test)
+    // and the per-slot observer finds the original source gone. A generating or
+    // replied original names the observe/recover route, never a command that
+    // start would refuse back to reconcile.
+    let retryAdvice: string | undefined;
+    const retrySlotId = ownerStale ? gptMissingResultRetrySlotId(persisted) : undefined;
+    if (retrySlotId) {
+      const ownerDead = isPackReviewRunStale({ ...persisted, status: 'reviewing' })
+        || isPackReviewRunStale({ ...options.run, status: 'reviewing' });
+      let observed: PackReviewGptAttemptObservation | null = null;
+      if (ownerDead) {
+        const observerTransport = options.input.fixtureGptSourceCommentTransport
+          ?? createPackGptSourceCommentTransport({
+            repoRoot: options.input.sourceRepoRoot, repoSlug: options.repoSlug,
+            prNumber: options.run.prNumber,
+          });
+        try {
+          observed = options.input.fixtureGptAttemptObserver
+            ? await options.input.fixtureGptAttemptObserver(persisted)
+            : await observeGptPackReviewAttempt(persisted, Date.now(), {
+              resolveSourceComment: (identity) => resolvePackGptSourceComment({
+                identity, transport: observerTransport,
+              }),
+            });
+        } catch { observed = null; }
+      }
+      const eligible = observed?.replacementEligible === true
+        && (observed.replacementEligibleSlotIds ?? [observed.slotId]).includes(retrySlotId);
+      retryAdvice = eligible
+        ? `source ${retrySlotId} has no GitHub comment, its owner is dead and its original target is gone; run the PR-led runner once, which spends the single replacement invocation for that source only: ${packGptReviewCommand(options.projectId, options.run.prNumber)}`
+        : ownerDead
+        ? `source ${retrySlotId} has no GitHub comment but its original conversation is ${observed?.state ?? 'unobservable'}; observe or publish the original source for ${retrySlotId}, then rerun scoped reconcile; do not resend and do not run the PR-led runner for it`
+        : undefined;
+    }
     return {
       recovered: false,
       reason,
@@ -4778,9 +4815,8 @@ async function recoverStaleGptSourceComments(options: {
         ? `observe the original run ${persisted.id} and let its live or unproven owner finish; graceEndsAtUtc=${graceEndsAtUtc}; rerun scoped reconcile when the source publishes or the owner is stale; do not resend sources`
         : degradedEligible && !graceExpired
         ? 'rerun scoped reconcile after the shared grace threshold or when the missing source publishes'
-        : gptMissingResultRetrySlotId(persisted)
-        ? `source ${gptMissingResultRetrySlotId(persisted)} has no GitHub comment and its owner is dead; run the PR-led runner once, which spends the single replacement invocation for that source only: ${packGptReviewCommand(options.projectId, options.run.prNumber)}`
-        : `reconcile or retry the missing source work (${unresolved.join(', ') || 'missing source comment'})`,
+        : retryAdvice
+        ?? `reconcile or retry the missing source work (${unresolved.join(', ') || 'missing source comment'})`,
     };
   }
 
