@@ -7561,8 +7561,9 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
   // GPT T1 source-final path uses the same strict-descendant proof as T2/T3.
   const sourceBoundT1 = priorRun.resolvedReviewer === 'gpt'
     && frozenLogicalGptSourceIdentity(priorRun);
+  const activeCycleId = authority.cycle.cycleId;
   const usedDelta = logicalAccounting && listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
-    .some((run) => run.finalCapDelta?.originalCycleId === authority.cycle?.cycleId
+    .some((run) => run.finalCapDelta?.originalCycleId === activeCycleId
       && run.prNumber === prNumber && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase());
   // Once the cycle budget is spent, the delta path owns later-head routing.
   let rebasedC: VerifiedRebasedC | undefined;
