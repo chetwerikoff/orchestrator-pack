@@ -4697,6 +4697,9 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
           state: 'CHANGES_REQUESTED', submittedAt: new Date(Date.now() - 1_000).toISOString() };
       };
       let postReadOutage = false;
+      let historicalStoreFault = false;
+      const runsDir = join(f.options.storeRoot, 'runs');
+      const savedRuns = join(f.options.storeRoot, 'historical-saved-runs');
       let postAttempts = 0;
       let compete: (() => Promise<void>) | undefined;
       const invocations = join(f.options.storeRoot, 'delta-invocations.jsonl');
@@ -4713,6 +4716,12 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       const reviewTransport: GithubReviewTransport = {
         resolveActorLogin: async () => 'chetwerikoff',
         listReviews: async () => {
+          if (historicalStoreFault) {
+            historicalStoreFault = false;
+            renameSync(runsDir, savedRuns);
+            writeFileSync(runsDir, 'synthetic historical recovery store obstruction');
+            throw new Error('synthetic historical delivery census outage');
+          }
           if (postReadOutage) {
             postReadOutage = false;
             throw new Error('synthetic COMMENT readback outage');
@@ -4839,6 +4848,34 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         }));
         expect(postAttempts).toBe(1);
         expect(getPackReviewRun(incumbent.id, f.options)?.githubReviewReconciliation).toMatchObject({ postOutcome: 'ambiguous' });
+        expect(getPackReviewRun(incumbent.id, f.options)?.reviewRound?.sourceSlots).toEqual(frozenSlots);
+        const occurrences = listPackReviewFinalCapRefusals(f.options);
+        historicalStoreFault = true;
+        let blocked: Awaited<ReturnType<typeof execute>>;
+        try {
+          blocked = await execute(edited, otherEntry, g.h3);
+          expect(blocked, JSON.stringify(blocked)).toContainEqual(expect.objectContaining({
+            prNumber, headSha: g.h2, reason: 'final_cap_delta_journal_delivery_requires_reconcile',
+            refusalMeasurement: expect.objectContaining({
+              state: 'unrecorded', measurementFailure: 'store_access_or_write_failed',
+              projectId: f.options.projectId, canonicalRepository: repository, prNumber, headSha: g.h2,
+              reason: 'final_cap_delta_journal_delivery_requires_reconcile',
+            }),
+            nextAction: expect.stringContaining('existing pack-review run store'),
+          }));
+          expect(blocked.filter((row) => row.refusalMeasurement)).toHaveLength(1);
+          expect(postAttempts).toBe(1);
+          expect(sends).toHaveLength(original.reviewRound!.cardinality);
+          expect(JSON.stringify(blocked)).not.toContain(runsDir);
+          expect(f.statuses.some((row) => row.state === 'success')).toBe(false);
+        } finally {
+          historicalStoreFault = false;
+          if (existsSync(savedRuns)) {
+            rmSync(runsDir, { force: true });
+            renameSync(savedRuns, runsDir);
+          }
+        }
+        expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
         expect(getPackReviewRun(incumbent.id, f.options)?.reviewRound?.sourceSlots).toEqual(frozenSlots);
         expect(withheldReview).toBeDefined();
         reviews.push(withheldReview!);
@@ -5082,6 +5119,122 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(f.claim).not.toHaveBeenCalled();
     expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
   });
+
+  it.each([
+    { kind: 'missing-issue', reason: 'final_cap_settlement_issue_unresolved', correction: 'bind exactly one Issue', headKnown: true },
+    { kind: 'ambiguous-issue', reason: 'final_cap_settlement_issue_unresolved', correction: 'bind exactly one Issue', headKnown: true },
+    { kind: 'stale-head', reason: 'final_cap_settlement_head_changed', correction: 'remove the stale requested --head-sha', headKnown: true },
+    { kind: 'malformed-head', reason: 'final_cap_settlement_head_not_observed', correction: 'Restore the live GitHub PR head read', headKnown: false },
+    { kind: 'closed-pr', reason: 'final_cap_review_binding_unverified', correction: 'Only an open unmerged PR', headKnown: true },
+  ] as const)('Issue #2916: PR-led $kind refusal is measured and its correction reaches order C', async ({
+    kind, reason, correction, headKnown,
+  }) => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+    const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+    const post = vi.fn(async () => { throw new Error('replacement COMMENT forbidden'); });
+    const runInput = {
+      ...f.input, headSha: f.g.h3, fixtureCurrentPrHeadSha: f.g.h3, fixtureRepoSlug: repository,
+      claimMode: 'acquire' as const, fixtureReviewStdout: cleanPayload(),
+      fixturePostReviewHeadSha: f.g.h3, fixturePostReviewPrBody: f.input.fixturePrBody,
+      fixtureBeforeGptSourceCommentCensus: sends,
+      fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post },
+    };
+    const defect = kind === 'missing-issue' ? { fixturePrBody: 'Synthetic unbound PR', fixtureIssueNumber: undefined }
+      : kind === 'ambiguous-issue' ? { fixturePrBody: `Closes #${issueNumber}\nCloses #${issueNumber + 1}`, fixtureIssueNumber: undefined }
+      : kind === 'stale-head' ? { headSha: f.g.h2 }
+      : kind === 'malformed-head' ? { fixtureCurrentPrHeadSha: 'not-a-sha' }
+      : { fixturePrState: 'CLOSED' };
+    const refused = await startPackReview({ ...runInput, ...defect });
+    expect(refused, JSON.stringify(refused)).toMatchObject({
+      ok: false, created: false, prNumber, reason,
+      nextAction: expect.stringContaining(correction),
+      refusalMeasurement: { state: 'recorded' },
+    });
+    if (headKnown) expect(refused.headSha).toBe(f.g.h3);
+    else expect(refused).not.toHaveProperty('headSha');
+    const records = listPackReviewFinalCapRefusals(f.options);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ projectId: f.options.projectId,
+      canonicalRepository: repository, prNumber, reason });
+    if (headKnown) expect(records[0]?.headSha).toBe(f.g.h3);
+    else expect(records[0]).not.toHaveProperty('headSha');
+    // Follow the concrete correction, not an unchanged start/reconcile loop.
+    // Closed PR coverage models an operator-authorized reopen, never a
+    // reviewer-owned mutation. All other corrections restore live binding.
+    const resumed = await startPackReview(runInput);
+    expect(resumed, JSON.stringify(resumed)).toMatchObject({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    });
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual(records);
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(sends).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+  });
+
+  it.each(['unresolved', 'ambiguous'] as const)(
+    'Issue #2916: PR-led legacy repository identity $reason restores the original checkout without allocating a reviewer',
+    async (reason) => {
+      const f = finalCapDeltaBoundCase('linear', 'clean');
+      // A historical pre-invocation v1 row may lack a canonical repository.
+      // Its actual source checkout, not the current caller, resolves identity.
+      const legacyRoot = join(f.options.storeRoot, 'legacy-checkout');
+      const historical = createPackReviewRun({ ...f.options, prNumber, headSha: f.g.h3,
+        sourceRepoRoot: legacyRoot, trustedPackRoot: process.cwd(),
+        now: new Date('2026-10-01T00:00:00Z') }).run;
+      setPackReviewRunTerminal(historical.id, 'failed', {
+        failureReason: 'synthetic_pre_invocation_failure',
+      }, f.options);
+      expect(getPackReviewRun(historical.id, f.options)?.canonicalRepository).toBeUndefined();
+      const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+      const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+      const post = vi.fn(async () => { throw new Error('replacement COMMENT forbidden'); });
+      let checkoutRestored = false;
+      const resolveIdentity = vi.fn(async (root: string) => {
+        if (root === legacyRoot && !checkoutRestored) {
+          if (reason === 'unresolved') throw new Error('synthetic checkout unavailable');
+          return 'not a canonical repository';
+        }
+        return repository;
+      });
+      const input = {
+        ...f.input, headSha: f.g.h3, fixtureRepoSlug: repository,
+        claimMode: 'acquire' as const, fixtureReviewStdout: cleanPayload(),
+        fixtureResolveRepositorySlug: resolveIdentity,
+        fixturePostReviewHeadSha: f.g.h3, fixturePostReviewPrBody: f.input.fixturePrBody,
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post },
+      };
+      const refused = await startPackReview(input);
+      expect(refused, JSON.stringify(refused)).toMatchObject({
+        ok: false, created: false, prNumber, headSha: f.g.h3, runId: historical.id,
+        reason: 'repository_identity_' + reason,
+        refusalMeasurement: { state: 'recorded' },
+        nextAction: expect.stringContaining('Restore the original legacy run checkout'),
+      });
+      const occurrences = listPackReviewFinalCapRefusals(f.options);
+      expect(occurrences).toHaveLength(1);
+      expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId,
+        canonicalRepository: repository, prNumber, headSha: f.g.h3, reason: 'repository_identity_' + reason });
+      expect(resolveIdentity).toHaveBeenCalledWith(legacyRoot);
+      checkoutRestored = true;
+      const resumed = await startPackReview(input);
+      expect(resumed, JSON.stringify(resumed)).toMatchObject({
+        reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+        nextAction: expect.stringContaining('architect diff check'),
+      });
+      expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+      expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+      expect(getPackReviewRun(historical.id, f.options)?.canonicalRepository).toBeUndefined();
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      expect(sends).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+    },
+  );
 
   it('Issue #2916: later non-equivalent head after a clean delta goes to order C without a new claim', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');

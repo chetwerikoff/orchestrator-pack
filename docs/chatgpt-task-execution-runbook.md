@@ -795,9 +795,13 @@ Existing pre-tiered runs -> frozen 3-slot source policy, unchanged logical caps
 A findings-bearing pre-final round is fixed to a strict descendant before the
 next required round. The first eligible green final-cap strict-descendant fix
 can receive one non-consuming F..T batch per active criteria cycle, preserving the
-original authorized source slots. Observe or recover an incumbent rather than
-resending uncertain sources. A subsequent non-equivalent head needs order C,
-not another automatic batch. Final-cap Issue-only resolution uses the same
+original authorized source slots and accounting version. Observe or recover
+the incumbent's original F..T source census and historical COMMENT even if the
+live head has moved; a possibly accepted COMMENT requires its original
+authenticated read-back, not another POST. Historical delivery does not publish
+current-head success or dismiss newer-head blocking reviews. Once the original
+delivery is resolved, a subsequent non-equivalent head needs order C, not
+another automatic batch. Final-cap Issue-only resolution uses the same
 scoped reconcile; do not launch a cap+1 round or manufacture an empty/process-only commit:
 
 ```text
