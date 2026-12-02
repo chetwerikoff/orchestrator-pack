@@ -1588,6 +1588,38 @@ describe('Issue #2510 URL-bound-only saved chat alarms', () => {
       expect(sendsTo(repeat.calls, 'coord')).toHaveLength(0);
     }));
 
+  it('#2915 preserves exact-owner outage banner delivery and history when stall bookkeeping throws', async () =>
+    isolatedBindings(async (home) => {
+      writeChatBinding(saved, workers[1]!.worktreePath, { HOME: home });
+      const shared = join(home, 'defects.log');
+      writeFileSync(shared, '');
+      const local = projectUrl + '/c/local-chatgpt:123e4567-e89b-12d3-a456-426614174042';
+      const store = new BoundBannerStore();
+      store.stalledSeen = local;
+      const writeStalls = vi.spyOn(store, 'writeStalledSeen').mockImplementation(() => {
+        throw Error('synthetic stall carrier write failure');
+      });
+      const step = (chats: ProjectChat[]) => tick({
+        config: { ...settings, defectLogPath: shared }, store, terminals: workers.slice(1), screens: quiet,
+        readChats: async () => chats, readCurrentAssignments: () => [], readPackReviewRuns: () => [],
+      });
+      const first = await step([chat(), chat(local, 'stalled'), chat(saved, 'stalled')]);
+      expect(writeStalls).toHaveBeenCalledTimes(1);
+      expect(first.result.state).toBe('no_orchestrator');
+      expect(sendsTo(first.calls, 'one')).toHaveLength(1);
+      expect(sentText(first.calls, 'one')).toContain(saved);
+      expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
+      expect(sendsTo(first.calls, 'two')).toHaveLength(0);
+      expect(first.logs.join(' ')).toContain('reason=stall_history_unwritable');
+      expect(first.logs).toContain('normal fleet result: no orchestrator pane found');
+      expect(store.readLastSentSignature()).not.toBeNull();
+      expect(readFileSync(shared, 'utf8')).toBe('');
+      const next = await step([chat(), chat(local)]);
+      expect(next.result.state).toBe('no_orchestrator');
+      expect(sends(next.calls)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toContain('context=local_chat_warning');
+    }));
+
   it('waits for the original two-tick saved-stall admission before bound-pane delivery', async () =>
     isolatedBindings(async (home) => {
       writeChatBinding(saved, workers[1]!.worktreePath, { HOME: home });
@@ -7735,6 +7767,23 @@ describe('Issue #2915 fleet-wake configuration advisory and shared defect log', 
       expect(restarted.result.state).toBe('unreadable');
       expect(advisoryLines(restarted.logs)).toHaveLength(0);
       expect(sends(restarted.calls)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toBe(defect);
+      // No effect was attempted on either malformed census. A reconstructed
+      // store must admit the first safe recipient without duplicating diagnosis.
+      expect(makeStore().hasParkedWakeEvent('missing-project-key:OPK_RUN_ID')).toBe(false);
+      const recovered = await tick({ config: settings, store: makeStore(),
+        terminals: [coord, architect], screens: { coord: 'idle', [architect.handle]: 'idle' },
+        now, readPackReviewRuns: () => [], readCurrentAssignments: () => [] });
+      expect(sendsText(recovered.calls, architect.handle)).toHaveLength(1);
+      expect(sendsText(recovered.calls, architect.handle)[0]?.join(' ')).toContain('OPK_RUN_ID');
+      expect(sendsText(recovered.calls, coord.handle)).toHaveLength(0);
+      expect(advisoryLines(recovered.logs)).toHaveLength(0);
+      expect(makeStore().readParkedWakeEventStatus('missing-project-key:OPK_RUN_ID')).toBe('sent');
+      const repeated = await tick({ config: settings, store: makeStore(),
+        terminals: [coord, architect], screens: { coord: 'idle', [architect.handle]: 'idle' },
+        now, readPackReviewRuns: () => [], readCurrentAssignments: () => [] });
+      expect(sends(repeated.calls)).toHaveLength(0);
+      expect(advisoryLines(repeated.logs)).toHaveLength(0);
       expect(readFileSync(shared, 'utf8')).toBe(defect);
     } finally {
       rmSync(root, { recursive: true, force: true });

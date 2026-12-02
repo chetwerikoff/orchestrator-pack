@@ -2359,12 +2359,19 @@ function adviseMissingProjectKey(
   const selection = readSelectedProjectFile(file);
   const missing = missingProjectKey(selection);
   const keyFor = (key: MissingProjectKey) => 'missing-project-key:' + key;
+  const diagnosisKeyFor = (key: MissingProjectKey) => keyFor(key) + ':diagnosed';
+  const clearEpisode = (key: MissingProjectKey): void => {
+    for (const mark of [keyFor(key), diagnosisKeyFor(key)]) {
+      if (store.readParkedWakeEventStatus(mark)) store.clearParkedWakeEvent?.(mark);
+    }
+  };
   try {
     // The reader short-circuits on invalid Run; only positively corrected keys rearm.
     if (selection.ok) {
-      if (store.readParkedWakeEventStatus(keyFor('OPK_RUN_ID'))) store.clearParkedWakeEvent?.(keyFor('OPK_RUN_ID'));
-      if (selection.handle && store.readParkedWakeEventStatus(keyFor('ORCH_HANDLE'))) store.clearParkedWakeEvent?.(keyFor('ORCH_HANDLE'));
+      clearEpisode('OPK_RUN_ID');
+      if (selection.handle) clearEpisode('ORCH_HANDLE');
     }
+    // Preserve historical attempted/sent marks: never replay a possibly effectful send.
     if (!missing || store.hasParkedWakeEvent(keyFor(missing))) return;
   } catch {
     if (missing) recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
@@ -2392,19 +2399,28 @@ function adviseMissingProjectKey(
     }
   } catch { /* No positive native witness. */ }
   if (missingProjectKey(readSelectedProjectFile(file)) !== missing) return;
+  const message = 'Fleet configuration defect: selected project file has no ' + missing
+    + '; set the correct ' + missing + ' in the selected project file and verify the Run/coordinator pin.';
   try {
-    // Reserve only after positive revalidation, before a send or deliberate non-delivery.
-    // An ambiguous native receipt still consumes this episode.
-    store.markParkedWakeEvent(keyFor(missing), 'attempted_unverified');
+    // Diagnosis is independent of recipient evidence and is durable once per episode.
+    if (!store.hasParkedWakeEvent(diagnosisKeyFor(missing))) {
+      store.markParkedWakeEvent(diagnosisKeyFor(missing));
+      log(message);
+    }
   } catch {
     recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
     return;
   }
-  const message = 'Fleet configuration defect: selected project file has no ' + missing
-    + '; set the correct ' + missing + ' in the selected project file and verify the Run/coordinator pin.';
-  log(message);
   if (!architect || !safe) {
     recordFleetDefect(options, log, 'architect_advisory_unavailable', missing);
+    return;
+  }
+  try {
+    // Reserve only immediately before a positively validated send. An ambiguous
+    // native receipt still consumes the episode; unavailable evidence does not.
+    store.markParkedWakeEvent(keyFor(missing), 'attempted_unverified');
+  } catch {
+    recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
     return;
   }
   const receipt = sendCoordinatorReceipt(executor, architect, message);
@@ -3437,6 +3453,7 @@ function mergePaneHistory(
 /** Shared observation and two-tick admission for coordinator and outage banner paths. */
 function eligibleChatBanners(
   chats: readonly ProjectChat[], config: FleetWakeConfig, store: FleetWakeStateStore,
+  onStallHistoryFailure?: () => void,
 ): ChatErrorBanner[] {
   const observed = chats.filter((chat) => !chat.generating)
     .flatMap((chat) => chat.banners.filter((banner) => banner.url === chat.url));
@@ -3444,8 +3461,16 @@ function eligibleChatBanners(
   const bannerIdentity = (banner: ChatErrorBanner) => localChatIdentity(banner.url, config)?.key ?? banner.url;
   const stalledNow = observed.filter((banner) => banner.kind === 'stalled')
     .map(bannerIdentity).sort();
-  const stalledBefore = new Set((store.readStalledSeen?.() ?? '').split('\n').filter(Boolean));
-  store.writeStalledSeen?.(stalledNow.join('\n'));
+  let stalledBefore = new Set<string>();
+  try {
+    stalledBefore = new Set((store.readStalledSeen?.() ?? '').split('\n').filter(Boolean));
+    store.writeStalledSeen?.(stalledNow.join('\n'));
+  } catch (error) {
+    if (!onStallHistoryFailure) throw error;
+    // Outage diagnostics must not turn failed persistence into stall admission.
+    stalledBefore.clear();
+    onStallHistoryFailure();
+  }
   const seenUrls = new Set<string>();
   return observed.filter((banner) => {
     const identity = bannerIdentity(banner);
@@ -3563,13 +3588,23 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       const chatsWithoutCoordinator = config.chatCdpUrl && config.chatScope
         ? await (options.readChats ?? readProjectChats)(config.chatCdpUrl, config.chatScope).catch(() => []) : [];
       activeChats = chatsWithoutCoordinator;
-      const pendingLocal = pendingLocalChatWarnings(eligibleChatBanners(activeChats, config, store), config, store);
-      if (pendingLocal.length > 0) {
-        recordFleetDefect(options, log, coordinatorDefectReason(config), 'local_chat_warning');
+      let stallHistoryUnavailable = false;
+      try {
+        const banners = eligibleChatBanners(activeChats, config, store, () => {
+          stallHistoryUnavailable = true;
+          log('DIAG state=unverified reason=stall_history_unwritable evidence=outage_banner_observation_failure');
+        });
+        const pendingLocal = pendingLocalChatWarnings(banners, config, store);
+        if (pendingLocal.length > 0) {
+          recordFleetDefect(options, log, coordinatorDefectReason(config), 'local_chat_warning');
+        }
+      } catch {
+        log('DIAG state=unverified reason=diagnostic_unreadable evidence=outage_local_warning_observation_failure');
       }
       for (const chat of chatsWithoutCoordinator) {
         if (chat.generating || isLocalPlaceholderUrl(chat.url)) continue;
         for (const banner of chat.banners.filter((row) => row.url === chat.url)) {
+          if (stallHistoryUnavailable && banner.kind === 'stalled') continue;
           const owner = boundChatBannerPane(banner, terminals, config);
           if (!owner) continue;
           const key = `banner:${owner.handle}:${owner.incarnationId ?? ''}:${createHash('sha256').update(banner.url + banner.text).digest('hex')}`;
