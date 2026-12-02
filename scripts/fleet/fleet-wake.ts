@@ -2036,7 +2036,7 @@ function nativeReceiptLaunchingOwner(
     || dispatch.status !== 'dispatched' || observation?.status !== 'live' || observation.exactWorker !== true) {
     return unbound('Dispatch witness (worker-show is not the live exact Task/Dispatch worker)');
   }
-  if (native?.handle !== receipt.launching_terminal_handle
+  if (!native || native.handle !== receipt.launching_terminal_handle
     || typeof native.incarnationId !== 'string' || !native.incarnationId
     || typeof native.worktreePath !== 'string' || typeof native.branch !== 'string') {
     return unbound('native pane (Dispatch terminal is not the receipt launching pane)');
