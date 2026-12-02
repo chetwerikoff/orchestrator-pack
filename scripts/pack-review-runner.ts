@@ -1512,9 +1512,28 @@ function currentCycleRequiredStatusWriter(
               )).body
               : undefined;
         } catch { /* An unavailable body cannot prove B1 success. */ }
-        if (!boundDigest || !liveBody || computeBoundIssueSnapshotHash(liveBody) !== boundDigest) {
+        let behaviorAndScopeVerified = Boolean(boundDigest && liveBody
+          && computeBoundIssueSnapshotHash(liveBody) === boundDigest);
+        if (!behaviorAndScopeVerified && boundDigest && liveBody && run.canonicalRepository) {
+          try {
+            const snapshot = resolveBoundIssueSnapshot({
+              projectId: run.projectId, prNumber: run.prNumber, prHeadSha: run.targetSha,
+              issueNumber: continuation.closingIssueNumber, snapshotDigest: boundDigest,
+              storeDirOverride: process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR,
+            });
+            if (snapshot.status === 'found' && snapshot.snapshotPath) {
+              const reviewedBody = readFileSync(snapshot.snapshotPath, 'utf8');
+              behaviorAndScopeVerified = sameReviewBehaviorCriteria(reviewedBody, liveBody)
+                && await finalCapLiveScopeAdmits({ sourceRepoRoot: run.sourceRepoRoot }, {
+                  repoSlug: run.canonicalRepository, prNumber: run.prNumber,
+                  issueNumber: continuation.closingIssueNumber, headSha: run.targetSha,
+                }, reviewedBody, liveBody);
+            }
+          } catch { /* Unavailable original binding cannot establish success. */ }
+        }
+        if (!behaviorAndScopeVerified) {
           await writer({ ...request, state: 'pending',
-            description: 'A newer linked Issue body has not been reviewed.',
+            description: 'Linked Issue behavior criteria or current scope are not verified.',
             idempotencyKey: `${request.idempotencyKey}:later-issue-body-pending` });
           return;
         }
@@ -4995,6 +5014,7 @@ async function resumeRecoveredGptDelivery(options: {
         repoSlug: options.repoSlug, sourceRepoRoot: options.input.sourceRepoRoot },
       currentCycleRequiredStatusWriter(
         options.run, options.storeRoot, options.writeRequiredStatus,
+        options.input.fixtureIssueBody,
       ),
     ),
     notifyWorker: options.input.fixtureWorkerNotifier ?? ((request) => sendPackReviewWorkerNotification({
@@ -6757,6 +6777,17 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
         + reviewedIssueNumber + ' is tier ' + cycle.frozenTier + '; set the authoritative tier of Issue #'
         + issueNumber + ' to ' + cycle.frozenTier + ' (or re-bind the PR to Issue #' + reviewedIssueNumber
         + '), then rerun scoped reconcile; to keep the different tier, ' + 'open a new PR from the same head that references Issue #' + issueNumber + '; it starts a fresh ordinary review cycle bound to Issue #' + issueNumber + ', and the Issue #' + reviewedIssueNumber + ' records of this PR stay historical');
+  }
+  const unresolvedDelta = listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
+    .find((run) => run.prNumber === prNumber
+      && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase()
+      && run.finalCapDelta?.originalCycleId === cycle.cycleId
+      && (!hasPersistedPackReviewVerdict(run) || run.deliveryOutcomes.githubComment?.state !== 'succeeded'));
+  if (unresolvedDelta) {
+    const observed = await confirmUnreviewedBodyNonSuccess('amendment_incumbent_observation_required', undefined,
+      'Reconcile the original delta run, its source census and COMMENT delivery before admitting changed behavior criteria; do not resend.');
+    return observed.reason === 'amendment_incumbent_observation_required'
+      ? { ...observed, finalCapProgress: true, runId: unresolvedDelta.id } : observed;
   }
   const originalImmutable = listPackReviewImmutableRecords('terminal', { storeRoot: options.storeRoot })
     .filter((entry) => entry.digest === terminal.digest
@@ -10271,9 +10302,18 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     || trim(input.surface) === 'pack-gpt-review'
     || trim(input.surface) === 'pr2-scheduler';
   const explicitReviewer = input.reviewerOverride !== undefined;
-  const existingAuthorityBeforeCi = productionRequiredCiStart
-    ? readPackReviewAuthority(target.prNumber, { storeRoot })
-    : null;
+  const storeAccessFailure = () => ({
+    ok: false, created: false, reused: false, httpStatus: 409,
+    ...measureFinalCapRefusal({
+      prNumber: target.prNumber, headSha: target.headSha, settled: false,
+      finalCapSettlement: true, reason: 'final_cap_run_store_access_failed',
+      nextAction: 'Restore access to and writability of the existing pack-review run store, then observe/reconcile existing authority before continuation; do not resend a review.',
+    }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber),
+  });
+  let existingAuthorityBeforeCi: ReturnType<typeof readPackReviewAuthority> = null;
+  try {
+    if (productionRequiredCiStart) existingAuthorityBeforeCi = readPackReviewAuthority(target.prNumber, { storeRoot });
+  } catch { return storeAccessFailure(); }
   const existingStateCannotStartReviewer = Boolean(
     existingAuthorityBeforeCi?.cycle?.reviewStageComplete === true
     || existingAuthorityBeforeCi?.cycle?.state === 'at_cap_open_findings'
@@ -10324,13 +10364,12 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     ?? (process.env.OPK_VITEST_HARNESS === '1'
       ? async () => target.repoSlug
       : resolveRepositorySlug);
-  const unresolvedIdentity = await findUnresolvedSameHeadRepositoryIdentity({
-    projectId,
-    storeRoot,
-    prNumber: target.prNumber,
-    headSha: target.headSha,
-    resolveSlug,
-  });
+  let unresolvedIdentity: Awaited<ReturnType<typeof findUnresolvedSameHeadRepositoryIdentity>>;
+  try {
+    unresolvedIdentity = await findUnresolvedSameHeadRepositoryIdentity({
+      projectId, storeRoot, prNumber: target.prNumber, headSha: target.headSha, resolveSlug,
+    });
+  } catch { return storeAccessFailure(); }
   if (unresolvedIdentity) {
     return {
       ok: false,
@@ -10484,7 +10523,8 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
   };
   const unownedPreacquiredResult = (candidate: PackReviewRunRecord) => ({
     ok: false, created: false, reused: true,
-    reason: 'gpt_preacquired_claim_not_owned',
+    reason: candidate.finalCapDelta ? 'final_cap_delta_incumbent_observation_required' : 'gpt_preacquired_claim_not_owned',
+    ...(candidate.finalCapDelta ? { finalCapProgress: true } : {}),
     nextAction: readOnlyClaimObservationAction(),
     prNumber: target.prNumber, headSha: target.headSha,
     runId: candidate.id, status: candidate.status,
@@ -10502,7 +10542,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     ));
     if (unfinished && !preacquiredClaimOwned()) return unownedPreacquiredResult(unfinished);
   }
-  let resumeCandidate = await findJournaledDeliveryResumeCandidate({
+  let pendingResumeCandidate = await findJournaledDeliveryResumeCandidate({
     projectId,
     storeRoot,
     prNumber: target.prNumber,
@@ -10693,7 +10733,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       headSha: target.headSha,
       surface: claimSurface,
       startReason: target.operatorStart?.reason ?? (trim(input.startReason) || 'manual'),
-      resumeRunId: resumeCandidate?.id,
+      resumeRunId: pendingResumeCandidate?.id,
       allowCompletedSameHeadReplay: supplementalMode,
       takeover: foreignTakeover,
     });
@@ -10702,7 +10742,10 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         ok: false,
         created: false,
         reused: true,
-        reason: claimLease.reason,
+        reason: existingStateCannotStartReviewer && !supplementalMode
+          ? 'final_cap_delta_incumbent_observation_required' : claimLease.reason,
+        ...(existingStateCannotStartReviewer && !supplementalMode
+          ? { finalCapProgress: true, nextAction: readOnlyClaimObservationAction() } : {}),
         prNumber: target.prNumber,
         headSha: target.headSha,
         httpStatus: 200,
@@ -10885,7 +10928,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         prNumber: target.prNumber,
         sourceRepoRoot: target.sourceRepoRoot,
       }, { projectId, storeRoot, repoSlug: target.repoSlug });
-      if (amendmentAdmission?.reason === 'body_amendment_admitted') resumeCandidate = null;
+      if (amendmentAdmission?.reason === 'body_amendment_admitted') pendingResumeCandidate = null;
       if (amendmentAdmission && amendmentAdmission.reason !== 'body_amendment_admitted') {
         await releaseEarlyClaim(String(amendmentAdmission.reason));
         return { ok: false, created: false, reused: false,
@@ -11144,10 +11187,10 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     // delivery must resume its own journal/comment/status channels before
     // the generic stage-complete success projection can acknowledge the head.
     // This does not reopen the review stage or grant another source invocation.
-    const incumbentGptDeliveryResume = resumeCandidate?.reviewRound?.reviewer === 'gpt'
-      && authority.terminal?.runId === resumeCandidate.id
+    const incumbentGptDeliveryResume = pendingResumeCandidate?.reviewRound?.reviewer === 'gpt'
+      && authority.terminal?.runId === pendingResumeCandidate.id
       && authority.currentHeadSha.toLowerCase() === target.headSha.toLowerCase()
-      && resumeCandidate.targetSha.toLowerCase() === target.headSha.toLowerCase();
+      && pendingResumeCandidate.targetSha.toLowerCase() === target.headSha.toLowerCase();
     if (authority.cycle?.reviewStageComplete === true
         && authority.cycle.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
         && !incumbentGptDeliveryResume
@@ -11344,7 +11387,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         && authority.cycle
         && consumedLogicalRoundCount >= authority.cycle.frozenCap
         && authority.terminal?.targetSha === target.headSha
-        && !resumeCandidate && !explicitReviewer) {
+        && !pendingResumeCandidate && !explicitReviewer) {
       const terminalRun = authority.terminal.runId
         ? getPackReviewRun(authority.terminal.runId, { projectId, storeRoot })
         : null;
@@ -11892,6 +11935,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       );
     }
 
+    const resumeCandidate = pendingResumeCandidate;
     if (resumeCandidate && explicitReviewer && resumeCandidate.resolvedReviewer !== reviewer) {
       await releaseEarlyClaim('reviewer_origin_mismatch');
       return { ok: false, created: false, reused: true,
