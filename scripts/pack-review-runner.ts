@@ -6444,7 +6444,8 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       currentIssue = await resolveCurrentIssueFields(input.sourceRepoRoot, options.repoSlug, issueNumber);
     }
   } catch (error) {
-    return failure('amendment_live_issue_unavailable', sanitizedAmendmentCause(error, 'issue_body_digest'));
+    return { ...failure('amendment_live_issue_unavailable', sanitizedAmendmentCause(error, 'issue_body_digest')),
+      nextAction: 'Restore the linked Issue body read from GitHub, then observe the same PR and its original review; do not resend.' };
   }
   const nextDigest = computeBoundIssueSnapshotHash(currentIssue.body);
   // A full-body mismatch observed on this exact PR head must never leave a
@@ -6886,6 +6887,42 @@ export function finalCapFindingsNextAction(prNumber: number, handoffState?: stri
 }
 
 /** Bound reached on the fix head: the fix commit is done, continue at the architect check. */
+/** Genuine delta refusals identify the missing condition; no alternate
+ * entrypoint or fresh send can substitute for that condition. */
+function finalCapDeltaRefusalNextAction(reason: string): string {
+  switch (reason) {
+    case 'final_cap_original_reviewer_unverified':
+      return 'Restore the original final findings reviewer, persisted verdict and delta run/source census before continuing; never resend uncertain output.';
+    case 'final_cap_gpt_original_slots_unverified':
+      return 'Restore the original GPT round and its authorized source slots from existing run records; do not replace the source set.';
+    case 'final_cap_delta_project_issue_base_unverified':
+      return 'Correct the selected project, canonical PR repository and base ref to match the original run before continuing.';
+    case 'final_cap_delta_current_authority_unverified':
+      return 'Observe the current PR/head and restore the matching cycle and original findings terminal in the existing authority; do not create another round.';
+    case 'final_cap_delta_frontier_not_ancestor':
+      return 'Restore exact Git ancestry of the reviewed findings head and fix head, or have the architect check the rewritten fix under order C; never use an ancestry shortcut.';
+    case 'final_cap_delta_review_chain_unverified':
+      return 'Restore the original F..T delta run, immutable context and authenticated source/COMMENT history; do not replace or resend the run.';
+    case 'final_cap_delta_head_drift_before_review':
+      return 'Observe the new live PR head and required CI; reconcile any incumbent attempt before continuing on that head.';
+    case 'final_cap_delta_run_admission_failed':
+      return 'Restore access to and writability of the existing pack-review run store and inspect its original cycle/run binding before continuing; do not resend.';
+    case 'final_cap_delta_journal_unavailable':
+      return 'Restore the incumbent persisted verdict journal before attempting COMMENT reconciliation; do not invoke the reviewer.';
+    case 'final_cap_delta_original_comment_delivery_unconfirmed':
+    case 'final_cap_delta_journal_delivery_requires_reconcile':
+    case 'final_cap_delta_delivery_unconfirmed':
+      return 'Observe the original journal and authenticated GitHub COMMENT on its reviewed head; restore GitHub delivery/census access before resuming that same journal, never resend sources.';
+    case 'final_cap_delta_source_census_unverified':
+    case 'final_cap_delta_review_unverified':
+      return 'Restore the original delta run and its exact authenticated source census; recover the existing invocation and journal without another batch.';
+    case 'native_t1_final_cap_continuation_unchanged':
+      return 'Use the existing native T1 findings disposition/architect authority; do not start another automatic round.';
+    default:
+      return 'Restore the exact missing original delta evidence or current-head binding named by the reason; never resend uncertain output.';
+  }
+}
+
 export function finalCapBoundReachedNextAction(prNumber: number, handoffState?: string): string {
   return 'final-cap delta findings bound reached for PR #' + prNumber + ': no further delta review on this head'
     + finalCapNotificationNote(handoffState)
@@ -8086,7 +8123,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       settled: false, reason: 'status_not_published', detail,
       nextAction: detail.includes('status_read_failed') || detail.includes('status_confirmation_failed')
         ? 'recheck GitHub availability and rerun scoped exact-head reconcile; no new review, status POST or round'
-        : 'retry current-head status projection with PR-led start or scoped reconcile; do not consume another round',
+        : 'Restore the exact current PR head, green required CI, linked Issue criteria/scope and settled authority before reconciling its required status; do not consume another round.',
     });
     if (!(await validCurrent())) return unresolved('final_cap_head_or_authority_changed_before_status');
     let confirmed: boolean;
@@ -8312,7 +8349,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'observing'
             ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
-            : 'Restore the missing original delta evidence or exact-head binding named by the reason before continuing; never resend uncertain output.',
+            : finalCapDeltaRefusalNextAction(deltaOutcome.reason),
         };
       }
       if (!deltaOutcome.zeroCall) {

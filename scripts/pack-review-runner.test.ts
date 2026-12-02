@@ -2096,7 +2096,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
           // for a completed ordinary delta. Each negative source/CI/Issue
           // mode remains a non-success, independent of GPT source slots.
           if (mode === 'valid') {
-            expect(outcome.reason).toBe('final_cap_delta_project_issue_base_unverified');
+            expect(outcome.reason).toBe('final_cap_delta_frontier_not_ancestor');
           }
           expect(getPackReviewRun(f.run.id, f)?.reviewRound).toBeUndefined();
           expect(f.statusWrites).not.toContain('success');
@@ -2136,7 +2136,9 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       const effective = B0.replace('All other paths.\n\n', fence('vendor/**\nscripts/**\n'));
       const outcomeFor = async (body: string, reviewedBody = B0) => {
         const f = fixture(reviewer, reviewedBody, credentialed);
-        const { results } = await reconcileStalePackReviewRuns(f.request(body));
+        const { results } = await reconcileStalePackReviewRuns({
+          ...f.request(body), fixtureChangedPaths: ['scripts/pack-review-runner.ts'],
+        });
         // A credentialed GPT fixture also reports its unrelated journaled resume first.
         const result = results.find((entry) => 'finalCapSettlement' in entry
           || 'amendmentAdmission' in entry)!;
@@ -2149,8 +2151,8 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
           .toMatchObject({ consumedRoundOrdinals: [1] });
         return result;
       };
-      const mismatch = ['amendment_unverified_body_mismatch', 'final_cap_issue_body_amended'];
-      const guarded = [...mismatch, 'body_amendment_admitted'];
+      const mismatch = ['final_cap_live_scope_unverified', 'final_cap_issue_body_amended'];
+      const guarded = ['final_cap_issue_body_amended', 'body_amendment_admitted'];
       const original = await outcomeFor(B0);
       expect(mismatch).not.toContain(original.reason);
       expect(String(original.detail ?? '')).not.toContain('denylist');
@@ -2158,15 +2160,15 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       const restated = await outcomeFor(redundant);
       expect(restated.reason, JSON.stringify(restated)).toBe(original.reason);
       expect(restated.amendmentAdmission).not.toBe(true);
-      // Only the one-way missing -> exact vendor/packages-core fence is form-only.
-      // Each control below keeps the existing guarded mismatch.
+      // Criteria equality is independent of effective scope: test actual
+      // path admission, including scope text edits that do not block the PR.
       const criteriaB0 = B0.replace('- unchanged\n', '- output:\n\n\n  B\n');
       const literalB0 = B0.replace('- unchanged\n', '- exact output:\n\n```text\nA\nB\n```\n');
       const controls: Array<[string, string, string, string[]]> = [
-        ['effective scope change', effective, B0, mismatch],
-        ['reverse fence deletion', B0, redundant, mismatch],
+        ['effective scope change', effective, B0, ['final_cap_live_scope_unverified']],
+        ['reverse fence deletion', B0, redundant, [String(original.reason)]],
         ['extra repository-denied root', B0.replace('All other paths.\n\n',
-          fence('vendor/**\npackages/core/**\nsecrets/**\n')), B0, mismatch],
+          fence('vendor/**\npackages/core/**\nsecrets/**\n')), B0, [String(original.reason)]],
         // A criteria byte change is a genuine amendment, never form-only.
         ['criteria blank-line change with redundant fence',
           criteriaB0.replace('\n\n\n  B', '\n\n  B').replace('All other paths.\n\n',
@@ -2181,7 +2183,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       for (const [label, live, reviewed, expected] of controls) {
         const changed = await outcomeFor(live, reviewed);
         expect(expected, label + ':' + JSON.stringify(changed)).toContain(changed.reason);
-        if (expected === mismatch) expect(changed.amendmentAdmission).not.toBe(true);
+        if (!expected.includes('body_amendment_admitted')) expect(changed.amendmentAdmission).not.toBe(true);
       }
     },
   );
@@ -2475,7 +2477,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
   it.each([
     ['pending write rejected', 'amendment_admission_unverified', 'required_status', 'exact-head pack-review status'],
     ['criteria removed', 'amendment_behavior_criteria_missing_or_invalid', 'issue_criteria', 'reviewed Issue behavior criteria'],
-    ['Issue read throws a source/HTTP-worded error', 'amendment_live_issue_unavailable', 'issue_body_digest', 'restore the linked Issue body'],
+    ['Issue read throws a source/HTTP-worded error', 'amendment_live_issue_unavailable', 'issue_body_digest', 'Restore the linked Issue body'],
   ] as const)('incident 1721: amendment failure (%s) names its failed binding and one legal nextAction',
     async (mode, reason, failedBinding, nextAction) => {
       const B0 = '<!-- source-revision: r01 -->\n```complexity-tier\ntier: T2\n```\n## Acceptance criteria\n- original\n';
@@ -2504,6 +2506,11 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       });
       expect(typeof refused?.nextAction).toBe('string');
       expect(JSON.stringify(refused)).not.toContain('raw-transport-secret-1721');
+      const occurrences = listPackReviewFinalCapRefusals({ projectId: f.projectId, storeRoot: f.storeRoot });
+      expect(occurrences).toContainEqual(expect.objectContaining({
+        prNumber: f.prNumber, headSha: f.reviewed, canonicalRepository: f.repository, reason,
+      }));
+      expect(listPackReviewRuns({ projectId: f.projectId, storeRoot: f.storeRoot })).toHaveLength(1);
     },
   );
 
@@ -2905,7 +2912,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
     });
     const settled = await reconcileStalePackReviewRuns(f.request(B0));
     expect(settled.results).toContainEqual(expect.objectContaining({
-      reason: 'final_cap_delta_project_issue_base_unverified', settled: false,
+      reason: 'final_cap_delta_frontier_not_ancestor', settled: false,
     }));
     expect(f.statusWrites).not.toContain('success');
     expect(readPackReviewAuthority(f.prNumber, f)?.cycle?.reviewStageComplete).not.toBe(true);
@@ -4210,7 +4217,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         '## Acceptance criteria', 'Unrelated prose outside criteria.\n\n## Acceptance criteria');
       f.input.fixtureIssueBody = f.transports.issue.body;
     }, 'issue_body_digest', 'restore the linked Issue body'],
-  ] as const)('incident 1722: a thrown scope-proof error (%s) reports a sanitized binding and one nextAction', async (_name, mutate, binding, action) => {
+  ] as const)('incident 1722: criteria-equal %s leaves same-head disposition to the substantive scope owner', async (_name, mutate) => {
     const f = fixture();
     updatePackReviewRun(f.run.id, {
       boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(f.frozenBody),
@@ -4229,14 +4236,18 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const result = await maybeAdmitPackReviewBodyAmendment(f.input, {
       projectId: 'orchestrator-pack', storeRoot: f.options.storeRoot, repoSlug: f.input.repoSlug,
     });
-    expect(result, JSON.stringify(result)).toMatchObject({
-      amendmentAdmission: false, reason: 'amendment_unverified_body_mismatch',
-      failedBinding: binding,
-      detail: binding + ':operation_failed',
-      nextAction: expect.stringContaining(action),
-    });
-    expect(JSON.stringify(result)).not.toContain('untrusted');
-    expect(JSON.stringify(result)).not.toContain('HTTP 500');
+    // No digest-only refusal or amended cycle. The original scope-only
+    // disposition still requires independently credentialed evidence.
+    expect(result).toBeNull();
+    const before = readPackReviewAuthority(prNumber, f.options);
+    const reconciled = await reconcileStalePackReviewRuns(f.input);
+    expect(reconciled.results).toContainEqual(expect.objectContaining({
+      settled: false, reason: 'same_head_resolution_unproven',
+      nextAction: expect.stringContaining('verify the original exact-run sources'),
+      refusalMeasurement: expect.objectContaining({ state: 'recorded',
+        occurrence: expect.objectContaining({ prNumber, headSha: reviewedHead, reason: 'same_head_resolution_unproven' }) }),
+    }));
+    expect(readPackReviewAuthority(prNumber, f.options)).toEqual(before);
     expect(f.statuses.some((request) => request.state === 'success')).toBe(false);
   });
 
@@ -4403,7 +4414,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     },
   );
 
-  it('incident 1733: required CI regressing after a clean delta still publishes exact-T success with read-back', async () => {
+  it('Issue #2916: required CI regressing after a clean delta prevents exact-T success', async () => {
     const f = unchangedDescendantFixture();
     completeFinalCapDelta(f, HEAD, revisedBody);
     f.input.fixtureCurrentPrHeadSha = HEAD;
@@ -4420,14 +4431,13 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     };
     const result = await reconcileStalePackReviewRuns(f.input);
     expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
-      settled: true, statusPublished: true, publicationHeadSha: HEAD,
-      reason: 'final_cap_descendant_settled',
+      settled: false, reason: 'status_not_published',
+      refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
     }));
-    // Only the pack-review context is written; independent required CI stays red.
-    expect(f.statuses).toEqual([expect.objectContaining({ state: 'success', context: 'orchestrator-pack/pack-review' })]);
-    expect(statusesByHead.get(HEAD)).toBe('success');
+    expect(f.statuses.some((request) => request.state === 'success')).toBe(false);
+    expect(statusesByHead.get(HEAD)).not.toBe('success');
     expect(f.input.fixtureRequiredCiChecks).toEqual([{ name: 'CI', state: 'FAILURE' }]);
-    expect(readPackReviewAuthority(prNumber, f.options)?.publication?.status).toBe('succeeded');
+    expect(readPackReviewAuthority(prNumber, f.options)?.publication?.status).not.toBe('succeeded');
   });
 
   it('incident 1733: a findings delta never publishes success even with green required CI', async () => {
@@ -9449,13 +9459,13 @@ describe('Issue #2835 final-cap protected non-consuming delta and F/S frontiers'
     expect(completed.finalCapDelta).toEqual(f.identity(f.h1, f.h2));
     expect(getPackReviewRun(delta.run.id, f.options)?.finalCapDelta).toEqual(f.identity(f.h1, f.h2));
     expect(f.create(f.h1, f.h2)).toMatchObject({ created: false, reused: true,
-      reason: 'terminal_run_exists', run: { id: delta.run.id } });
+      reason: 'final_cap_delta_cycle_incumbent', run: { id: delta.run.id } });
     const state = readPackReviewAuthority(2835, f.options);
     expect(state?.cycle?.consumedRoundOrdinals).toEqual([1]);
     expect(state?.cycle?.reviewStageComplete).not.toBe(true);
   });
 
-  it('persists H2 findings, advances only F to H2 and binds H1/H2 blockers on H3', () => {
+  it('Issue #2916: persists H2 findings and refuses a second run allocation on H3', () => {
     const f = nativeDeltaFixture('claude');
     const h2Review = f.create(f.h1, f.h2).run;
     const h2Finding = {
@@ -9486,15 +9496,17 @@ describe('Issue #2835 final-cap protected non-consuming delta and F/S frontiers'
     });
     const outstanding = [f.oldFinding, h2Finding];
     const next = f.create(f.h2, f.h3, undefined, outstanding);
-    expect(next.created).toBe(true);
-    expect(getPackReviewRun(next.run.id, f.options)?.finalCapDelta).toEqual(
-      f.identity(f.h2, f.h3, undefined, outstanding),
-    );
+    expect(next).toMatchObject({ created: false, reused: true,
+      reason: 'final_cap_delta_cycle_incumbent', run: { id: h2Review.id } });
+    expect(getPackReviewRun(h2Review.id, f.options)?.finalCapDelta).toEqual(f.identity(f.h1, f.h2));
+    expect(getPackReviewRun(h2Review.id, f.options)?.findings).toEqual([h2Finding]);
     expect(f.create(f.h2, f.h3, undefined, outstanding)).toMatchObject({
-      created: false, reused: true, run: { id: next.run.id },
+      created: false, reused: true, run: { id: h2Review.id },
     });
-    expect(() => f.create(f.h1, f.h3, undefined, outstanding))
-      .toThrow(/same-head F\/reviewer\/Issue\/context drift/);
+    expect(f.create(f.h1, f.h3, undefined, outstanding)).toMatchObject({
+      created: false, reused: true, run: { id: h2Review.id },
+    });
+    expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
     expect(readPackReviewAuthority(2835, f.options)?.cycle).toMatchObject({
       consumedRoundOrdinals: [1],
     });
