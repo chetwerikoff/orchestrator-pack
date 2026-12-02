@@ -122,6 +122,8 @@ import {
   isPackReviewUnfinishedTerminalRun,
   listPackReviewRunRecordsRaw,
   listPackReviewRuns,
+  listPackReviewFinalCapRefusals,
+  recordPackReviewFinalCapRefusal,
   packReviewLogsDir,
   packReviewRunStaleMinutes,
   packReviewWorktreesDir,
@@ -6306,7 +6308,37 @@ function sanitizedAmendmentCause(
   return { binding, detail: binding + ':operation_failed' };
 }
 
+type FinalCapStoreIdentity = { projectId: string; storeRoot: string; repoSlug: string };
+
+/** Measure each refused outcome once at the common producer boundary, not at
+ * individual CLI projections. Progress/settlement never count as a refusal. */
+function measureFinalCapRefusal(
+  result: Record<string, unknown> | null, options: FinalCapStoreIdentity,
+  requestedPrNumber: number | undefined,
+): Record<string, unknown> | null {
+  if (!result || result.settled !== false || result.amendmentAdmission === true
+      || result.finalCapProgress === true || !requestedPrNumber
+      || result.prNumber !== requestedPrNumber) return result;
+  const reason = trim(result.reason).split(':', 1)[0]!;
+  if (!/^[a-z][a-z0-9_]*$/.test(reason)) return result;
+  const headSha = trim(result.headSha).toLowerCase();
+  const measurement = recordPackReviewFinalCapRefusal({
+    projectId: options.projectId, storeRoot: options.storeRoot,
+    canonicalRepository: options.repoSlug, prNumber: requestedPrNumber, reason,
+    ...(/^[0-9a-f]{40}$/.test(headSha) ? { headSha } : {}),
+  });
+  return { ...result, reason, refusalMeasurement: measurement,
+    ...(measurement.state !== 'recorded' ? { nextAction: measurement.nextAction } : {}) };
+}
+
 export async function maybeAdmitPackReviewBodyAmendment(
+  input: ReconcileStalePackReviewRunsInput, options: FinalCapStoreIdentity,
+): Promise<Record<string, unknown> | null> {
+  return measureFinalCapRefusal(await maybeAdmitPackReviewBodyAmendmentImpl(input, options),
+    options, input.prNumber);
+}
+
+async function maybeAdmitPackReviewBodyAmendmentImpl(
   input: ReconcileStalePackReviewRunsInput,
   options: { projectId: string; storeRoot: string; repoSlug: string },
 ): Promise<Record<string, unknown> | null> {
@@ -7204,7 +7236,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
             || persisted.deliveryOutcomes.githubComment?.state !== 'succeeded') {
           return refused('final_cap_delta_original_comment_delivery_unconfirmed');
         }
-      } catch (error) {
+      } catch {
         return refused('final_cap_delta_journal_delivery_requires_reconcile');
       }
     }
@@ -7350,7 +7382,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   }
 }
 
-async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsInput, options: {
+async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsInput,
+  options: FinalCapStoreIdentity): Promise<Record<string, unknown> | null> {
+  return measureFinalCapRefusal(await reconcileFinalCapSettlementImpl(input, options),
+    options, input.prNumber);
+}
+
+async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRunsInput, options: {
   projectId: string;
   storeRoot: string;
   repoSlug: string;
@@ -7359,7 +7397,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
   if (!prNumber) return null;
   let authority = readPackReviewAuthority(prNumber, { storeRoot: options.storeRoot });
   if (!authority?.cycle) return null;
-  const amendmentAdmission = await maybeAdmitPackReviewBodyAmendment(input, options);
+  const amendmentAdmission = await maybeAdmitPackReviewBodyAmendmentImpl(input, options);
   if (amendmentAdmission) return amendmentAdmission;
   // A former T2 final-cap checkpoint must not close the review while a
   // verifiable linked-Issue amendment makes it a pre-cap T3 checkpoint.
@@ -7434,7 +7472,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
         if (authority.cycle?.state === 'open_findings') {
           return { prNumber, headSha: authority.currentHeadSha,
             finalCapSettlement: true, settled: false,
-            reason: 'prior_round_findings_unresolved_after_promotion',
+            reason: 'prior_round_findings_unresolved_after_promotion', finalCapProgress: true,
             nextAction: 'prove the strict-descendant fix before starting required round 2' };
         }
       }
@@ -8132,7 +8170,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
     // The distinct rewritten-C lane can be reused on the exact already
     // published head only after re-proving its original full C witness.
     // A later H3 cannot inherit H2's publication or its C proof.
-    if (completedFinalFindings && !rebasedC && finalCapCurrentHeadCiGreen !== false
+    if (completedFinalFindings && !rebasedC
         && authority.cycle?.settlementKind === undefined
         && authority.publication?.headSha === authority.currentHeadSha
         && authority.publication.terminalRunId === priorRun.id) {
@@ -8206,12 +8244,6 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
             ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
             : 'Restore the missing original delta evidence or exact-head binding named by the reason before continuing; never resend uncertain output.',
         };
-      }
-      if (deltaOutcome.zeroCall && finalCapCurrentHeadCiGreen === false) {
-        // A zero-call merge is not a reviewed clean delta; it keeps the CI veto.
-        return { prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true, settled: false,
-          reason: 'final_cap_review_binding_unverified', detail: 'current-head required CI not green',
-          nextAction: 'restore original credentialed sources, native delivery and terminal REVIEW plus current-head CI; rerun scoped reconcile without another round' };
       }
       if (!deltaOutcome.zeroCall) {
         const deltaRun = deltaOutcome.runId
@@ -10878,6 +10910,9 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         : { ok: false, created: false, reused: false, prNumber: target.prNumber,
             headSha: target.headSha, reason: result?.reason ?? 'final_cap_settlement_unverified',
             ...(result?.detail ? { detail: result.detail } : {}),
+            ...(result?.refusalMeasurement ? { refusalMeasurement: result.refusalMeasurement } : {}),
+            ...(result?.finalCapProgress === true ? { finalCapProgress: true } : {}),
+            ...(result?.deltaRunId ? { deltaRunId: result.deltaRunId } : {}),
             nextAction: result?.nextAction ?? 'restore verified final-cap binding and retry scoped reconcile',
             httpStatus: 409 };
       // Revalidate original evidence above, then use the incumbent completed-
@@ -13502,6 +13537,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({
       runs: listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
         .map((run) => packReviewRunOutputProjection(run)),
+      finalCapRefusals: listPackReviewFinalCapRefusals({ projectId: options.projectId, storeRoot: options.storeRoot }),
     })}\n`);
     return;
   }

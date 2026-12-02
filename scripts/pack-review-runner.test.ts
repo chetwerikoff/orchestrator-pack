@@ -4334,6 +4334,10 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       const result = await reconcileStalePackReviewRuns(f.input);
       expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
         headSha: HEAD, settled: false, reason: 'final_cap_required_ci_not_green',
+        refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
+      }));
+      expect(listPackReviewFinalCapRefusals(f.options)).toContainEqual(expect.objectContaining({
+        prNumber, headSha: HEAD, reason: 'final_cap_required_ci_not_green',
       }));
       expect(listPackReviewRuns(f.options)).toHaveLength(2);
       expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
@@ -4754,7 +4758,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(readPackReviewAuthority(prNumber, f.options)?.transitionSeq).toBe(closed?.transitionSeq);
   });
 
-  it('Issue #2451: completed H2 never projects success on H3 before its exact ordinary delta review', async () => {
+  it('Issue #2916: completed H2 never projects success on H3 before the architect diff check', async () => {
     const f = unchangedDescendantFixture();
     // Ancestry alone is not enough: this is the persisted, authenticated
     // ordinary delta result from the real protected run store.
@@ -4782,7 +4786,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const unreviewedH3 = await reconcileStalePackReviewRuns(f.input);
     expect(unreviewedH3.results).toContainEqual(expect.objectContaining({
       headSha: liveHead, settled: false,
-      reason: 'final_cap_delta_frontier_not_ancestor',
+      reason: 'final_cap_delta_findings_bound_reached',
       nextAction: expect.any(String),
     }));
     expect(statusByHead.get(liveHead)).not.toBe('success');
@@ -4792,32 +4796,14 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       state: 'closed', reviewStageComplete: true, consumedRoundOrdinals: [1, 2],
     });
 
-    // A second authenticated ordinary review is non-consuming and compares
-    // only H2..H3; H1's previously fixed finding is not reintroduced.
-    const reviewedH3 = completeFinalCapDelta(f, liveHead, revisedBody, HEAD, []);
-    expect(reviewedH3.finalCapDelta).toMatchObject({
-      fromSha: HEAD, toSha: liveHead, priorFindings: [],
-    });
-    const second = await reconcileStalePackReviewRuns(f.input);
-    expect(second.results).toContainEqual(expect.objectContaining({
-      settled: true, statusPublished: true, publicationHeadSha: liveHead,
-      reason: 'final_cap_descendant_settled',
+    expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
+    const repeated = await reconcileStalePackReviewRuns(f.input);
+    expect(repeated.results).toContainEqual(expect.objectContaining({
+      settled: false, reason: 'final_cap_delta_findings_bound_reached',
+      nextAction: expect.stringContaining('architect diff check'),
     }));
-    const current = readPackReviewAuthority(prNumber, f.options);
-    expect(current?.currentHeadSha).toBe(liveHead);
-    expect(current?.cycle).toMatchObject({
-      cycleId: beforeHeadAdvance?.cycle?.cycleId,
-      state: 'closed', reviewStageComplete: true, consumedRoundOrdinals: [1, 2],
-    });
-    expect(statusByHead.get(liveHead)).toBe('success');
-    expect(f.statuses.filter((status) => status.state === 'success')).toHaveLength(2);
-
-    const third = await reconcileStalePackReviewRuns(f.input);
-    expect(third.results).toContainEqual(expect.objectContaining({
-      settled: true, statusPublished: true, publicationHeadSha: liveHead,
-    }));
-    expect(f.statuses.filter((status) => status.state === 'success')).toHaveLength(2);
-    expect(readPackReviewAuthority(prNumber, f.options)?.transitionSeq).toBe(current?.transitionSeq);
+    expect(statusByHead.get(liveHead)).not.toBe('success');
+    expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
   });
 
   it('Issue #2451: an acknowledged write without a GitHub success status stays unsettled and is retryable', async () => {
