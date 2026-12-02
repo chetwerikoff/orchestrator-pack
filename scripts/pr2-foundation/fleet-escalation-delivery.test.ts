@@ -421,6 +421,83 @@ describe('fleet escalation delivery', () => {
     },
   );
 
+  it.each([
+    'matching', 'ambiguous', 'draft', 'different-json', 'pointer', 'non-cursor',
+    'stream', 'failed-send', 'recovery-throws',
+  ] as const)('checks the actual S3 send once without changing its receipt (%s)', async (mode) => {
+    const root = tempRoot();
+    const pair = await operatorAssignment(root);
+    const evidence = handoff(root);
+    const sent = canonicalFleetEscalationContent(evidence)!.text;
+    const fixture = adapterFixture();
+    const target = worker().identity;
+    const dispatches: Parameters<RuntimeAdapter['dispatchInput']>[0][] = [];
+    const reads: Parameters<RuntimeAdapter['readBoundedOutput']>[0][] = [];
+    const events: string[] = [];
+    const initial: RuntimeDispatchResult = mode === 'failed-send'
+      ? { status: 'send_failed', reason: 'synthetic-no-send' }
+      : mode === 'ambiguous'
+        ? { status: 'dispatch_unknown', reason: 'submit_witness_unavailable' }
+        : { status: 'dispatched' };
+    const draft = mode === 'draft' ? 'operator draft'
+      : mode === 'different-json' ? sent.replace('target_unresolved', 'target_stale')
+        : mode === 'pointer' ? 'You have 1 orchestration message. Run `orca orchestration check`.'
+          : sent;
+    const adapter: RuntimeAdapter = {
+      ...fixture.adapter,
+      dispatchInput: (request) => {
+        dispatches.push(request);
+        events.push(request.submitOnly ? 'enter' : 'send');
+        if (request.submitOnly && mode === 'recovery-throws') throw new Error('synthetic-enter-failure');
+        return request.submitOnly ? { status: 'dispatched' } : initial;
+      },
+      observeComposerFamily: () => ({
+        status: 'known',
+        family: 'non-opencode',
+        command: mode === 'non-cursor' ? 'claude' : 'cursor-agent',
+        provenance: 'orca-terminal-show',
+      }),
+      readBoundedOutput: (request) => {
+        events.push('read');
+        reads.push(request);
+        return {
+          status: 'ok',
+          value: {
+            worker: target,
+            source: mode === 'stream' ? 'stream' : 'screen',
+            terminalState: 'running',
+            observationToken: { opaque: 'synthetic-screen' },
+            changed: true,
+            lines: [
+              'previous transcript',
+              '→ ' + draft.slice(0, 37),
+              draft.slice(37),
+              'Cursor Grok 4.6 High · 40.6% · 22 files edited Run Everything',
+              '~/projects/orchestrator-pack · main',
+              '→ Switch to another CLI with the CLI switch command',
+            ],
+          },
+        };
+      },
+    };
+    const result = await runFleetEscalationDelivery(invocation(evidence, pair, adapter));
+    const submit = mode === 'matching' || mode === 'ambiguous' || mode === 'recovery-throws';
+    const read = mode !== 'non-cursor' && mode !== 'failed-send';
+    expect(dispatches).toEqual([
+      { worker: target, text: sent },
+      ...(submit ? [{ worker: target, submitOnly: true }] : []),
+    ]);
+    expect(reads).toEqual(read ? [{ worker: target, screen: true }] : []);
+    expect(events).toEqual(['send', ...(read ? ['read'] : []), ...(submit ? ['enter'] : [])]);
+    expect(result).toMatchObject({
+      publication: mode === 'ambiguous' ? 'ambiguous'
+        : mode === 'failed-send' ? 'pre_dispatch_failure' : 'submitted',
+      attemptCount: 1,
+      diagnostics: [],
+      retryAuthority: 'none',
+    });
+  });
+
   it('derives byte-identical canonical content from equivalent durable evidence', () => {
     const root = tempRoot();
     const first = canonicalFleetEscalationContent(handoff(root, 'target_unresolved', 1, '2026-08-24T00:00:00.000Z'));

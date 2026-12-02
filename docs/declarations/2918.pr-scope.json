@@ -2,10 +2,13 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2918,
   "declared_paths": [
+    "docs/declarations/2918.pr-scope.json",
     "scripts/cursor-unsent-composer-submit.test.ts",
     "scripts/cursor-unsent-composer-submit.ts",
     "scripts/fleet/fleet-wake.test.ts",
-    "scripts/fleet/fleet-wake.ts"
+    "scripts/fleet/fleet-wake.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.test.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.ts"
   ],
   "denylist": [
     "credentials/",
@@ -17,7 +20,9 @@
     "scripts/cursor-unsent-composer-submit.test.ts",
     "scripts/cursor-unsent-composer-submit.ts",
     "scripts/fleet/fleet-wake.test.ts",
-    "scripts/fleet/fleet-wake.ts"
+    "scripts/fleet/fleet-wake.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.test.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.ts"
   ],
   "source_revision": "f233724c6c544e35a2bc8aebab0e6516bd2e6204"
 }

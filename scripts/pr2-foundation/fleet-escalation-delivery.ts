@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import type { RuntimeAdapter } from '../runtime/contracts.ts';
+import { sameRuntimeWorker, type RuntimeAdapter } from '../runtime/contracts.ts';
+import { cursorComposerSubmissionFingerprint } from '../cursor-unsent-composer-submit.ts';
 import { readSelectedProjectFile } from '../orca-runtime/orchestrator-attach.ts';
 import {
   publishOperatorMessageOnce,
@@ -443,6 +444,28 @@ function resolveAndPublish(
       text: canonical.text,
       timeoutMs: input.publicationTimeoutMs ?? DEFAULT_FLEET_ESCALATION_PUBLICATION_TIMEOUT_MS,
     });
+    // Native Cursor sends can leave the prompt in the composer without a turn-start
+    // witness. Check this invocation's exact text once, without changing its receipt.
+    if (publication !== 'pre_dispatch_failure') {
+      try {
+        const options = { timeoutMs: input.publicationTimeoutMs ?? DEFAULT_FLEET_ESCALATION_PUBLICATION_TIMEOUT_MS };
+        const family = adapter.observeComposerFamily?.(identity, options);
+        if (family?.status === 'known' && family.family === 'non-opencode'
+          && (family.agentIdentity?.trim().toLowerCase() === 'cursor'
+            || /(?:^|[\/\s])(?:cursor-agent|cursor)(?:\s|$)/iu.test(family.command))) {
+          const shown = adapter.readBoundedOutput({ worker: identity, screen: true }, options);
+          if (shown.status === 'ok' && shown.value.source === 'screen'
+            && shown.value.terminalState !== 'exited'
+            && sameRuntimeWorker(shown.value.worker, identity)
+            && cursorComposerSubmissionFingerprint(shown.value.lines.join('\n'), canonical.text)?.startsWith('sent-text:')) {
+            adapter.dispatchInput({ worker: identity, submitOnly: true }, options);
+          }
+        }
+      } catch {
+        // Recovery is best-effort; a check failure is not a publication failure
+        // and never authorizes a resend.
+      }
+    }
   } catch {
     markPublicationThrew();
     publication = 'ambiguous';
