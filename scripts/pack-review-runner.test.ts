@@ -4194,6 +4194,10 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   it.each(['recorded', 'readback-failure', 'status-write-failure', 'both-failures'] as const)(
     'Issue #2748/#2916: completed B1 rollback preserves its nested refusal (%s)', async (mode) => {
     const f = fixture();
+    // The PR-led stage guard requires a persisted original verdict before it
+    // can reach nested same-head verification. Seed the actual journal and
+    // delivery evidence, as in the authenticated delta fixtures above.
+    authenticateFinalCapOriginal(f);
     const initial = await reconcileStalePackReviewRuns(f.input);
     expect(initial.results).toContainEqual(expect.objectContaining({
       settled: true, reason: 'final_cap_same_head_issue_resolution_settled',
