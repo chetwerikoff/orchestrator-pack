@@ -379,7 +379,7 @@ export interface ReconcileStalePackReviewRunsInput {
   immediate?: boolean;
   /** Internal pre-start switch: recover active GPT sources without public --immediate final-cap semantics. */
   recoverActiveGptSources?: boolean;
-  /** Only a PR-led owner holding the incumbent start claim can invoke a new reviewer. */
+  /** Existing start-claim owner; scoped reconcile acquires that claim if absent. */
   deltaClaimOwned?: () => boolean;
   deltaBindClaimRun?: (runId: string) => void;
   fixtureReviewStdout?: string;
@@ -387,6 +387,7 @@ export interface ReconcileStalePackReviewRunsInput {
   fixtureReviewTimedOut?: boolean;
   fixtureUseRealReviewWorktree?: boolean;
   fixtureReviewBySourceSlot?: StartInput['fixtureReviewBySourceSlot'];
+  fixtureBeforeGptSourceCommentCensus?: StartInput['fixtureBeforeGptSourceCommentCensus'];
   /**
    * Controls whether this reconciliation invocation may create a new degraded
    * partial settlement after grace. Production entrypoints set this explicitly:
@@ -7271,7 +7272,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     return { state: persisted.reviewVerdict === 'clean' ? 'clean' : 'findings',
       reason: 'final_cap_delta_exact_result_reused', runId: persisted.id, fromSha: frontier };
   }
-  const run = created.run;
+  let run = created.run;
   ownedRunId = run.id;
   input.deltaBindClaimRun?.(run.id);
   const trusted = resolveTrustedRunnerPaths();
@@ -7325,6 +7326,25 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         input: input as StartInput, carryoverBundlePath: '',
         frozenScope, reviewer,
       });
+      // The union alone is not a verdict: zero or partial sources can also
+      // produce an empty union. Use the ordinary round's existing census
+      // freeze before journaling, preserving all authorized source slots.
+      const storeOptions = { projectId: opts.projectId, storeRoot: opts.storeRoot };
+      const persisted = getPackReviewRun(run.id, storeOptions);
+      if (!persisted?.reviewRound
+          || gptUsableSourceCount(persisted.reviewRound) !== gptRound.cardinality
+          || !hasCredentialedGptSourceAuthority(persisted)) {
+        return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required',
+          runId: run.id, fromSha: frontier };
+      }
+      if (!freezeGptRoundSourceCount(run.id, gptRound.cardinality, storeOptions)) {
+        return refused('final_cap_delta_source_census_unverified');
+      }
+      const frozen = getPackReviewRun(run.id, storeOptions);
+      if (!frozen?.reviewRound || frozen.reviewRound.settledSourceCount !== gptRound.cardinality) {
+        return refused('final_cap_delta_source_census_unverified');
+      }
+      run = frozen;
     } else {
       updatePackReviewRun(run.id, { nativeAttempt: {
         schema: 'pack-review-native-attempt/v1', reviewer: reviewer as 'codex' | 'claude',
@@ -10960,6 +10980,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         fixtureReviewExitCode: input.fixtureReviewExitCode,
         fixtureReviewTimedOut: input.fixtureReviewTimedOut,
         fixtureReviewBySourceSlot: input.fixtureReviewBySourceSlot,
+        fixtureBeforeGptSourceCommentCensus: input.fixtureBeforeGptSourceCommentCensus,
         fixtureUseRealReviewWorktree: input.fixtureUseRealReviewWorktree,
       }, { projectId, storeRoot, repoSlug: target.repoSlug });
       await releaseEarlyClaim(result?.settled === true ? 'final_cap_descendant_settled' : 'final_cap_settlement_refused');

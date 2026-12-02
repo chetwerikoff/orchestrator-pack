@@ -3497,21 +3497,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     return f;
   }
 
-  // A completed runner-owned ordinary delta is created by the same protected
-  // run-store API as production, rather than an ad-hoc in-memory verdict.
-  // Each frozen GPT source slot has ordinary clean terminal evidence. This
-  // fixture proves reloaded exact-F/T reuse; no reviewer is sent again.
-  function completeFinalCapDelta(
-    f: ReturnType<typeof fixture>,
-    toSha: string,
-    issueBody: string,
-    fromSha: string = f.authority.terminal!.targetSha,
-    outstanding?: unknown[],
-    verdict: 'clean' | 'findings' = 'clean',
-    delivered = true,
-  ) {
-    // Only delta tests need authenticated stored original H1 review evidence.
-    // Preserve the legacy same-head scope disposition fixtures unchanged.
+  function authenticateFinalCapOriginal(f: ReturnType<typeof fixture>) {
     updatePackReviewRun(f.run.id, {
       boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(f.frozenBody),
       journalOutcome: {
@@ -3533,7 +3519,23 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         },
       },
     }, f.options);
-    const original = getPackReviewRun(f.run.id, f.options)!;
+    return getPackReviewRun(f.run.id, f.options)!;
+  }
+
+  // A completed runner-owned ordinary delta is created by the same protected
+  // run-store API as production, rather than an ad-hoc in-memory verdict.
+  // Each frozen GPT source slot has ordinary clean terminal evidence. This
+  // fixture proves reloaded exact-F/T reuse; no reviewer is sent again.
+  function completeFinalCapDelta(
+    f: ReturnType<typeof fixture>,
+    toSha: string,
+    issueBody: string,
+    fromSha: string = f.authority.terminal!.targetSha,
+    outstanding?: unknown[],
+    verdict: 'clean' | 'findings' = 'clean',
+    delivered = true,
+  ) {
+    const original = authenticateFinalCapOriginal(f);
     const oldRound = original.reviewRound!;
     const outstandingFindings = outstanding ?? [...original.findings];
     let authority = readPackReviewAuthority(prNumber, f.options)!;
@@ -4552,6 +4554,91 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const source = readFileSync(join(process.cwd(), 'scripts/pack-review-runner.ts'), 'utf8');
     expect(source).not.toContain('review-cycle reset');
   });
+
+  it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: criteria-equal edit invokes all original delta sources once through %s', async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const reviewed = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+      const edited = reviewed.replace('r12', 'r13').replace('## Acceptance criteria',
+        'Synthetic noncriteria prose.\n\n## Fix criteria');
+      const f = fixture({ frozenBodyOverride: reviewed, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const original = authenticateFinalCapOriginal(f);
+      const comments = f.transports.sourceProofs.map((row) => row.comment);
+      const reviews: GithubReviewSummary[] = [f.transports.review];
+      const sends: PackGptSourceIdentity[] = [];
+      const invocations = join(f.options.storeRoot, 'delta-invocations.jsonl');
+      process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
+      const sourceTransport: PackGptSourceCommentTransport = {
+        resolveActorLogin: async () => 'chetwerikoff',
+        listComments: async () => [...comments],
+        getComment: async (id) => {
+          const comment = comments.find((row) => row.id === id);
+          if (!comment) throw new Error('synthetic source missing');
+          return comment;
+        },
+      };
+      const reviewTransport: GithubReviewTransport = {
+        resolveActorLogin: async () => 'chetwerikoff',
+        listReviews: async () => [...reviews],
+        postReview: async ({ body, commitId }) => {
+          const id = 29160000 + reviews.length;
+          const url = `https://github.com/${repository}/pull/${prNumber}#pullrequestreview-${id}`;
+          reviews.push({ id, url, body, commitId, userLogin: 'chetwerikoff',
+            state: 'COMMENTED', submittedAt: new Date().toISOString() });
+          return { id, url };
+        },
+        dismissReview: async () => { throw new Error('synthetic dismissal not expected'); },
+      };
+      const input = {
+        ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReviewCompareStatus: 'ahead',
+        fixtureIssueBody: edited, fixtureIssueTitle: '[T3] Synthetic final cap',
+        fixtureStrictDescendantTreeChanged: true,
+        fixtureChangedPaths: ['feature.txt', 'fix.txt'],
+        fixtureReviewStdout: cleanPayload(),
+        fixtureGptSourceCommentTransport: sourceTransport,
+        fixtureGithubReviewTransport: reviewTransport,
+        fixtureBeforeGptSourceCommentCensus: async ({ identity }: { identity: PackGptSourceIdentity }) => {
+          sends.push(identity);
+          const id = 29161000 + sends.length;
+          const timestamp = new Date().toISOString();
+          comments.push({ id, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+            actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
+            url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
+            issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+        },
+      };
+      const execute = async (body: string) => entry === 'scoped'
+        ? (await reconcileStalePackReviewRuns({ ...input, fixtureIssueBody: body })).results
+        : [await startPackReview({ ...input, fixtureIssueBody: body, headSha: g.h2,
+          fixtureRepoSlug: repository, claimMode: 'acquire',
+          fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      const first = await execute(edited);
+      expect(first, JSON.stringify(first)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_descendant_settled', statusPublished: true, publicationHeadSha: g.h2,
+      }));
+      const deltas = listPackReviewRuns(f.options).filter((row) => row.finalCapDelta);
+      expect(deltas).toHaveLength(1);
+      expect(deltas[0]).toMatchObject({
+        finalCapDelta: { fromSha: g.h1, toSha: g.h2, originalCycleId: original.reviewCycleId,
+          sourceSlotIds: original.reviewRound!.sourceSlots.map((slot) => slot.slotId) },
+        automaticBudgetDisposition: 'non_consuming_explicit', reviewVerdict: 'clean',
+        reviewRound: { cardinality: original.reviewRound!.cardinality, settledSourceCount: original.reviewRound!.cardinality },
+      });
+      expect(sends.map((send) => send.slotId).sort()).toEqual(original.reviewRound!.sourceSlots.map((slot) => slot.slotId).sort());
+      const actualInvocations = readFileSync(invocations, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      expect(actualInvocations).toHaveLength(original.reviewRound!.cardinality);
+      expect(new Set(sends.map((send) => send.runId))).toEqual(new Set([deltas[0]!.id]));
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      const repeat = await execute(edited.replace('Synthetic noncriteria prose.', 'Further noncriteria prose.'));
+      expect(repeat, JSON.stringify(repeat)).toContainEqual(expect.objectContaining({
+        statusPublished: true, publicationHeadSha: g.h2,
+      }));
+      expect(sends).toHaveLength(original.reviewRound!.cardinality);
+      expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
+      expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
+      expect(reviews).toHaveLength(2);
+    },
+  );
 
   it('Issue #2916: scoped reconcile cannot spend the used delta budget on a later head', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
