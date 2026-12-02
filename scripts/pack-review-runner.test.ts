@@ -4712,17 +4712,24 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
           fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
       const otherEntry = entry === 'scoped' ? 'pr-led' : 'scoped';
       let competingCalls = 0;
+      let competing: Awaited<ReturnType<typeof execute>> | undefined;
+      let competingDeltas: ReturnType<typeof listPackReviewRuns> = [];
       compete = async () => {
         competingCalls++;
-        const competing = await execute(edited, otherEntry);
-        expect(competing, JSON.stringify(competing)).toContainEqual(expect.objectContaining({
-          reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
-        }));
-        expect(competing.some((row) => row.statusPublished === true || row.settled === true)).toBe(false);
-        expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
+        competing = await execute(edited, otherEntry);
+        competingDeltas = listPackReviewRuns(f.options).filter((row) => row.finalCapDelta);
       };
       const first = await execute(edited);
+      // Assert outside the source census callback: its production error handling
+      // deliberately converts callback exceptions to source-census conflicts.
       expect(competingCalls).toBe(1);
+      expect(competing, JSON.stringify(competing)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+      }));
+      expect(competing?.some((row) => row.statusPublished === true || row.settled === true)).toBe(false);
+      expect(competingDeltas).toHaveLength(1);
+      expect(competingDeltas[0]?.reviewVerdict).toBeUndefined();
+      expect(competingDeltas[0]?.journalOutcome?.state).not.toBe('persisted');
       expect(first, JSON.stringify(first)).toContainEqual(expect.objectContaining({
         reason: 'final_cap_descendant_settled', statusPublished: true, publicationHeadSha: g.h2,
       }));

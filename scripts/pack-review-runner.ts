@@ -4505,6 +4505,13 @@ function packReviewRunnerPidDead(pid: unknown): boolean {
   }
 }
 
+/** A live or not-yet-proven-stale delta owns its source census and delivery.
+ * Reconciliation may recover a dead owner, but must not race the active batch. */
+function finalCapDeltaHasIncumbentOwner(run: PackReviewRunRecord): boolean {
+  return Boolean(run.finalCapDelta && PACK_REVIEW_ACTIVE_STATUSES.has(run.status)
+    && !isPackReviewRunStale(run) && !packReviewRunnerPidDead(run.runnerPid));
+}
+
 function frozenGptSourceCommentId(slot: PackReviewSourceSlotRecord): number | string {
   const receipt = (slot.terminalResult as { source_comment_receipt?: { commentId?: number | string } } | undefined)
     ?.source_comment_receipt;
@@ -8801,9 +8808,12 @@ export async function reconcileStalePackReviewRuns(
     if (input.runId && candidate.id !== input.runId) continue;
     const activeStale = isPackReviewRunStale(candidate);
     if (input.staleOnly && !activeStale) continue;
-    // A journaled final-cap delta is resumed by the exact-head delta owner,
-    // not by the generic pre-start journal pass (which has no delta claim).
-    if (candidate.finalCapDelta && hasPersistedPackReviewVerdict(candidate)) continue;
+    // The live final-cap delta owner is still settling its source batch.
+    // Do not let generic active recovery freeze or journal that same round
+    // concurrently. Dead-owner source recovery remains available; a journaled
+    // delta is resumed by its exact-head delta owner, not this generic pass.
+    if (candidate.finalCapDelta && (hasPersistedPackReviewVerdict(candidate)
+      || finalCapDeltaHasIncumbentOwner(candidate))) continue;
     // The original delivered findings COMMENT is not a same-head disposition.
     // Leave the explicit scoped final-cap decision to its substantive owner.
     if (input.immediate && input.prNumber === candidate.prNumber
@@ -10587,16 +10597,31 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
   // Keep it out of the ordinary consuming/advisory resume candidate path.
   const finalCapResumeAuthority = !supplementalMode
     ? readPackReviewAuthority(target.prNumber, { storeRoot }) : null;
-  const finalCapResumeCandidate = finalCapResumeAuthority?.cycle
-    ? listPackReviewRuns({ projectId, storeRoot }).find((candidate) =>
+  const finalCapCycleDeltas = finalCapResumeAuthority?.cycle
+    ? listPackReviewRuns({ projectId, storeRoot }).filter((candidate) =>
       candidate.prNumber === target.prNumber
       && candidate.canonicalRepository?.toLowerCase() === target.repoSlug.toLowerCase()
-      && candidate.targetSha === target.headSha
       && candidate.finalCapDelta?.originalCycleId === finalCapResumeAuthority.cycle?.cycleId
-      && candidate.finalCapDelta?.originalRunId === finalCapResumeAuthority.terminal?.runId
-      && hasPersistedPackReviewVerdict(candidate)
-      && candidate.deliveryOutcomes.githubComment?.state !== 'succeeded')
-    : undefined;
+      && candidate.finalCapDelta?.originalRunId === finalCapResumeAuthority.terminal?.runId)
+    : [];
+  const finalCapIncumbent = finalCapCycleDeltas.find((candidate) =>
+    !hasPersistedPackReviewVerdict(candidate) && finalCapDeltaHasIncumbentOwner(candidate));
+  if (finalCapIncumbent) {
+    // A competing start must observe, not acquire/retire the active claim
+    // merely because its run is already visible. No new send or status effect.
+    return {
+      ok: false, created: false, reused: true,
+      reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+      prNumber: target.prNumber, headSha: target.headSha, deltaRunId: finalCapIncumbent.id,
+      nextAction: 'Observe the original final-cap delta run ' + finalCapIncumbent.id
+        + ' and let its incumbent finish the authenticated source census and delivery; do not resend.',
+      httpStatus: 200,
+    };
+  }
+  const finalCapResumeCandidate = finalCapCycleDeltas.find((candidate) =>
+    candidate.targetSha === target.headSha
+    && hasPersistedPackReviewVerdict(candidate)
+    && candidate.deliveryOutcomes.githubComment?.state !== 'succeeded');
   const githubReviewTransport = createGithubReviewTransport({
     repoRoot: target.sourceRepoRoot,
     repoSlug: target.repoSlug,
