@@ -179,10 +179,13 @@ const NEW_CHAT_WITH_BASELINE_STEP = 'Next step: open one new chat in the project
   + 'Never press Start new chat, Retry or Try again in the old chat, and never resend into it.';
 
 /** The chat cannot take another turn: the only legal next step is one new chat. */
-function conversationLengthLimitNextAction(sendCount: number): string {
-  return (sendCount >= 1
-    ? 'conversation_length_limit: the prompt was sent (send_count ' + sendCount + ') and this chat reached its maximum length; it can take no further turn. '
-    : 'conversation_length_limit: nothing was sent (send_count 0); this chat reached its maximum length and can take no turn. ')
+function conversationLengthLimitNextAction(sendCount: number, sendAttempted = false): string {
+  const delivery = sendCount >= 1
+    ? 'the prompt was sent (send_count ' + sendCount + ')'
+    : sendAttempted
+      ? 'a Send was attempted and delivery is POSSIBLY_DELIVERED (send_count 0, no positive witness yet)'
+      : 'nothing was sent (send_count 0)';
+  return 'conversation_length_limit: ' + delivery + '; this chat reached its maximum length and can take no further turn. '
     + NEW_CHAT_WITH_BASELINE_STEP;
 }
 
@@ -7798,34 +7801,6 @@ async function runTurnCore(
           ),
         };
       }
-      if (wall.state === 'recovery_required' && wall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE
-        && !held429Witness?.current()
-        && !(ownedWindowCompletionReady
-          && resolveOwnedReplyWindow(messages, baselineCount, marker).replyWindow.some((message) => message.role === 'assistant'))
-        && pageTurnEvidence?.generationInProgress !== true) {
-        // The banner stays under a finished reply; only a turn without a
-        // completed owned reply and without generation is cut off by it.
-        incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'retain_owned_page_no_resend');
-        return {
-          page,
-          browser,
-          cleanupAction: 'preserve',
-          result: compactResult(
-            'recovery_required',
-            'conversation',
-            CONVERSATION_LENGTH_LIMIT_CAUSE,
-            invocationId,
-            profileKey,
-            sendCount,
-            pollCount, navigation, incidents,
-            {
-              next_action: conversationLengthLimitNextAction(sendCount),
-              ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
-            },
-            journalWriteFailed,
-          ),
-        };
-      }
       if (wall.state === 'recovery_required' && wall.cause !== CONVERSATION_LENGTH_LIMIT_CAUSE
         && !held429Witness?.current()
         // Only the unrendered-owner local alert is handled by the new adjacent
@@ -7934,6 +7909,37 @@ async function runTurnCore(
         && markerCardinality.exactMarkerTokenCount === 1
       ) {
         completionReadySeen = true;
+      }
+      if (wall.state === 'recovery_required' && wall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE
+        && !held429Witness?.current()
+        && !(ownedWindowCompletionReady
+          && resolveOwnedReplyWindow(messages, baselineCount, marker).replyWindow.some((message) => message.role === 'assistant'))
+        && pageTurnEvidence?.generationInProgress !== true) {
+        // The banner stays under a finished reply; only a turn without a
+        // completed owned reply and without generation is cut off by it. It
+        // runs after the owned-marker send-count promotion above, so a landed
+        // Send is never reported as nothing sent.
+        incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'retain_owned_page_no_resend');
+        return {
+          page,
+          browser,
+          cleanupAction: 'preserve',
+          result: compactResult(
+            'recovery_required',
+            'conversation',
+            CONVERSATION_LENGTH_LIMIT_CAUSE,
+            invocationId,
+            profileKey,
+            sendCount,
+            pollCount, navigation, incidents,
+            {
+              next_action: conversationLengthLimitNextAction(sendCount, sendAttempted),
+              ...(sendAttempted ? { send_attempted: true } : {}),
+              ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
+            },
+            journalWriteFailed,
+          ),
+        };
       }
       // Issue #2721 revisits #2533 AC3/AC4 for one shape: ChatGPT can leave the
       // created tab without any user row after the reply finished (history 429

@@ -3399,7 +3399,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect(CONVERSATION_LENGTH_ALERT_TEXT).toContain("You've reached the maximum length for this conversation");
   });
 
-  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean }) {
+  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean }) {
     const { randomUUID } = await import('node:crypto');
     const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -3452,9 +3452,11 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
       const historicalAnswer = {
         role: 'assistant' as const, text: 'historical answer', finalAction: true, finalActionInTurnContainer: true,
       };
+      let readsAfterSend = 0;
       const finalMessages = () => [
         historicalUser, historicalAnswer,
-        ...(sent ? [{ role: 'user' as const, text: composerText }] : []),
+        ...(sent && (options.lateMarkerReads === undefined || ++readsAfterSend > options.lateMarkerReads)
+          ? [{ role: 'user' as const, text: composerText }] : []),
         ...(sent && options.replyAfterSend
           ? [{ role: 'assistant' as const, text: 'synthetic reply', finalAction: true, finalActionInTurnContainer: true }]
           : []),
@@ -3546,6 +3548,29 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect((result as any).next_action).toContain('open one new chat');
     expect((result as any).next_action).toContain('GitHub-reconciled baseline');
     expect((result as any).next_action).toContain('the prompt was sent');
+  });
+
+  it('after an attempted Send with a late owned marker: reports the landed Send, never "nothing was sent"', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: true, lateMarkerReads: 6,
+    });
+    expect(result).toMatchObject({ cause: 'conversation_length_limit' });
+    const nextAction = String((result as any).next_action);
+    expect(nextAction).not.toContain('nothing was sent');
+    expect(nextAction).toMatch(/the prompt was sent|POSSIBLY_DELIVERED/);
+    expect(nextAction).toContain('open one new chat');
+    if (nextAction.includes('POSSIBLY_DELIVERED')) expect(result).toMatchObject({ send_attempted: true, send_count: 0 });
+    else expect(result).toMatchObject({ send_count: 1 });
+  });
+
+  it('names an attempted Send without a positive witness as possibly delivered', async () => {
+    const { __testNextActions } = await import('./state-light-turn-base.ts');
+    const action = __testNextActions.conversationLengthLimitNextAction(0, true);
+    expect(action).toContain('POSSIBLY_DELIVERED');
+    expect(action).not.toContain('nothing was sent');
+    expect(action).toContain('open one new chat');
+    expect(__testNextActions.conversationLengthLimitNextAction(0)).toContain('nothing was sent');
+    expect(__testNextActions.conversationLengthLimitNextAction(1)).toContain('the prompt was sent');
   });
 
   it('after Send: a finished owned reply beside the banner stays a completed reply', async () => {
