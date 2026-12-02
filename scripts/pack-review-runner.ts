@@ -9086,13 +9086,38 @@ export async function reconcileStalePackReviewRuns(
         && candidate.reviewVerdict === 'findings'
         && hasPersistedPackReviewVerdict(candidate)
         && candidate.deliveryOutcomes.githubComment?.state === 'succeeded') {
-      const authority = readPackReviewAuthority(candidate.prNumber, { storeRoot });
+      let authority: ReturnType<typeof readPackReviewAuthority>;
+      try {
+        authority = readPackReviewAuthority(candidate.prNumber, { storeRoot });
+      } catch (error) {
+        // The stored capped round identifies the failed authority read, not
+        // the current live head. Do not attribute a historical SHA to it.
+        if (candidate.accountingVersion !== PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+            || candidate.logicalRoundCap === undefined
+            || candidate.logicalRoundOrdinal !== candidate.logicalRoundCap) throw error;
+        return { ok: true, results: [...results, measureFinalCapRefusal({
+          prNumber: candidate.prNumber, settled: false, finalCapSettlement: true,
+          reason: 'final_cap_run_store_access_failed',
+          nextAction: 'Restore access to the original authority document in the existing pack-review run store, then observe/reconcile existing authority before continuation; do not resend.',
+        }, { projectId, storeRoot, repoSlug }, input.prNumber)!] };
+      }
       if (authority?.terminal?.runId === candidate.id
           && authority.currentHeadSha === candidate.targetSha
           && authority.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
-          && ['at_cap_open_findings', 'at_cap_continuation_required'].includes(authority.cycle.state)
-          && await readCheckedReviewPrHead(input, repoSlug, candidate.prNumber, candidate.targetSha)
-            === candidate.targetSha) continue;
+          && ['at_cap_open_findings', 'at_cap_continuation_required'].includes(authority.cycle.state)) {
+        let liveHead: string;
+        try {
+          liveHead = await readCheckedReviewPrHead(input, repoSlug, candidate.prNumber, candidate.targetSha);
+          if (!/^[0-9a-f]{40}$/.test(liveHead)) throw new Error('live head unavailable');
+        } catch {
+          return { ok: true, results: [...results, measureFinalCapRefusal({
+            prNumber: candidate.prNumber, settled: false, finalCapSettlement: true,
+            reason: 'final_cap_settlement_head_not_observed',
+            nextAction: 'Restore the live GitHub PR head read for this PR, then observe the original run; do not resend.',
+          }, { projectId, storeRoot, repoSlug }, input.prNumber)!] };
+        }
+        if (liveHead === candidate.targetSha) continue;
+      }
     }
     const unfinishedTerminal = isPackReviewUnfinishedTerminalRun(candidate);
     const pendingJournalDelivery = candidate.reviewRound?.reviewer === 'gpt'

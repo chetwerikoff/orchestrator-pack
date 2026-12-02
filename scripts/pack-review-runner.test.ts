@@ -3999,6 +3999,67 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   });
 
 
+  it.each(['authority-file', 'head-read', 'malformed-head'] as const)(
+    'Issue #2916: scoped original findings precheck %s preserves requested identity and restores same-head disposition', async (fault) => {
+      const f = fixture();
+      authenticateFinalCapOriginal(f);
+      const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+      const original = getPackReviewRun(f.run.id, f.options);
+      const authorityFile = join(f.options.storeRoot, 'authority', `pr-${prNumber}.json`);
+      const savedAuthority = readFileSync(authorityFile);
+      const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+      const post = vi.fn(async () => { throw new Error('replacement COMMENT forbidden'); });
+      const input = { ...f.input, fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post } };
+      if (fault === 'authority-file') {
+        rmSync(authorityFile);
+        mkdirSync(authorityFile);
+      }
+      try {
+        const blocked = await reconcileStalePackReviewRuns({
+          ...input, ...(fault === 'authority-file' ? {} : {
+            fixtureReadCurrentPrHead: async () => {
+              if (fault === 'head-read') throw new Error('synthetic head read outage');
+              return 'not-a-sha';
+            },
+          }),
+        });
+        const reason = fault === 'authority-file'
+          ? 'final_cap_run_store_access_failed' : 'final_cap_settlement_head_not_observed';
+        expect(blocked.results).toHaveLength(1);
+        expect(blocked.results[0]).toMatchObject({ prNumber, reason, settled: false,
+          refusalMeasurement: { state: 'recorded' },
+          nextAction: expect.stringContaining(fault === 'authority-file'
+            ? 'original authority document' : 'Restore the live GitHub PR head read'),
+        });
+        expect(blocked.results[0]).not.toHaveProperty('headSha');
+        const occurrences = listPackReviewFinalCapRefusals(f.options);
+        expect(occurrences).toHaveLength(1);
+        expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId,
+          canonicalRepository: repository, prNumber, reason });
+        expect(occurrences[0]).not.toHaveProperty('headSha');
+        expect(f.statuses).toEqual([]);
+        expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+      } finally {
+        if (fault === 'authority-file') {
+          rmSync(authorityFile, { recursive: true });
+          writeFileSync(authorityFile, savedAuthority);
+        }
+      }
+      expect(readFileSync(authorityFile)).toEqual(savedAuthority);
+      const restored = await reconcileStalePackReviewRuns(input);
+      expect(restored.results, JSON.stringify(restored)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_same_head_issue_resolution_settled', settled: true, statusPublished: true,
+      }));
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+      expect(getPackReviewRun(f.run.id, f.options)?.reviewRound).toEqual(original?.reviewRound);
+      expect(listPackReviewFinalCapRefusals(f.options)).toHaveLength(1);
+      expect(sends).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
   it('Issue #2748: removing a frozen allowed root cannot use a disposition-only correction', async () => {
     const f = fixture();
     f.transports.issue.body = f.transports.issue.body.replace('src/**\n', '');
