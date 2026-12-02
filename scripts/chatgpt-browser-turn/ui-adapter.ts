@@ -786,7 +786,7 @@ export async function productStatusText(
 }
 
 /** The banner sentence alone (fleet banners keep only the alert's first line). */
-export const CONVERSATION_LENGTH_LIMIT_TEXT_RE = /^you(?:['\u2019]ve| have) reached the maximum length for this conversation\b/iu;
+export const CONVERSATION_LENGTH_LIMIT_TEXT_RE = /^you['\u2019]ve reached the maximum length for this conversation\b/iu;
 const START_NEW_CHAT_BUTTON_TEXT_RE = /^start new chat$/iu;
 const ALERT_PART_SELECTOR = '[role="alert"]';
 

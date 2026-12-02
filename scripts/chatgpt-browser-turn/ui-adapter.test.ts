@@ -870,9 +870,6 @@ describe('Issue #2921 conversation-length page', () => {
       expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT, '[role="alert"]', false))).toEqual({
         state: 'recovery_required', cause: 'conversation_length_limit',
       });
-      expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT.replace("You've", 'You have')))).toEqual({
-        state: 'recovery_required', cause: 'conversation_length_limit',
-      });
       expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT.replace("'", '\u2019')))).toEqual({
         state: 'recovery_required', cause: 'conversation_length_limit',
       });
