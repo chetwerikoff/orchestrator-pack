@@ -400,6 +400,35 @@ function exactRetainedIssueIdentity(value: JsonRecord, context: ExecuteIssueMana
   return true;
 }
 
+// The driver's own cause for ChatGPT's conversation-length page (ui-adapter.ts).
+const CONVERSATION_LENGTH_LIMIT_CAUSE = 'conversation_length_limit';
+
+/**
+ * One fresh invocation of the same task. The chat is the same one only when it
+ * can still take a turn; a dead or maximum-length chat gets a new chat with the
+ * GitHub-reconciled baseline. Never a resend, never producer repair.
+ */
+function freshInvocation(
+  context: ExecuteIssueManagerBoundaryContext,
+  producer: string,
+  cause: string,
+  chat: 'new' | 'same-if-loadable-else-new',
+ ): ManagerBoundaryEvaluation {
+  return boundary(context, producer, () => managerRecoverableResult({
+    cause,
+    nextAction: {
+      kind: 'fresh-execution-invocation', producer, resend_allowed: false, chat, baseline: 'github-reconciled',
+    },
+  }));
+}
+
+/** Not-sent: no Send was made or attempted, so a fresh invocation cannot duplicate one. */
+function neverSent(value: JsonRecord): boolean {
+  return value.send_count === 0
+    && value.send_attempted !== true
+    && (value.delivery === undefined || value.delivery === 'not-sent');
+}
+
 function classifyTurn(
   value: JsonRecord,
   context: ExecuteIssueManagerBoundaryContext,
@@ -436,8 +465,13 @@ function classifyTurn(
           value,
           'restore the retained Chrome/CDP surface, then resume the same execute-Issue Dispatch',
         );
-    case 'stream_timeout':
     case 'no_reply':
+      // A landed turn whose page shows no reply and no generation is dead: one new chat.
+      if (turn.cause === 'dead_turn_page_evidence') {
+        return freshInvocation(context, producer, 'execute_fresh_invocation_new_chat', 'new');
+      }
+      return recoverObservation(context, producer, value, 'execute_owned_turn_reobserve');
+    case 'stream_timeout':
     case 'conversation_busy':
     case 'profile_busy':
     case 'send_failed':
@@ -495,6 +529,12 @@ function classifyTurn(
           return pause(context, producer, external, value, 'clear the observed blocking-domain wall, then resume the same execute-Issue Dispatch');
         }
       }
+      if (turn.cause === CONVERSATION_LENGTH_LIMIT_CAUSE) {
+        return freshInvocation(context, producer, 'execute_fresh_invocation_new_chat', 'new');
+      }
+      if (neverSent(value)) {
+        return freshInvocation(context, producer, 'execute_fresh_invocation', 'same-if-loadable-else-new');
+      }
       return defect(context, producer, 'unsupported recovery_required scope/cause combination');
     case 'input_invalid':
       if (readOnlyCorrectionCause(turn.cause)) {
@@ -507,6 +547,9 @@ function classifyTurn(
       if (readOnlyCorrectionCause(turn.cause)) {
         const action = observeAction(context, value);
         if (action) return recoverable(context, producer, 'execute_read_only_driver_observation_correction', action);
+      }
+      if (neverSent(value)) {
+        return freshInvocation(context, producer, 'execute_fresh_invocation', 'same-if-loadable-else-new');
       }
       return defect(context, producer, turn.state + ' requires producer repair rather than send authority');
   }

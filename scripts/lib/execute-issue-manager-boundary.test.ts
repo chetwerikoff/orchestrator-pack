@@ -1579,3 +1579,85 @@ describe('#2907 cut reply is neither completed nor reobserved', () => {
     expect(classifyExecuteIssueManagerRecord({ ...harvested, reply_complete: true }, bound)).toMatchObject({ exitCode: 0 });
   });
 });
+
+// Issue #2921: the three Issue #2916 terminals (saved under ~/.local/state/orchestrator-pack/
+// issue-2916-continue-09 / continue-12 / product-error-13 -terminal.json), reduced to the turn
+// result fields the manager reads. Same chat 6b103bb8, 2026-12-02.
+describe('Issue #2921 dead and never-sent turns name a working next step', () => {
+  const chat = 'https://chatgpt.com/g/g-p-6a1920e1c1608191bef6089396d947b4-orchestrator-pack/c/6b103bb8-b04c-83ec-8e4e-7e85354c9bdc';
+  const terminal09 = turn('driver_error', {
+    cause: 'browser_operation_timeout:locator_count', send_count: 0, delivery: 'not-sent',
+    invocation_id: 'inv_issue2916_continue_ac2_ac3_20261202_09', conversation_id: chat,
+  });
+  const terminal12 = turn('no_reply', {
+    scope: 'conversation', cause: 'dead_turn_page_evidence', send_count: 1, delivery: 'landed',
+    invocation_id: 'inv_issue2916_continue_reply_20261202_12', conversation_id: chat,
+  });
+  const terminal13 = turn('ui_contract_mismatch', {
+    cause: 'owned_conversation_render_mismatch', send_count: 0, delivery: 'not-sent',
+    invocation_id: 'inv_issue2916_product_error_20261202_13', conversation_id: chat,
+  });
+
+  function freshAction(evaluated: ReturnType<typeof classifyExecuteIssueManagerRecord>) {
+    const action = actionOf(evaluated);
+    if (!action || 'argv' in action) throw new Error('expected a fresh-invocation action');
+    expect(action).toMatchObject({ kind: 'fresh-execution-invocation', resend_allowed: false, baseline: 'github-reconciled' });
+    return action;
+  }
+
+  it('maps terminals 09 and 13 (not-sent, send_count 0) to one fresh invocation, never producer_contract_defect', () => {
+    for (const record of [terminal09, terminal13]) {
+      const evaluated = classifyExecuteIssueManagerRecord(record, context);
+      expect(evaluated.exitCode).toBe(3);
+      expect(evaluated.result.cause).toBe('execute_fresh_invocation');
+      expect(evaluated.result.cause).not.toBe('producer_contract_defect');
+      expect(freshAction(evaluated).chat).toBe('same-if-loadable-else-new');
+    }
+  });
+
+  it('keeps a never-sent turn recoverable without the coordinator, with or without a retained CDP', () => {
+    const bare = { ...context, cdp: undefined, conversationUrl: undefined };
+    for (const record of [terminal09, terminal13]) {
+      const evaluated = classifyExecuteIssueManagerRecord(record, bare);
+      expect(evaluated.exitCode).toBe(3);
+      expect(evaluated.result).not.toHaveProperty('pause');
+      freshAction(evaluated);
+    }
+  });
+
+  it('does not treat a possibly sent zero-count turn as never sent', () => {
+    for (const extra of [{ send_attempted: true }, { delivery: 'possibly-delivered' }, { send_count: 1 }]) {
+      const evaluated = classifyExecuteIssueManagerRecord({ ...terminal13, ...extra }, context);
+      expect(evaluated.exitCode).toBe(5);
+      expect(evaluated.result.cause).toBe('producer_contract_defect');
+    }
+  });
+
+  it('maps terminal 12 (landed dead_turn_page_evidence) to one new chat with the GitHub-reconciled baseline', () => {
+    const evaluated = classifyExecuteIssueManagerRecord(terminal12, context);
+    expect(evaluated.exitCode).toBe(3);
+    expect(evaluated.result.cause).toBe('execute_fresh_invocation_new_chat');
+    expect(freshAction(evaluated).chat).toBe('new');
+    // A no_reply with another cause keeps the read-only owned-turn observation.
+    const other = classifyExecuteIssueManagerRecord({ ...terminal12, cause: 'observation_exhausted_no_resend' }, context);
+    expect(expectReadOnly(other).kind).toBe('execute-observe-owned-turn');
+  });
+
+  it('maps conversation_length_limit, before or after Send, to one new chat', () => {
+    for (const send_count of [0, 1]) {
+      const evaluated = classifyExecuteIssueManagerRecord(turn('recovery_required', {
+        scope: send_count ? 'conversation' : 'invocation', cause: 'conversation_length_limit', send_count,
+      }), context);
+      expect(evaluated.exitCode).toBe(3);
+      expect(evaluated.result.cause).toBe('execute_fresh_invocation_new_chat');
+      expect(freshAction(evaluated).chat).toBe('new');
+    }
+  });
+
+  it('still fails an unknown recovery_required cause that was possibly sent', () => {
+    const evaluated = classifyExecuteIssueManagerRecord(turn('recovery_required', {
+      scope: 'invocation', cause: 'unknown_wall', send_count: 1,
+    }), context);
+    expect(evaluated.exitCode).toBe(5);
+  });
+});

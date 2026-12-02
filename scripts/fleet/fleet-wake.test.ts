@@ -8021,3 +8021,36 @@ describe('Issue #2915 fleet-wake configuration advisory and shared defect log', 
     }
   });
 });
+
+describe('Issue #2921 conversation-length banner', () => {
+  // Alert text captured read-only from chat 6b103bb8 (first line of the role=alert node).
+  const banner = {
+    kind: 'error_banner' as const,
+    url: 'https://chatgpt.com/g/g-p-6a1920e1c1608191bef6089396d947b4-orchestrator-pack/c/6b103bb8-b04c-83ec-8e4e-7e85354c9bdc',
+    text: "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.\nStart new chat".split('\n')[0]!,
+    retry: false,
+  };
+
+  it('gives the new-chat instruction and never the same-chat continuation phrase', () => {
+    for (const variant of [banner, { ...banner, review: true }, { ...banner, review: false }]) {
+      const message = managerBannerMessage(variant);
+      expect(message).toContain('continue the task in a new chat');
+      expect(message).toContain('Restart the review in a new chat');
+      expect(message).toContain('Never press Try again or Retry');
+      expect(message).not.toContain('Доделай и сообщи статус');
+      expect(message).not.toContain('Заверши ревью');
+      expect(message).toBe(managerBannerMessage({ ...banner, kind: 'unloadable' as const }).replace(
+        /cannot take a turn \(.*?\)\./u, `cannot take a turn ("${banner.text}").`));
+    }
+    const alarm = fleetAlarmMessage('idle', [], [banner]);
+    expect(alarm).toContain('cannot take a turn');
+    expect(alarm).toContain('in a new chat with the reconciled baseline');
+    expect(alarm).not.toContain('Доделай и сообщи статус');
+    expect(alarm).not.toContain('independent role and delivery reconciliation');
+  });
+
+  it('keeps an ordinary red banner on the same-chat route', () => {
+    const ordinary = { ...banner, text: 'Network error' };
+    expect(managerBannerMessage(ordinary)).toContain('Доделай и сообщи статус');
+  });
+});

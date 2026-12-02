@@ -84,9 +84,17 @@ export interface ProductStatusSurface extends base.ProductStatusSurface {
   readonly execution_recovery_cause_stable?: ExecutionRecoveryProductCause;
 }
 
+/**
+ * Own cause of ChatGPT's conversation-length page. It is deliberately not an
+ * ExecutionRecoveryProductCause: the same chat can never take another turn, so
+ * no same-chat continuation applies; the next step is a new chat.
+ */
+export const CONVERSATION_LENGTH_LIMIT_CAUSE = 'conversation_length_limit';
+export type ConversationLengthLimitCause = typeof CONVERSATION_LENGTH_LIMIT_CAUSE;
+
 export type ProductWallClassification =
   | ReturnType<typeof base.classifyProductWall>
-  | { state: 'recovery_required'; cause: ExecutionRecoveryProductCause };
+  | { state: 'recovery_required'; cause: ExecutionRecoveryProductCause | ConversationLengthLimitCause };
 
 type OperationWaitSource = number | (() => number);
 
@@ -777,8 +785,32 @@ export async function productStatusText(
   return { ...confirmed, execution_recovery_cause_stable: firstCause };
 }
 
+/** The banner sentence alone (fleet banners keep only the alert's first line). */
+export const CONVERSATION_LENGTH_LIMIT_TEXT_RE = /^you(?:['\u2019]ve| have) reached the maximum length for this conversation\b/iu;
+const START_NEW_CHAT_BUTTON_TEXT_RE = /^start new chat$/iu;
+const ALERT_PART_SELECTOR = '[role="alert"]';
+
+/**
+ * ChatGPT's conversation-length banner: a `[role="alert"]` node holding the
+ * "reached the maximum length" sentence and its "Start new chat" button. The
+ * composer stays rendered under it, so a missing composer is never the signal.
+ */
+export function isConversationLengthLimitBanner(text: string): boolean {
+  const lines = text.split('\n').map((line) => normalizeExecutionRecoveryProductText(line)).filter(Boolean);
+  return lines.some((line) => CONVERSATION_LENGTH_LIMIT_TEXT_RE.test(line))
+    && lines.some((line) => START_NEW_CHAT_BUTTON_TEXT_RE.test(line));
+}
+
+export function surfaceHasConversationLengthLimit(surface: base.ProductStatusSurface): boolean {
+  return Boolean(surface.parts?.some((part) =>
+    part.selector === ALERT_PART_SELECTOR && isConversationLengthLimitBanner(part.text)));
+}
+
 /** Shared wall projection consumed by state-light callers. */
 export function classifyProductWall(surface: ProductStatusSurface): ProductWallClassification {
+  if (executionRecoveryProductWallScopeDepth > 0 && surfaceHasConversationLengthLimit(surface)) {
+    return { state: 'recovery_required', cause: CONVERSATION_LENGTH_LIMIT_CAUSE };
+  }
   if (surface.execution_recovery_cause_stable) {
     return {
       state: 'recovery_required',

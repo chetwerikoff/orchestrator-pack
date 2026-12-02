@@ -95,6 +95,7 @@ import {
   ASSISTANT_TURN_IN_PROGRESS_SELECTOR,
   classifyProductWall,
   classifyConversationProductWall,
+  CONVERSATION_LENGTH_LIMIT_CAUSE,
   heldPage429Diagnostic,
   observeHeldPageConversation429,
   type HeldPage429Witness,
@@ -171,6 +172,24 @@ const ACCOUNT_COOLDOWN_STEPS_MS = [60_000, 120_000, 240_000, ACCOUNT_COOLDOWN_MS
 function conversationUnavailableNextAction(target: BoundGithubTarget | undefined): string {
   return 'conversation unavailable: the bound conversation redirected (no recovery of the bound conversation; any earlier '
     + 'Send remains possibly delivered, no resend authority). ' + boundTargetReadFirstNextAction(target);
+}
+
+const NEW_CHAT_WITH_BASELINE_STEP = 'Next step: open one new chat in the project (new chat with the project url) and send the task there '
+  + 'with the GitHub-reconciled baseline (read the live Issue, PR and branch head from GitHub first). '
+  + 'Never press Start new chat, Retry or Try again in the old chat, and never resend into it.';
+
+/** The chat cannot take another turn: the only legal next step is one new chat. */
+function conversationLengthLimitNextAction(sendCount: number): string {
+  return (sendCount >= 1
+    ? 'conversation_length_limit: the prompt was sent (send_count ' + sendCount + ') and this chat reached its maximum length; it can take no further turn. '
+    : 'conversation_length_limit: nothing was sent (send_count 0); this chat reached its maximum length and can take no turn. ')
+    + NEW_CHAT_WITH_BASELINE_STEP;
+}
+
+/** A landed turn whose page shows no reply and no generation: the chat is dead, not waiting. */
+function deadTurnNextAction(): string {
+  return 'dead_turn_page_evidence: the prompt landed and the page shows no reply and no generation. '
+    + NEW_CHAT_WITH_BASELINE_STEP;
 }
 
 function freshLocalPossiblyDeliveredNextAction(target: BoundGithubTarget | undefined): string {
@@ -5385,6 +5404,32 @@ async function runTurnCore(
             navigation, incidents, journalWriteFailed, incident,
           );
         }
+        // A conversation-length page can leave the composer rendered but the
+        // page never idle; name it instead of waiting for the deadline.
+        try {
+          const lengthSurface = await productStatusText(
+            page, Math.max(1, Math.min(MAX_LOCAL_READ_WAIT_MS, invocationDeadlineMs - Date.now())),
+          );
+          const lengthWall = classifyProductWall(lengthSurface);
+          if (lengthWall.state === 'recovery_required' && lengthWall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE) {
+            incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'return_local_error');
+            return {
+              page, browser,
+              result: compactResult(
+                'recovery_required', 'invocation', CONVERSATION_LENGTH_LIMIT_CAUSE, invocationId,
+                profileKey, sendCount, pollCount, navigation, incidents,
+                {
+                  next_action: conversationLengthLimitNextAction(sendCount),
+                  ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
+                },
+                journalWriteFailed,
+              ),
+            };
+          }
+        } catch (error) {
+          if (browserOrPageDefinitelyLost(page, browser)) throw new Error('Target closed');
+          // A failed status read never vetoes the existing readiness predicate.
+        }
         const preSend = await observePreSendPagePredicate(page, invocationDeadlineMs, beforeBrowserAction);
         if (preSend.verdict === 'busy') return returnExistingBusy(preSend.predicate);
         if (preSend.verdict === 'idle') {
@@ -6696,7 +6741,14 @@ async function runTurnCore(
             ...ownedPreSendFetch429CleanupFields(composerState.state, composerState.cause),
             result: compactResult(
               composerState.state, 'invocation', composerState.cause, invocationId,
-              profileKey, sendCount, pollCount, navigation, incidents, {}, journalWriteFailed,
+              profileKey, sendCount, pollCount, navigation, incidents,
+              composerState.cause === CONVERSATION_LENGTH_LIMIT_CAUSE
+                ? {
+                  next_action: conversationLengthLimitNextAction(sendCount),
+                  ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
+                }
+                : {},
+              journalWriteFailed,
             ),
           };
         }
@@ -7746,7 +7798,36 @@ async function runTurnCore(
           ),
         };
       }
-      if (wall.state === 'recovery_required' && !held429Witness?.current()
+      if (wall.state === 'recovery_required' && wall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE
+        && !held429Witness?.current()
+        && !(ownedWindowCompletionReady
+          && resolveOwnedReplyWindow(messages, baselineCount, marker).replyWindow.some((message) => message.role === 'assistant'))
+        && pageTurnEvidence?.generationInProgress !== true) {
+        // The banner stays under a finished reply; only a turn without a
+        // completed owned reply and without generation is cut off by it.
+        incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'retain_owned_page_no_resend');
+        return {
+          page,
+          browser,
+          cleanupAction: 'preserve',
+          result: compactResult(
+            'recovery_required',
+            'conversation',
+            CONVERSATION_LENGTH_LIMIT_CAUSE,
+            invocationId,
+            profileKey,
+            sendCount,
+            pollCount, navigation, incidents,
+            {
+              next_action: conversationLengthLimitNextAction(sendCount),
+              ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
+            },
+            journalWriteFailed,
+          ),
+        };
+      }
+      if (wall.state === 'recovery_required' && wall.cause !== CONVERSATION_LENGTH_LIMIT_CAUSE
+        && !held429Witness?.current()
         // Only the unrendered-owner local alert is handled by the new adjacent
         // poll gate. A visible owned marker retains the pre-existing wall route.
         && (hasOwnedUserMessage(messages, marker) || !ownedFreshLocalPostSendPage()) && (
@@ -8325,7 +8406,7 @@ async function runTurnCore(
               pollCount,
               navigation,
               incidents,
-              { conversation_id: durableConversationUrl },
+              { conversation_id: durableConversationUrl, next_action: deadTurnNextAction() },
               journalWriteFailed,
             ),
           };
@@ -10338,6 +10419,7 @@ export const __testFinalizeTurn = finalizeTurn;
 export const __testPreSendLastTurnCompleted = lastTurnCompleted;
 export const __testBrowserOrPageDefinitelyLost = browserOrPageDefinitelyLost;
 export const __testWaitForExistingGeneration = waitForExistingGeneration;
+export const __testNextActions = { conversationLengthLimitNextAction, deadTurnNextAction };
 export const __testConversationPageSelection = {
   selectConversationPage,
   // Only a test affordance: mark an already-supplied Page as pre-existing so
