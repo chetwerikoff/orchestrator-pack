@@ -4643,7 +4643,11 @@ async function recoverStaleGptSourceComments(options: {
       nextAction: 'rerun scoped reconcile when GitHub is reachable',
     };
   }
-  if (currentHead.toLowerCase() !== options.run.targetSha.toLowerCase()) {
+  // Historical final-cap source comments remain bound to the original T.
+  // Reading/journaling them after the live head moves does not grant T or
+  // the newer head required-status authority.
+  if ((!options.run.finalCapDelta && currentHead.toLowerCase() !== options.run.targetSha.toLowerCase())
+      || !/^[0-9a-f]{40}$/i.test(currentHead)) {
     return {
       recovered: false,
       reason: 'gpt_source_head_changed',
@@ -4748,7 +4752,8 @@ async function recoverStaleGptSourceComments(options: {
       nextAction: 'rerun scoped reconcile when GitHub is reachable',
     };
   }
-  if (finalHead.toLowerCase() !== options.run.targetSha.toLowerCase()) {
+  if ((!options.run.finalCapDelta && finalHead.toLowerCase() !== options.run.targetSha.toLowerCase())
+      || !/^[0-9a-f]{40}$/i.test(finalHead)) {
     return {
       recovered: false,
       reason: 'gpt_source_head_changed_after_census',
@@ -5000,16 +5005,78 @@ async function resumeRecoveredGptDelivery(options: {
   );
   const currentHead = options.input.fixtureCurrentPrHeadSha
     ?? await resolveCurrentPrHead(options.input.sourceRepoRoot, options.repoSlug, options.run.prNumber);
-  if (currentHead.toLowerCase() !== options.run.targetSha.toLowerCase()) {
+  const moved = currentHead.toLowerCase() !== options.run.targetSha.toLowerCase();
+  if (moved && (!options.run.finalCapDelta
+      || options.run.automaticBudgetDisposition !== 'non_consuming_explicit'
+      || !/^[0-9a-f]{40}$/i.test(currentHead))) {
     throw new Error('recovered GPT source head changed before final delivery');
   }
-  const reviewTransport = createGithubReviewTransport({
+  let reviewTransport = createGithubReviewTransport({
     repoRoot: options.input.sourceRepoRoot,
     repoSlug: options.repoSlug,
     prNumber: options.run.prNumber,
     fixtureReviewId: options.input.fixtureGithubReviewId,
     fixtureTransport: options.input.fixtureGithubReviewTransport,
   });
+  if (moved) {
+    // Historical delivery is still the original F..T journal and COMMENT,
+    // never a review of the new head. Re-credential every frozen original
+    // source, then use the existing COMMENT election/readback. In particular
+    // an empty census of a possibly accepted POST is not permission to repost.
+    const round = options.run.reviewRound;
+    if (!round || round.settledSourceCount !== round.cardinality
+        || !await verifyOriginalGithubSourceCensus(options.run, options.input, options.repoSlug,
+          options.input.sourceRepoRoot)) {
+      throw new Error('historical final-cap source census unavailable');
+    }
+    const state = options.run.githubReviewReconciliation as
+      | (NonNullable<PackReviewRunRecord['githubReviewReconciliation']> & { postOutcome?: string })
+      | undefined;
+    if (!state && (options.run.deliveryOutcomes.githubComment || options.run.githubReviewId !== undefined)) {
+      throw new Error('historical final-cap COMMENT election unavailable');
+    }
+    const transport = reviewTransport;
+    const actor = trim(await transport.resolveActorLogin());
+    if (!actor || (state && state.actorLogin.toLowerCase() !== actor.toLowerCase())) {
+      throw new Error('historical final-cap COMMENT actor unavailable');
+    }
+    const originalBody = state?.commentBody ?? formatGithubReviewBody(options.run, typedPayload);
+    let possibleDelivery = Boolean(state && (state.phase !== 'prepared'
+      || !['not_attempted', 'definitely_rejected'].includes(state.postOutcome ?? 'ambiguous')));
+    let observed: Awaited<ReturnType<GithubReviewTransport['listReviews']>>[number] | undefined;
+    const listOriginal = async () => {
+      const reviews = await transport.listReviews();
+      const matches = reviews.filter((review) => review.userLogin.toLowerCase() === actor.toLowerCase()
+        && review.state === 'COMMENTED' && review.body === originalBody);
+      if (matches.length > 1 || (matches.length === 1 && (matches[0]!.commitId !== options.run.targetSha
+          || (state?.commentReviewId !== undefined && String(matches[0]!.id) !== String(state.commentReviewId))))
+          || (possibleDelivery && matches.length !== 1)) {
+        throw new Error('historical final-cap COMMENT not uniquely observed; restore the original census without reposting');
+      }
+      observed = matches[0];
+      if (observed) possibleDelivery = true;
+      // The full census above credentials the historical COMMENT. Only the
+      // original head's reviews are eligible for its dismissal reconciliation:
+      // a historical delivery is not a disposition of a newer head's findings.
+      return reviews.filter((review) => review.commitId === options.run.targetSha);
+    };
+    // Also read back completed reconciliation: delivery may otherwise skip
+    // the callback entirely. An unresolved possible POST remains observable.
+    await listOriginal();
+    reviewTransport = {
+      ...transport, resolveActorLogin: async () => actor, listReviews: listOriginal,
+      postReview: async (request) => {
+        if (request.commitId !== options.run.targetSha || request.body !== originalBody) {
+          throw new Error('historical final-cap COMMENT target mismatch');
+        }
+        await listOriginal();
+        if (observed) return { id: observed.id, url: observed.url };
+        if (possibleDelivery) throw new Error('historical final-cap COMMENT repost forbidden');
+        possibleDelivery = true;
+        return transport.postReview(request);
+      },
+    };
+  }
   return resumePackReviewVerdictDelivery({
     run: options.run,
     projectId: options.projectId,
@@ -5951,38 +6018,26 @@ async function ensurePromotedRoundPublicPending(input: {
 
 /** Recredential the original GitHub evidence for a required
  * success. Journal delivery flags or a public status alone are never proof. */
-async function verifyOriginalGithubSourcesAndReview(
+async function verifyOriginalGithubSourceCensus(
   run: PackReviewRunRecord,
-  input: {
-    fixtureGptSourceCommentTransport?: PackGptSourceCommentTransport;
-    fixtureGithubReviewTransport?: GithubReviewTransport;
-  },
+  input: { fixtureGptSourceCommentTransport?: PackGptSourceCommentTransport },
   repoSlug: string,
   sourceRepoRoot: string,
 ): Promise<boolean> {
   const round = run.reviewRound;
-  if (!round && (!['codex', 'claude'].includes(run.resolvedReviewer ?? '')
-      || !hasPersistedPackReviewVerdict(run)
-      || run.deliveryOutcomes.githubComment?.state !== 'succeeded')) return false;
   if (round && (round.reviewer !== 'gpt' || !hasCredentialedGptSourceAuthority(run)
       || (round.settledSourceCount !== undefined
         && (!Number.isInteger(round.settledSourceCount)
           || round.settledSourceCount < (round.cardinality === 3 ? 2 : round.cardinality)
           || round.settledSourceCount > round.cardinality))
        || gptUsableSourceCount(round) !== (round.settledSourceCount ?? round.cardinality))) return false;
-  // Tests must model both authenticated GitHub evidence surfaces explicitly.
-  // Setting a harness environment variable cannot substitute for either one.
+  // Tests must model the authenticated GitHub source census explicitly.
   const sourceTransport = process.env.OPK_VITEST_HARNESS === '1'
     ? input.fixtureGptSourceCommentTransport
     : createPackGptSourceCommentTransport({
         repoRoot: sourceRepoRoot, repoSlug, prNumber: run.prNumber,
       });
-  const reviewTransport = process.env.OPK_VITEST_HARNESS === '1'
-    ? input.fixtureGithubReviewTransport
-    : createGithubReviewTransport({
-        repoRoot: sourceRepoRoot, repoSlug, prNumber: run.prNumber,
-      });
-  if (!reviewTransport || (round && !sourceTransport)) return false;
+  if (round && !sourceTransport) return false;
   const complete = round?.sourceSlots.filter((slot) =>
     slot.terminalClass === 'complete_clean' || slot.terminalClass === 'complete_findings') ?? [];
   if (round && complete.length < Number(round.settledSourceCount)) return false;
@@ -6000,6 +6055,28 @@ async function verifyOriginalGithubSourcesAndReview(
         || stableJson(observed.receipt) !== stableJson(terminal.source_comment_receipt)
         || stableJson(observed.payload) !== stableJson(slot.payload)) return false;
   }
+  return true;
+}
+
+async function verifyOriginalGithubSourcesAndReview(
+  run: PackReviewRunRecord,
+  input: {
+    fixtureGptSourceCommentTransport?: PackGptSourceCommentTransport;
+    fixtureGithubReviewTransport?: GithubReviewTransport;
+  },
+  repoSlug: string,
+  sourceRepoRoot: string,
+): Promise<boolean> {
+  const round = run.reviewRound;
+  if (!round && (!['codex', 'claude'].includes(run.resolvedReviewer ?? '')
+      || !hasPersistedPackReviewVerdict(run)
+      || run.deliveryOutcomes.githubComment?.state !== 'succeeded')) return false;
+  const reviewTransport = process.env.OPK_VITEST_HARNESS === '1'
+    ? input.fixtureGithubReviewTransport
+    : createGithubReviewTransport({
+        repoRoot: sourceRepoRoot, repoSlug, prNumber: run.prNumber,
+      });
+  if (!reviewTransport || !await verifyOriginalGithubSourceCensus(run, input, repoSlug, sourceRepoRoot)) return false;
   const reviewId = run.githubReviewId ?? run.githubReviewReconciliation?.commentReviewId;
   if (reviewId === undefined || (run.githubReviewId !== undefined
       && run.githubReviewReconciliation?.commentReviewId !== undefined
@@ -8835,10 +8912,37 @@ export async function reconcileStalePackReviewRuns(
     if (input.staleOnly && !activeStale) continue;
     // The live final-cap delta owner is still settling its source batch.
     // Do not let generic active recovery freeze or journal that same round
-    // concurrently. Dead-owner source recovery remains available; a journaled
-    // delta is resumed by its exact-head delta owner, not this generic pass.
-    if (candidate.finalCapDelta && (hasPersistedPackReviewVerdict(candidate)
-      || finalCapDeltaHasIncumbentOwner(candidate))) continue;
+    // concurrently. Dead-owner source recovery remains available; same-head
+    // journal delivery stays with its exact-head delta owner.
+    if (candidate.finalCapDelta && finalCapDeltaHasIncumbentOwner(candidate)) continue;
+    if (candidate.finalCapDelta && hasPersistedPackReviewVerdict(candidate)) {
+      // The exact-head owner still resumes same-head delivery. A scoped or
+      // PR-led observation of a moved head may finish the original historical
+      // COMMENT, but must never project it as a required status on either head.
+      if (input.prNumber === candidate.prNumber
+          && (input.immediate || input.recoverActiveGptSources)
+          && candidate.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+          && candidate.reviewRound?.reviewer === 'gpt'
+          && candidate.deliveryOutcomes.githubComment?.state !== 'succeeded') {
+        try {
+          const liveHead = await readCheckedReviewPrHead(input, repoSlug, candidate.prNumber, candidate.targetSha);
+          if (/^[0-9a-f]{40}$/.test(liveHead) && liveHead !== candidate.targetSha) {
+            const resumed = await resumeRecoveredGptDelivery({
+              run: candidate, input, projectId, storeRoot, repoSlug,
+              writeRequiredStatus: async () => { throw new Error('historical delta has no status authority'); },
+            });
+            if (resumed.reason === 'completed') {
+              results.push({ runId: candidate.id, recovered: true, statusReconciled: false,
+                reason: 'gpt_source_comments_recovered_and_delivered' });
+            }
+          }
+        } catch {
+          // Keep the original journal and possible delivery intact. The
+          // final-cap owner below reports incumbent observation, not a new run.
+        }
+      }
+      continue;
+    }
     // The original delivered findings COMMENT is not a same-head disposition.
     // Leave the explicit scoped final-cap decision to its substantive owner.
     if (input.immediate && input.prNumber === candidate.prNumber
@@ -9067,7 +9171,7 @@ export async function reconcileStalePackReviewRuns(
           results.push({
             runId: run.id,
             terminalized: false,
-            statusReconciled: publication.verified,
+            statusReconciled: !recoveredRun.finalCapDelta && publication.verified,
             recovered: true,
             degraded: recoveredRun.reviewRound?.settledSourceCount === 2,
             settledSourceCount: recoveredRun.reviewRound?.settledSourceCount,
@@ -10479,6 +10583,9 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         && candidate.reviewRound?.reviewer === 'gpt'
         && !packReviewJournaledPayload(candidate)
         && packReviewDeliveryNeedsResume(candidate))
+      || (candidate.finalCapDelta && candidate.prNumber === target.prNumber
+        && candidate.canonicalRepository?.toLowerCase() === target.repoSlug.toLowerCase()
+        && candidate.deliveryOutcomes.githubComment?.state !== 'succeeded')
     ));
   const journaledResumeBeforeReconcile = await findJournaledDeliveryResumeCandidate({
     projectId, storeRoot, prNumber: target.prNumber, headSha: target.headSha,
@@ -11169,10 +11276,15 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         });
       } catch (error) {
         await releaseEarlyClaim('status_not_published');
-        return { ok: false, created: false, reused: true,
-          reason: 'status_not_published', detail: describeError(error),
-          nextAction: 'repair the incumbent exact-head required status using scoped reconcile; do not create another review',
-          prNumber: target.prNumber, headSha: target.headSha, httpStatus: 409 };
+        const refusal = { prNumber: target.prNumber, headSha: target.headSha,
+          settled: false, reason: 'status_not_published', detail: describeError(error),
+          nextAction: 'repair the incumbent exact-head required status using scoped reconcile; do not create another review' };
+        const atCap = authority.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+          && (authority.cycle.reviewStageComplete === true
+            || (authority.cycle.consumedRoundOrdinals?.length ?? 0) >= authority.cycle.frozenCap);
+        return { ok: false, created: false, reused: true, httpStatus: 409,
+          ...(atCap ? measureFinalCapRefusal(refusal,
+            { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) : refusal) };
       }
     }
     const priorAuthority = authority.currentHeadSha === target.headSha ? undefined : authority;
@@ -11257,11 +11369,17 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             httpStatus: 200 }
         : { ok: false, created: false, reused: false, prNumber: target.prNumber,
             headSha: target.headSha, reason: result?.reason ?? 'final_cap_settlement_unverified',
+            ...(!result ? measureFinalCapRefusal({
+              prNumber: target.prNumber, headSha: target.headSha, settled: false,
+              reason: 'final_cap_settlement_unverified',
+              nextAction: 'Restore the current PR/Issue binding and original capped terminal in the existing authority before reconciling; do not resend.',
+            }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) : {}),
             ...(result?.detail ? { detail: result.detail } : {}),
             ...(result?.refusalMeasurement ? { refusalMeasurement: result.refusalMeasurement } : {}),
             ...(result?.finalCapProgress === true ? { finalCapProgress: true } : {}),
             ...(result?.deltaRunId ? { deltaRunId: result.deltaRunId } : {}),
-            nextAction: result?.nextAction ?? 'restore verified final-cap binding and retry scoped reconcile',
+            ...(result ? { nextAction: result.nextAction
+              ?? 'Restore the exact current PR/Issue binding and original terminal evidence before reconciling; do not resend.' } : {}),
             httpStatus: 409 };
       // Revalidate original evidence above, then use the incumbent completed-
       // stage projection below. Only a first settlement has the descendant reason.
