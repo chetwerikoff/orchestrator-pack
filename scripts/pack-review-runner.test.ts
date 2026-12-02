@@ -48,6 +48,7 @@ import {
   maybeAdmitPackReviewBodyAmendment,
   resetPackReview,
   applyCliTargetProject,
+  resolvePackReviewReconcileCliTarget,
   parseArgs,
   resolveGithubCommitIsStrictDescendant,
   finalCapPureSelectedBaseMerge,
@@ -89,6 +90,8 @@ const refusalReadbackFault = vi.hoisted(() => ({ root: '', reads: 0 }));
 // Target the actual authority document read at a specific production operation,
 // rather than substituting a fabricated authority or refusal result.
 const authorityReadFault = vi.hoisted(() => ({ path: '', caller: '', operation: '', reads: 0 }));
+const journalReadFault = vi.hoisted(() => ({ path: '', skip: 0, hits: 0, failures: 0 }));
+const concurrentAuthority = vi.hoisted(() => ({ path: '', replacement: undefined as string | undefined, hits: 0 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const readFile = ((...args: Parameters<typeof actual.readFileSync>) => {
@@ -96,6 +99,13 @@ vi.mock('node:fs', async (importOriginal) => {
         && args[0].startsWith(refusalReadbackFault.root) && args[0].endsWith('.refusal')) {
       refusalReadbackFault.reads++;
       throw new Error('synthetic refusal readback I/O failure');
+    }
+    if (journalReadFault.path && args[0] === journalReadFault.path
+        && /getPackReviewRun[^\n]*\n\s+at (?:async )?runFinalCapOrdinaryDelta\b/.test(new Error().stack ?? '')) {
+      if (++journalReadFault.hits > journalReadFault.skip) {
+        journalReadFault.failures++;
+        throw new Error('synthetic reused journal read I/O failure');
+      }
     }
     if (authorityReadFault.path && args[0] === authorityReadFault.path
         && new Error().stack?.includes(authorityReadFault.caller)
@@ -105,7 +115,18 @@ vi.mock('node:fs', async (importOriginal) => {
     }
     return actual.readFileSync(...args);
   }) as typeof actual.readFileSync;
-  return { ...actual, readFileSync: readFile };
+  const exists = ((path: Parameters<typeof actual.existsSync>[0]) => {
+    if (concurrentAuthority.path && path === concurrentAuthority.path
+        && new Error().stack?.includes('reconcileFinalCapSettlementImpl')) {
+      concurrentAuthority.hits++;
+      const replacement = concurrentAuthority.replacement;
+      concurrentAuthority.path = '';
+      if (replacement === undefined) actual.rmSync(path);
+      else actual.writeFileSync(path, replacement);
+    }
+    return actual.existsSync(path);
+  }) as typeof actual.existsSync;
+  return { ...actual, readFileSync: readFile, existsSync: exists };
 });
 
 // Behavior-preserving spy: lets a test read the reviewer child's real options.
@@ -134,6 +155,7 @@ import {
   initializePackReviewAuthority,
   observePackReviewHead,
   readPackReviewAuthority,
+  reconcilePackReviewTier,
   selectPackReviewGptSourceCardinality,
   settleLogicalPackReviewFindingsByStrictDescendant,
   stableJson,
@@ -4169,7 +4191,8 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   });
 
 
-  it('Issue #2748: completed B1 same-head resolution rejects rollback to frozen B0', async () => {
+  it.each(['recorded', 'readback-failure', 'status-write-failure', 'both-failures'] as const)(
+    'Issue #2748/#2916: completed B1 rollback preserves its nested refusal (%s)', async (mode) => {
     const f = fixture();
     const initial = await reconcileStalePackReviewRuns(f.input);
     expect(initial.results).toContainEqual(expect.objectContaining({
@@ -4186,17 +4209,41 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       reviewRuns: listPackReviewRuns(f.options),
     });
     expect(rollbackClaim.acquired, JSON.stringify(rollbackClaim)).toBe(true);
-    const outcome = await startPackReview({
-      ...f.input, headSha: reviewedHead, fixtureRepoSlug: repository,
-      fixturePostReviewHeadSha: reviewedHead,
-      fixturePostReviewPrBody: `Closes #${issueNumber}`, claimMode: 'preacquired',
-      preacquiredClaim: rollbackClaim,
+    const failedReadback = mode === 'readback-failure' || mode === 'both-failures';
+    const failedStatus = mode === 'status-write-failure' || mode === 'both-failures';
+    const writeStatus = f.input.fixtureRequiredStatusWriter;
+    const statusAttempts = vi.fn(async (request: Parameters<typeof writeStatus>[0]) => {
+      if (failedStatus && request.state === 'error') throw new Error('synthetic status write outage');
+      await writeStatus(request);
     });
-    expect(outcome, JSON.stringify(outcome)).toMatchObject({
-      ok: false, reason: 'same_head_resolution_unproven', requiredStatusState: 'error',
-      refusalMeasurement: { state: 'recorded' }, prNumber, headSha: reviewedHead,
-    });
-    expect(f.statuses.at(-1)?.state).toBe('error');
+    refusalReadbackFault.root = failedReadback ? f.options.storeRoot : '';
+    refusalReadbackFault.reads = 0;
+    const statusCount = f.statuses.length;
+    let outcome: Awaited<ReturnType<typeof startPackReview>>;
+    try {
+      outcome = await startPackReview({
+        ...f.input, headSha: reviewedHead, fixtureRepoSlug: repository,
+        fixturePostReviewHeadSha: reviewedHead, fixtureRequiredStatusWriter: statusAttempts,
+        fixturePostReviewPrBody: `Closes #${issueNumber}`, claimMode: 'preacquired',
+        preacquiredClaim: rollbackClaim,
+      });
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({
+        ok: false, reason: 'same_head_resolution_unproven',
+        ...(failedStatus ? { statusPublicationUnconfirmed: true }
+          : { requiredStatusState: 'error' }),
+        refusalMeasurement: failedReadback ? {
+          state: 'unconfirmed', measurementFailure: 'store_readback_failed',
+          projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+          headSha: reviewedHead, reason: 'same_head_resolution_unproven',
+        } : { state: 'recorded' }, prNumber, headSha: reviewedHead,
+      });
+      expect(refusalReadbackFault.reads).toBe(failedReadback ? 1 : 0);
+      expect(statusAttempts).toHaveBeenCalledWith(expect.objectContaining({ state: 'error' }));
+      expect(f.statuses.slice(statusCount).some((request) => request.state === 'success')).toBe(false);
+      if (failedReadback) expect(outcome.nextAction).toContain('existing pack-review run store');
+      if (failedStatus) expect(outcome.nextAction).toContain('required-status projection');
+      else expect(f.statuses.at(-1)?.state).toBe('error');
+    } finally { refusalReadbackFault.root = ''; }
     const refused = listPackReviewFinalCapRefusals(f.options);
     expect(refused).toHaveLength(1);
     expect(refused[0]).toMatchObject({ projectId: f.options.projectId, canonicalRepository: repository,
@@ -5391,6 +5438,104 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     },
   );
 
+  it('Issue #2916: selected-project absence and conflicting scoped repository never attribute another PR; corrected base reaches order C', async () => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    const runs = listPackReviewRuns(f.options);
+    const cardPath = join(process.env.XDG_CONFIG_HOME!, 'orchestrator-pack', 'projects', 'orchestrator-pack.json');
+    const card = readFileSync(cardPath);
+    delete process.env.OPK_PROJECT_ID;
+    const startReview = vi.fn(async (request: Parameters<typeof startPackReview>[0]) => startPackReview({
+      ...f.input, ...request, sourceRepoRoot: f.g.checkout, headSha: f.g.h3,
+      fixtureRepoSlug: repository, claimMode: 'acquire', fixtureReviewStdout: cleanPayload(),
+      fixturePostReviewHeadSha: f.g.h3, fixturePostReviewPrBody: f.input.fixturePrBody,
+    }));
+    const runCommand = () => runPackGptReviewCommand({ prNumber, projectId: f.options.projectId }, {
+      env: { ...process.env, OPK_PROJECT_ID: undefined }, stderr: { write: () => undefined }, startReview,
+    });
+    rmSync(cardPath);
+    try {
+      const missing = await runCommand();
+      expect(missing.result).toMatchObject({ ok: false, outcome: 'review_target_unavailable', prNumber,
+        reason: expect.stringContaining('project card not found') });
+      expect(missing.result).not.toHaveProperty('headSha');
+      expect(missing.result).not.toHaveProperty('refusalMeasurement');
+      expect(startReview).not.toHaveBeenCalled();
+      expect(listPackReviewFinalCapRefusals(f.options)).toEqual([]);
+    } finally { writeFileSync(cardPath, card); }
+    const corrected = await runCommand();
+    expect(corrected.result, JSON.stringify(corrected)).toMatchObject({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    });
+    const cli = { ...f.options, targetProjectId: f.options.projectId, sourceRepoRoot: f.g.checkout,
+      repoSlug: repository, prNumber, immediate: true, baseRef: 'origin/not-selected' };
+    await expect(resolvePackReviewReconcileCliTarget({ ...cli, repoSlug: 'synthetic/wrong' }))
+      .rejects.toThrow(new RegExp('does not match selected target.*requested PR #' + prNumber));
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual([]);
+    const invalidBase = await resolvePackReviewReconcileCliTarget({ ...cli });
+    expect(invalidBase).toMatchObject({ refusal: { prNumber, settled: false,
+      reason: 'final_cap_delta_project_issue_base_unverified',
+      refusalMeasurement: { state: 'recorded' }, nextAction: expect.stringContaining('origin/main') } });
+    if (!('refusal' in invalidBase)) throw new Error('expected base refusal');
+    expect(invalidBase.refusal).not.toHaveProperty('headSha');
+    const occurrences = listPackReviewFinalCapRefusals(f.options);
+    expect(occurrences).toHaveLength(1);
+    expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId, canonicalRepository: repository,
+      prNumber, reason: 'final_cap_delta_project_issue_base_unverified' });
+    expect(occurrences[0]).not.toHaveProperty('headSha');
+    const binding = await resolvePackReviewReconcileCliTarget({ ...cli, baseRef: 'origin/main' });
+    if (!('target' in binding)) throw new Error('corrected scoped binding refused');
+    const restored = await reconcileStalePackReviewRuns({ ...f.input, ...binding.target });
+    expect(restored.results, JSON.stringify(restored)).toContainEqual(expect.objectContaining({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    }));
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+    expect(listPackReviewRuns(f.options).map((run) => [run.id, run.reviewRound?.sourceSlots]))
+      .toEqual(runs.map((run) => [run.id, run.reviewRound?.sourceSlots]));
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+  });
+
+  it('Issue #2916: PR-led null settlement after loss of authority records the actual PR and resumes order C after restoration', async () => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    const runs = listPackReviewRuns(f.options);
+    const prior = readPackReviewAuthority(prNumber, f.options)!;
+    const observed = observePackReviewHead({ prNumber, expectedTransitionSeq: prior.transitionSeq,
+      headSha: f.g.h3, options: f.options });
+    const authorityPath = join(f.options.storeRoot, 'authority', 'pr-' + prNumber + '.json');
+    const bytes = readFileSync(authorityPath);
+    const input = { ...f.input, headSha: f.g.h3, fixtureRepoSlug: repository,
+      claimMode: 'preacquired' as const, fixtureReviewStdout: cleanPayload(),
+      fixturePostReviewHeadSha: f.g.h3, fixturePostReviewPrBody: f.input.fixturePrBody };
+    concurrentAuthority.path = authorityPath;
+    concurrentAuthority.replacement = undefined;
+    concurrentAuthority.hits = 0;
+    try {
+      const refused = await startPackReview(input);
+      expect(refused, JSON.stringify(refused)).toMatchObject({ ok: false, settled: false,
+        prNumber, headSha: f.g.h3, reason: 'final_cap_settlement_unverified',
+        refusalMeasurement: { state: 'recorded' },
+        nextAction: expect.stringContaining('existing pack-review run store') });
+      expect(concurrentAuthority.hits).toBe(1);
+      expect(existsSync(authorityPath)).toBe(false);
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+    } finally { concurrentAuthority.path = ''; writeFileSync(authorityPath, bytes); }
+    const occurrences = listPackReviewFinalCapRefusals(f.options);
+    expect(occurrences).toHaveLength(1);
+    expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId, canonicalRepository: repository,
+      prNumber, headSha: f.g.h3, reason: 'final_cap_settlement_unverified' });
+    expect(readPackReviewAuthority(prNumber, f.options)).toEqual(observed);
+    const resumed = await startPackReview(input);
+    expect(resumed, JSON.stringify(resumed)).toMatchObject({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true });
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+    expect(listPackReviewRuns(f.options).map((run) => [run.id, run.reviewRound?.sourceSlots]))
+      .toEqual(runs.map((run) => [run.id, run.reviewRound?.sourceSlots]));
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+  });
+
   it('Issue #2916: missing original findings refusal is measured on the live head and restoration reaches order C', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
     const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
@@ -5691,7 +5836,8 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(listPackReviewRuns(f.options)).toHaveLength(runsBefore);
   });
 
-  it('incident 1732: a published final-cap delta COMMENT is not labelled supplemental advisory', async () => {
+  it.each(['normal', 'initial-read', 'post-delivery-read'] as const)(
+    'incident 1732 / Issue #2916: reused final-cap journal delivery (%s)', async (mode) => {
     const f = unchangedDescendantFixture();
     const delta = completeFinalCapDelta(f, HEAD, revisedBody, undefined, undefined, 'clean', false);
     const runCount = listPackReviewRuns(f.options).length;
@@ -5719,12 +5865,56 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
             timedOut: false, cancelled: false, durationMs: 1 }
         : actual.runProcess(request);
     });
+    const request = { ...f.input, headSha: HEAD, fixtureCurrentPrHeadSha: HEAD,
+      fixtureReviewCompareStatus: 'ahead', claimMode: 'acquire' as const,
+      fixtureRepoSlug: repository, fixturePostReviewHeadSha: HEAD,
+      fixturePostReviewPrBody: 'Closes #' + issueNumber };
+    const invocations = join(f.options.storeRoot, 'journal-reuse-invocations.jsonl');
+    process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
     try {
-      await startPackReview({ ...f.input, headSha: HEAD, fixtureCurrentPrHeadSha: HEAD,
-        fixtureReviewCompareStatus: 'ahead', claimMode: 'acquire',
-        fixtureRepoSlug: repository, fixturePostReviewHeadSha: HEAD,
-        fixturePostReviewPrBody: 'Closes #' + issueNumber });
+      if (mode !== 'normal') {
+        journalReadFault.path = join(f.options.storeRoot, 'runs', delta.id + '.json');
+        journalReadFault.skip = mode === 'post-delivery-read' ? 1 : 0;
+        journalReadFault.hits = 0;
+        journalReadFault.failures = 0;
+        refusalReadbackFault.root = mode === 'post-delivery-read' ? f.options.storeRoot : '';
+        refusalReadbackFault.reads = 0;
+        let refused: Awaited<ReturnType<typeof startPackReview>>;
+        try {
+          refused = await startPackReview(request);
+          const reason = mode === 'post-delivery-read'
+            ? 'final_cap_delta_journal_delivery_requires_reconcile' : 'final_cap_run_store_access_failed';
+          expect(refused, JSON.stringify(refused)).toMatchObject({
+            ok: false, settled: false, prNumber, headSha: HEAD, reason,
+            nextAction: expect.stringContaining('existing pack-review run store'),
+            refusalMeasurement: mode === 'post-delivery-read' ? {
+              state: 'unconfirmed', measurementFailure: 'store_readback_failed',
+              projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+              headSha: HEAD, reason,
+            } : { state: 'recorded' },
+          });
+          expect(journalReadFault.failures).toBe(1);
+          expect(refusalReadbackFault.reads).toBe(mode === 'post-delivery-read' ? 1 : 0);
+          expect(posted).toHaveLength(mode === 'post-delivery-read' ? 1 : 0);
+          expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+        } finally { journalReadFault.path = ''; refusalReadbackFault.root = ''; }
+        const occurrences = listPackReviewFinalCapRefusals(f.options);
+        expect(occurrences).toHaveLength(1);
+        expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId, canonicalRepository: repository,
+          prNumber, headSha: HEAD, reason: mode === 'post-delivery-read'
+            ? 'final_cap_delta_journal_delivery_requires_reconcile' : 'final_cap_run_store_access_failed' });
+        expect(listPackReviewRuns(f.options)).toHaveLength(runCount);
+        expect(getPackReviewRun(delta.id, f.options)?.reviewRound?.sourceSlots)
+          .toEqual(delta.reviewRound?.sourceSlots);
+        const restored = await startPackReview(request);
+        expect(restored, JSON.stringify(restored)).toMatchObject({ ok: true, created: false, reused: true });
+        expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+      } else {
+        await startPackReview(request);
+      }
     } finally { vi.mocked(runProcess).mockImplementation(actual.runProcess); }
+    expect(existsSync(invocations)).toBe(false);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
     expect(listPackReviewRuns(f.options)).toHaveLength(runCount);
     expect(getPackReviewRun(delta.id, f.options)?.reviewRound?.sourceSlots)
       .toEqual(delta.reviewRound?.sourceSlots);
@@ -7217,7 +7407,7 @@ describe('Issue #2537 linked Issue title and body tier authority', () => {
 
 
 describe('Issue #2537 promoted T2-at-cap second-round required CI gate', () => {
-  it('denies round two until the existing required-CI resolver certifies the exact descendant head/base', async () => {
+  it.each([false, true])('denies round two until exact descendant CI is green (concurrent promotion=%s)', async (race) => {
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2537-ci-'));
     roots.push(root);
     const storeRoot = join(root, 'store');
@@ -7262,6 +7452,40 @@ describe('Issue #2537 promoted T2-at-cap second-round required CI gate', () => {
       fixtureRequiredCiPolicy: { contexts: ['CI'] },
       fixtureRequiredCiChecks: [] as Array<{name: string; state: string}>,
     };
+    if (race) {
+    // A separate invocation can promote the very same authority after the
+    // caller observes a capped terminal but before the scoped settlement read.
+    // Use the real state producer to construct the successor, then publish its
+    // exact bytes at that read boundary in the isolated test store.
+    const capped = readPackReviewAuthority(prNumber, { storeRoot })!;
+    const observed = observePackReviewHead({ prNumber, expectedTransitionSeq: capped.transitionSeq,
+      headSha: descendant, options: { storeRoot } });
+    const path = join(storeRoot, 'authority', 'pr-' + prNumber + '.json');
+    const originalBytes = readFileSync(path);
+    const promoted = reconcilePackReviewTier({ prNumber, tier: 'T3', startedRunExists: true,
+      options: { storeRoot } });
+    const successorBytes = readFileSync(path, 'utf8');
+    writeFileSync(path, originalBytes);
+    const originalRuns = listPackReviewRuns({ projectId: 'orchestrator-pack', storeRoot });
+    concurrentAuthority.path = path;
+    concurrentAuthority.replacement = successorBytes;
+    concurrentAuthority.hits = 0;
+    try {
+      const raced = await startPackReview({ ...issueAmendment, fixtureIssueTitle: '[T2] Original linked Issue',
+        fixtureIssueBody: '```complexity-tier\ntier: T2\n```' });
+      expect(raced, JSON.stringify(raced)).toMatchObject({
+        ok: false, created: false, reused: true, finalCapProgress: true,
+        reason: 'final_cap_delta_incumbent_observation_required', prNumber, headSha: descendant,
+        cycleId: promoted.cycle!.cycleId, nextAction: expect.stringContaining('successor cycle'),
+      });
+      expect(concurrentAuthority.hits).toBe(1);
+      expect(raced).not.toHaveProperty('refusalMeasurement');
+      expect(readPackReviewAuthority(prNumber, { storeRoot })).toEqual(promoted);
+      expect(promoted.transitionSeq).toBeGreaterThan(observed.transitionSeq);
+      expect(listPackReviewRuns({ projectId: 'orchestrator-pack', storeRoot })).toEqual(originalRuns);
+      expect(listPackReviewFinalCapRefusals({ projectId: 'orchestrator-pack', storeRoot })).toEqual([]);
+    } finally { concurrentAuthority.path = ''; }
+    }
     const absent = await startPackReview(issueAmendment);
     expect(absent).toMatchObject({
       ok: false, created: false, reason: 'required_ci_not_green_for_current_head',
@@ -7269,7 +7493,7 @@ describe('Issue #2537 promoted T2-at-cap second-round required CI gate', () => {
     const amended = readPackReviewAuthority(prNumber, { storeRoot })!.cycle!;
     expect(amended).toMatchObject({
       cycleId: historicCycle.cycleId, frozenTier: 'T3', frozenCap: 2,
-      state: 'open', consumedRoundOrdinals: [1],
+      state: race ? 'open_findings' : 'open', consumedRoundOrdinals: [1],
     });
     const checks = [{ name: 'CI', state: 'SUCCESS' }];
     for (const negative of [

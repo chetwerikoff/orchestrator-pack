@@ -7327,6 +7327,7 @@ interface FinalCapDeltaOutcome {
   runId?: string;
   fromSha?: string;
   zeroCall?: boolean;
+  storeAccessFailed?: boolean;
 }
 
 /** The existing run-store, source identities, review parser and PR-led start
@@ -7596,8 +7597,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         fixtureTransport: input.fixtureGithubReviewTransport,
       });
       const incumbent = persisted;
+      let resumed: Awaited<ReturnType<typeof resumePackReviewVerdictDelivery>>;
       try {
-        const resumed = await resumePackReviewVerdictDelivery({
+        resumed = await resumePackReviewVerdictDelivery({
           run: incumbent, projectId: opts.projectId, storeRoot: opts.storeRoot,
           postGithubComment: async () => {
             const posted = await postGithubReview({
@@ -7611,14 +7613,18 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
           writeRequiredStatus: async () => { throw new Error('delta status remains runner-owned'); },
           notifyWorker: async () => { throw new Error('delta must not independently notify'); },
         });
-        persisted = getPackReviewRun(incumbent.id,
-          { projectId: opts.projectId, storeRoot: opts.storeRoot });
-        if (resumed.reason !== 'completed' || !persisted
-            || persisted.deliveryOutcomes.githubComment?.state !== 'succeeded') {
-          return refused('final_cap_delta_original_comment_delivery_unconfirmed');
-        }
       } catch {
         return refused('final_cap_delta_journal_delivery_requires_reconcile');
+      }
+      try {
+        persisted = getPackReviewRun(incumbent.id,
+          { projectId: opts.projectId, storeRoot: opts.storeRoot });
+      } catch {
+        return { ...refused('final_cap_delta_journal_delivery_requires_reconcile'), storeAccessFailed: true };
+      }
+      if (resumed.reason !== 'completed' || !persisted
+          || persisted.deliveryOutcomes.githubComment?.state !== 'succeeded') {
+        return refused('final_cap_delta_original_comment_delivery_unconfirmed');
       }
     }
     return { state: persisted.reviewVerdict === 'clean' ? 'clean' : 'findings',
@@ -8654,8 +8660,8 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       if (deltaOutcome.state !== 'clean') {
         // A store refusal is already the primary result. Do not turn it into a
         // status repair or read the failed store again to manufacture progress.
-        if (deltaOutcome.reason === 'final_cap_run_store_access_failed') {
-          return finalCapStoreAccessRefusal(prNumber, currentHead);
+        if (deltaOutcome.reason === 'final_cap_run_store_access_failed' || deltaOutcome.storeAccessFailed) {
+          return { ...finalCapStoreAccessRefusal(prNumber, currentHead), reason: deltaOutcome.reason };
         }
         const boundReached = deltaOutcome.reason === 'final_cap_delta_findings_bound_reached';
         // Use the existing fixer/worker transport, once per persisted delta.
@@ -10289,6 +10295,7 @@ export async function reconcileStalePackReviewRuns(
         const measurement = settlement.refusalMeasurement;
         if (measurement && typeof measurement === 'object' && 'state' in measurement
             && (settlement.reason === 'final_cap_run_store_access_failed'
+              || settlement.reason === 'final_cap_delta_journal_delivery_requires_reconcile'
               || measurement.state === 'unrecorded' || measurement.state === 'unconfirmed')) {
           // The primary refusal and restoration action have already been produced.
           // Further status repair would read the same unavailable store and could
@@ -11731,7 +11738,31 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         fixtureBeforeGptSourceCommentCensus: input.fixtureBeforeGptSourceCommentCensus,
         fixtureUseRealReviewWorktree: input.fixtureUseRealReviewWorktree,
       }, { projectId, storeRoot, repoSlug: target.repoSlug });
-      await releaseEarlyClaim(result?.settled === true ? 'final_cap_descendant_settled' : 'final_cap_settlement_refused');
+      if (!result) {
+        // Eligibility was observed above, but scoped settlement reads authority
+        // afresh. A competing promotion/amendment may have moved ownership to
+        // an existing successor. Observe it; never restore obsolete authority
+        // or count that transition as a refusal.
+        let current: ReturnType<typeof readPackReviewAuthority> = null;
+        try { current = readPackReviewAuthority(target.prNumber, authorityOptions); }
+        catch { /* Preserve the original missing-settlement reason below. */ }
+        if (current?.cycle && current.transitionSeq > authority.transitionSeq) {
+          await releaseEarlyClaim('final_cap_delta_incumbent_observation_required');
+          return { ok: false, created: false, reused: true, settled: false,
+            reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+            prNumber: target.prNumber, headSha: target.headSha, cycleId: current.cycle.cycleId,
+            nextAction: 'Observe the live PR head and the existing successor cycle/terminal, then continue that authority if eligible; do not restore the superseded cap or resend its delta.',
+            httpStatus: 200 };
+        }
+        await releaseEarlyClaim('final_cap_settlement_unverified');
+        return { ok: false, created: false, reused: false, httpStatus: 409,
+          ...measureFinalCapRefusal({
+            prNumber: target.prNumber, headSha: target.headSha, settled: false,
+            finalCapSettlement: true, reason: 'final_cap_settlement_unverified',
+            nextAction: 'Restore access to the original authority and capped terminal in the existing pack-review run store, then observe the exact live PR/Issue binding; do not resend.',
+          }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
+      }
+      await releaseEarlyClaim(result.settled === true ? 'final_cap_descendant_settled' : 'final_cap_settlement_refused');
       // reconcileFinalCapSettlement settles only after current-head required
       // status success readback; keep that exact publication head visible.
       if (!alreadyComplete || result?.settled !== true) return result?.settled === true
@@ -11743,19 +11774,14 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             httpStatus: 200 }
         : { ok: false, created: false, reused: false, prNumber: target.prNumber,
             settled: false,
-            ...(result ? (result.headSha ? { headSha: result.headSha } : {}) : { headSha: target.headSha }),
-            reason: result?.reason ?? 'final_cap_settlement_unverified',
-            ...(!result ? measureFinalCapRefusal({
-              prNumber: target.prNumber, headSha: target.headSha, settled: false,
-              reason: 'final_cap_settlement_unverified',
-              nextAction: 'Restore the current PR/Issue binding and original capped terminal in the existing authority before reconciling; do not resend.',
-            }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) : {}),
-            ...(result?.detail ? { detail: result.detail } : {}),
-            ...(result?.refusalMeasurement ? { refusalMeasurement: result.refusalMeasurement } : {}),
-            ...(result?.finalCapProgress === true ? { finalCapProgress: true } : {}),
-            ...(result?.deltaRunId ? { deltaRunId: result.deltaRunId } : {}),
-            ...(result ? { nextAction: result.nextAction
-              ?? 'Restore the exact current PR/Issue binding and original terminal evidence before reconciling; do not resend.' } : {}),
+            ...(result.headSha ? { headSha: result.headSha } : {}),
+            reason: result.reason,
+            ...(result.detail ? { detail: result.detail } : {}),
+            ...(result.refusalMeasurement ? { refusalMeasurement: result.refusalMeasurement } : {}),
+            ...(result.finalCapProgress === true ? { finalCapProgress: true } : {}),
+            ...(result.deltaRunId ? { deltaRunId: result.deltaRunId } : {}),
+            nextAction: result.nextAction
+              ?? 'Restore the exact current PR/Issue binding and original terminal evidence before reconciling; do not resend.',
             httpStatus: 409 };
       // Revalidate original evidence above, then use the incumbent completed-
       // stage projection below. Only a first settlement has the descendant reason.
@@ -11926,13 +11952,14 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
           return { ok: false, created: false, reused: true, httpStatus: 409,
             ...nested,
             ...(statusConfirmed ? { requiredStatusState: 'error' }
-              : { statusPublicationUnconfirmed: true }) };
+              : { statusPublicationUnconfirmed: true,
+                  ...(nested!.finalCapProgress !== true && nested!.amendmentAdmission !== true
+                    ? { nextAction: (trim(nested!.nextAction) || 'Observe the original authority without resending.')
+                        + ' Also verify the exact-head required-status projection and restore it if unconfirmed before any success.' }
+                    : {}) }) };
         };
-        const measurement = nested?.refusalMeasurement;
         if (nested && (nested.reason === 'final_cap_run_store_access_failed'
-            || nested.finalCapProgress === true || nested.amendmentAdmission === true
-            || (measurement && typeof measurement === 'object' && 'state' in measurement
-              && measurement.state !== 'recorded'))) {
+            || nested.finalCapProgress === true || nested.amendmentAdmission === true)) {
           return forwardNested(false);
         }
         try {
@@ -14401,6 +14428,60 @@ export function applyCliTargetProject(
   env.OPK_PROJECT_ID = target.projectId;
 }
 
+/** Resolve the real scoped CLI request before reading any historical PR authority.
+ * A failed card or conflicting repository has no safe project/repository pair;
+ * preserve that input error rather than attributing it to another PR. */
+export async function resolvePackReviewReconcileCliTarget(
+  input: StartInput & { immediate?: boolean },
+): Promise<{ target: Pick<ReconcileStalePackReviewRunsInput,
+  'repoSlug' | 'sourceRepoRoot' | 'projectId' | 'storeRoot' | 'prNumber' | 'immediate' | 'baseRef'> }
+  | { refusal: Record<string, unknown> }> {
+  const trusted = resolveTrustedRunnerPaths();
+  const prNumber = positiveInteger(input.prNumber, 'prNumber');
+  const requestedPr = prNumber ? ` for requested PR #${prNumber}` : '';
+  let selectedTarget: TargetContext | null;
+  try {
+    applyCliTargetProject(input);
+    const harnessUnbound = process.env.OPK_VITEST_HARNESS === '1' && !trim(process.env.OPK_PROJECT_ID);
+    selectedTarget = harnessUnbound ? null : resolveTargetContext({ env: process.env });
+  } catch (error) {
+    throw new Error(describeError(error) + requestedPr
+      + '; correct the project selector and restore its validated project card/primary checkout before reconciling.', { cause: error });
+  }
+  const projectId = selectedTarget?.projectId ?? (trim(input.projectId) || DEFAULT_PROJECT_ID);
+  const selectedBaseRef = selectedTarget ? `origin/${selectedTarget.defaultBranch}` : DEFAULT_BASE_REF;
+  const requestedBaseRef = trim(input.baseRef);
+  const sourceRepoRoot = resolve(trim(input.sourceRepoRoot || input.repoRoot) || trusted.trustedPackRoot);
+  let repoSlug: string;
+  try {
+    repoSlug = await resolvePackReviewReconcileRepository({
+      sourceRepoRoot, explicitRepoSlug: trim(input.repoSlug), selectedTarget,
+    });
+  } catch (error) {
+    throw new Error(describeError(error) + requestedPr
+      + '; correct --repo-slug or the source checkout to agree with the selected project before reconciling.', { cause: error });
+  }
+  if (selectedTarget && requestedBaseRef && requestedBaseRef !== selectedBaseRef) {
+    const error = new Error(`pack review base ${requestedBaseRef} does not match selected target base ${selectedBaseRef}`);
+    if (input.immediate !== true || !prNumber) throw error;
+    const storeRoot = resolvePackReviewRunStoreRoot({ projectId, storeRoot: trim(input.storeRoot) || undefined });
+    let atCap: boolean;
+    try { atCap = hasFinalCapOrAmendedAuthority(readPackReviewAuthority(prNumber, { storeRoot })); }
+    catch { atCap = true; } // Known requested identity; do not replace the binding error with a store error.
+    if (!atCap) throw error;
+    return { refusal: measureFinalCapRefusal({
+      prNumber, settled: false, finalCapSettlement: true,
+      reason: 'final_cap_delta_project_issue_base_unverified',
+      nextAction: `Correct --base-ref to ${selectedBaseRef} for the selected project and observe the original PR authority; do not resend.`,
+    }, { projectId, storeRoot, repoSlug }, prNumber)! };
+  }
+  return { target: {
+    repoSlug, sourceRepoRoot, projectId, storeRoot: trim(input.storeRoot) || undefined,
+    prNumber, immediate: input.immediate === true,
+    baseRef: selectedTarget ? selectedBaseRef : (requestedBaseRef || DEFAULT_BASE_REF),
+  } };
+}
+
 function readStdinPayload(): Record<string, unknown> {
   if (process.stdin.isTTY) return {};
   const text = readFileSync(0, 'utf8').trim();
@@ -14446,33 +14527,14 @@ async function main(): Promise<void> {
     return;
   }
   if (subcommand === 'reconcile') {
-    const trusted = resolveTrustedRunnerPaths();
-    const reconcileInput = input as StartInput;
-    applyCliTargetProject(reconcileInput);
-    const harnessUnbound = process.env.OPK_VITEST_HARNESS === '1' && !trim(process.env.OPK_PROJECT_ID);
-    const selectedTarget = harnessUnbound ? null : resolveTargetContext({ env: process.env });
-    const projectId = selectedTarget?.projectId ?? (trim(input.projectId) || DEFAULT_PROJECT_ID);
-    const selectedBaseRef = selectedTarget ? `origin/${selectedTarget.defaultBranch}` : DEFAULT_BASE_REF;
-    const requestedBaseRef = trim(input.baseRef);
-    if (selectedTarget && requestedBaseRef && requestedBaseRef !== selectedBaseRef) {
-      throw new Error(`pack review base ${requestedBaseRef} does not match selected target base ${selectedBaseRef}`);
+    const binding = await resolvePackReviewReconcileCliTarget(input as StartInput & { immediate?: boolean });
+    if ('refusal' in binding) {
+      process.stdout.write(`${JSON.stringify({ ok: true, results: [binding.refusal] })}\n`);
+      return;
     }
-    const baseRef = selectedTarget ? selectedBaseRef : (requestedBaseRef || DEFAULT_BASE_REF);
-    const sourceRepoRoot = resolve(trim(input.sourceRepoRoot || input.repoRoot) || trusted.trustedPackRoot);
-    const repoSlug = await resolvePackReviewReconcileRepository({
-      sourceRepoRoot,
-      explicitRepoSlug: trim(input.repoSlug),
-      selectedTarget,
-    });
     const result = await reconcileStalePackReviewRuns({
-      repoSlug,
-      sourceRepoRoot,
-      projectId,
-      storeRoot: trim(input.storeRoot) || undefined,
-      prNumber: positiveInteger(input.prNumber, 'prNumber'),
-      immediate: input.immediate === true,
-      settlePartialAfterGrace: input.immediate === true,
-      baseRef,
+      ...binding.target,
+      settlePartialAfterGrace: binding.target.immediate === true,
       fixtureCurrentPrHeadSha: (input as StartInput).fixtureCurrentPrHeadSha,
       fixtureGptSourceCommentTransport: (input as StartInput).fixtureGptSourceCommentTransport,
       fixtureGithubReviewId: (input as StartInput).fixtureGithubReviewId,
