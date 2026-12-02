@@ -8800,10 +8800,27 @@ export async function reconcileStalePackReviewRuns(
     if (input.runId && candidate.id !== input.runId) continue;
     const activeStale = isPackReviewRunStale(candidate);
     if (input.staleOnly && !activeStale) continue;
+    // A journaled final-cap delta is resumed by the exact-head delta owner,
+    // not by the generic pre-start journal pass (which has no delta claim).
+    if (candidate.finalCapDelta && hasPersistedPackReviewVerdict(candidate)) continue;
+    // The original delivered findings COMMENT is not a same-head disposition.
+    // Leave the explicit scoped final-cap decision to its substantive owner.
+    if (input.immediate && input.prNumber === candidate.prNumber
+        && candidate.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+        && candidate.reviewVerdict === 'findings'
+        && hasPersistedPackReviewVerdict(candidate)
+        && candidate.deliveryOutcomes.githubComment?.state === 'succeeded') {
+      const authority = readPackReviewAuthority(candidate.prNumber, { storeRoot });
+      if (authority?.terminal?.runId === candidate.id
+          && authority.currentHeadSha === candidate.targetSha
+          && authority.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+          && ['at_cap_open_findings', 'at_cap_continuation_required'].includes(authority.cycle.state)
+          && await readCheckedReviewPrHead(input, repoSlug, candidate.prNumber, candidate.targetSha)
+            === candidate.targetSha) continue;
+    }
     const unfinishedTerminal = isPackReviewUnfinishedTerminalRun(candidate);
     const pendingJournalDelivery = candidate.reviewRound?.reviewer === 'gpt'
-      && (candidate.automaticBudgetDisposition !== 'non_consuming_explicit'
-        || (candidate.finalCapDelta !== undefined && (input.immediate === true || input.recoverActiveGptSources === true)))
+      && candidate.automaticBudgetDisposition !== 'non_consuming_explicit'
       && Boolean(packReviewJournaledPayload(candidate)) && packReviewDeliveryNeedsResume(candidate);
     const activeGptRecovery = (input.immediate === true || input.recoverActiveGptSources === true)
       && PACK_REVIEW_ACTIVE_STATUSES.has(candidate.status)
@@ -10555,6 +10572,20 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     explicitReviewer: explicitReviewer ? reviewer ?? undefined : undefined,
     supplementalMode,
   });
+  // A persisted delta needs only the existing claim's resume allowance.
+  // Keep it out of the ordinary consuming/advisory resume candidate path.
+  const finalCapResumeAuthority = !supplementalMode
+    ? readPackReviewAuthority(target.prNumber, { storeRoot }) : null;
+  const finalCapResumeCandidate = finalCapResumeAuthority?.cycle
+    ? listPackReviewRuns({ projectId, storeRoot }).find((candidate) =>
+      candidate.prNumber === target.prNumber
+      && candidate.canonicalRepository?.toLowerCase() === target.repoSlug.toLowerCase()
+      && candidate.targetSha === target.headSha
+      && candidate.finalCapDelta?.originalCycleId === finalCapResumeAuthority.cycle?.cycleId
+      && candidate.finalCapDelta?.originalRunId === finalCapResumeAuthority.terminal?.runId
+      && hasPersistedPackReviewVerdict(candidate)
+      && candidate.deliveryOutcomes.githubComment?.state !== 'succeeded')
+    : undefined;
   const githubReviewTransport = createGithubReviewTransport({
     repoRoot: target.sourceRepoRoot,
     repoSlug: target.repoSlug,
@@ -10734,7 +10765,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       headSha: target.headSha,
       surface: claimSurface,
       startReason: target.operatorStart?.reason ?? (trim(input.startReason) || 'manual'),
-      resumeRunId: pendingResumeCandidate?.id,
+      resumeRunId: pendingResumeCandidate?.id ?? finalCapResumeCandidate?.id,
       allowCompletedSameHeadReplay: supplementalMode,
       takeover: foreignTakeover,
     });

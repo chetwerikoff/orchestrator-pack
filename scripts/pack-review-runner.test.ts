@@ -4824,7 +4824,8 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
 
   it('incident 1732: a published final-cap delta COMMENT is not labelled supplemental advisory', async () => {
     const f = unchangedDescendantFixture();
-    completeFinalCapDelta(f, HEAD, revisedBody, undefined, undefined, 'clean', false);
+    const delta = completeFinalCapDelta(f, HEAD, revisedBody, undefined, undefined, 'clean', false);
+    const runCount = listPackReviewRuns(f.options).length;
     const reviews: GithubReviewSummary[] = [f.transports.review];
     const posted: string[] = [];
     f.input.fixtureGithubReviewTransport = {
@@ -4855,6 +4856,11 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         fixtureRepoSlug: repository, fixturePostReviewHeadSha: HEAD,
         fixturePostReviewPrBody: 'Closes #' + issueNumber });
     } finally { vi.mocked(runProcess).mockImplementation(actual.runProcess); }
+    expect(listPackReviewRuns(f.options)).toHaveLength(runCount);
+    expect(getPackReviewRun(delta.id, f.options)?.reviewRound?.sourceSlots)
+      .toEqual(delta.reviewRound?.sourceSlots);
+    expect(getPackReviewRun(delta.id, f.options)?.deliveryOutcomes.githubComment?.state)
+      .toBe('succeeded');
     expect(posted).toHaveLength(1);
     expect(posted[0]).toContain(`Mode: required final-cap delta review \`${reviewedHead}..${HEAD}\``);
     expect(posted[0]).not.toContain('supplemental advisory');
