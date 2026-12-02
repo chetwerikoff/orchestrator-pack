@@ -121,6 +121,7 @@ import {
   isPackReviewRunStale,
   isPackReviewUnfinishedTerminalRun,
   listPackReviewRunRecordsRaw,
+  listPackReviewRunRecordsReadonly,
   listPackReviewRuns,
   listPackReviewFinalCapRefusals,
   recordPackReviewFinalCapRefusal,
@@ -1562,7 +1563,7 @@ async function resolveAuthoritativeReviewContext(input: StartInput, target: {
   const exactStartedRun = exactStartedRunId
     ? getPackReviewRun(exactStartedRunId, { projectId, storeRoot })
     : null;
-  const selectedSnapshotDigest = exactStartedRun?.boundIssueSnapshotDigest
+  let selectedSnapshotDigest = exactStartedRun?.boundIssueSnapshotDigest
     ?? exactStartedRun?.reviewRound?.boundIssueSnapshotDigest
     ?? priorCycle?.amendmentOrigin?.amendedBodyDigest;
   // Older synthetic journal/resume fixtures legitimately predate cycle-bound
@@ -1607,6 +1608,21 @@ async function resolveAuthoritativeReviewContext(input: StartInput, target: {
       } catch (error) {
         if (!started && priorCycle?.reviewStageComplete !== true) throw error;
       }
+    }
+  }
+
+  // Bind a fresh amendment's actual live contract under the existing start
+  // claim; an already started run keeps its exact historical snapshot.
+  const amendment = priorCycle?.amendmentOrigin;
+  if (amendment && !exactStartedRunId) {
+    const currentDigests = [...new Set(historicalRuns.filter((run) =>
+      run.reviewCycleId === priorCycle?.cycleId && run.targetSha === target.headSha)
+      .map((run) => run.boundIssueSnapshotDigest ?? run.reviewRound?.boundIssueSnapshotDigest)
+      .filter((digest): digest is string => Boolean(digest)))];
+    if (currentDigests.length === 1) selectedSnapshotDigest = currentDigests[0];
+    else if (!started && liveIssue && amendment.behaviorCriteria
+        && reviewBehaviorCriteria(liveIssue.body) === amendment.behaviorCriteria) {
+      selectedSnapshotDigest = computeBoundIssueSnapshotHash(liveIssue.body);
     }
   }
 
@@ -6327,7 +6343,7 @@ const AMENDMENT_REASON_BINDING: Record<string, PackReviewAmendmentBinding> = {
   amendment_live_issue_unavailable: 'issue_body_digest',
   amendment_mismatch_current_binding_unverified: 'pr_head_lineage',
   amendment_mismatch_non_success_unverified: 'required_status',
-  amendment_prior_round_not_terminal: 'issue_body_digest',
+  amendment_incumbent_observation_required: 'immutable_terminal',
   amendment_head_not_descendant: 'pr_head_lineage',
   amendment_binding_changed_before_pending: 'pr_head_lineage',
   amendment_pending_status_unverified: 'required_status',
@@ -6497,15 +6513,44 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     idempotencyKey: 'body-amendment:' + prNumber + ':' + headSha + ':' + nextDigest,
   });
   if (cycle.amendmentOrigin && !isFinalTerminal) {
-    if (nextDigest !== cycle.amendmentOrigin.amendedBodyDigest
-        || issueNumber !== cycle.amendmentOrigin.closingIssueNumber) {
-      return confirmUnreviewedBodyNonSuccess('amendment_prior_round_not_terminal');
+    const origin = cycle.amendmentOrigin;
+    const activeCriteria = origin.behaviorCriteria ?? (() => {
+      const snapshot = resolveBoundIssueSnapshot({
+        projectId: options.projectId, prNumber, prHeadSha: authority.currentHeadSha,
+        issueNumber: origin.closingIssueNumber, snapshotDigest: origin.amendedBodyDigest,
+        storeDirOverride: process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR,
+      });
+      return snapshot.status === 'found' && snapshot.snapshotPath
+        ? reviewBehaviorCriteria(readFileSync(snapshot.snapshotPath, 'utf8')) : null;
+    })();
+    const liveCriteria = reviewBehaviorCriteria(currentIssue.body);
+    if (issueNumber !== origin.closingIssueNumber || !liveCriteria) {
+      return confirmUnreviewedBodyNonSuccess('amendment_behavior_criteria_missing_or_invalid');
     }
-    // No continuation round has started: only the already-admitted head or a
-    // strict descendant may inherit the amended digest and pending projection.
-    if ((cycle.consumedRoundOrdinals?.length ?? 0) !== 0
-        || livePr.headSha === authority.currentHeadSha) return null;
-    const descendant = await resolvePackReviewStrictDescendant({
+    if (!activeCriteria && nextDigest !== origin.amendedBodyDigest) {
+      return confirmUnreviewedBodyNonSuccess('amendment_immutable_terminal_unverified');
+    }
+    const changed = activeCriteria !== null && activeCriteria !== liveCriteria;
+    const activeRuns = () => listPackReviewRunRecordsReadonly({
+      projectId: options.projectId, storeRoot: options.storeRoot,
+    }).some((run) => run.prNumber === prNumber && run.reviewCycleId === cycle.cycleId);
+    const unused = changed && authority.phase === 'head_observed'
+      && (cycle.consumedRoundOrdinals?.length ?? 0) === 0 && !activeRuns();
+    if (changed && !unused) {
+      const observed = await confirmUnreviewedBodyNonSuccess('amendment_incumbent_observation_required', undefined,
+        'Observe and reconcile the active cycle original run and source census until its terminal delivery settles; then admit the live behavior criteria. Do not resend or restore obsolete criteria.');
+      return observed.reason === 'amendment_incumbent_observation_required'
+        ? { ...observed, finalCapProgress: true } : observed;
+    }
+    if ((cycle.consumedRoundOrdinals?.length ?? 0) !== 0) return null;
+    if (unused) {
+      try {
+        if (parseAuthoritativeTier(currentIssue.body, currentIssue.title) !== cycle.frozenTier) {
+          return failure('amendment_tier_invalid');
+        }
+      } catch { return failure('amendment_tier_invalid'); }
+    }
+    const descendant = livePr.headSha === authority.currentHeadSha || await resolvePackReviewStrictDescendant({
       repoRoot: input.sourceRepoRoot, repoSlug: options.repoSlug,
       reviewedHeadSha: authority.currentHeadSha, currentHeadSha: livePr.headSha,
       fixtureReviewCompareStatus: input.fixtureReviewCompareStatus,
@@ -6562,6 +6607,23 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
           { binding: 'pr_head_lineage', detail: 'pr_head_lineage:binding_changed_after_pending' }),
         headSha: livePr.headSha };
       }
+      if (unused) {
+        const beforeAdmission = livePr.headSha === authority.currentHeadSha ? authority
+          : observePackReviewHead({ prNumber, expectedTransitionSeq: authority.transitionSeq,
+              headSha: livePr.headSha, options: { storeRoot: options.storeRoot } });
+        const admitted = beginPackReviewBodyAmendmentContinuation({
+          prNumber, expectedTransitionSeq: beforeAdmission.transitionSeq, headSha: livePr.headSha,
+          closingIssueNumber: issueNumber, priorTerminalRunId: origin.previousTerminalRunId,
+          reviewedBodyDigest: origin.amendedBodyDigest, amendedBodyDigest: nextDigest,
+          reviewedBehaviorCriteria: activeCriteria ?? undefined, amendedBehaviorCriteria: liveCriteria,
+          unstartedAmendmentIsEmpty: () => !activeRuns(),
+          options: { storeRoot: options.storeRoot },
+        });
+        return { prNumber, headSha: livePr.headSha, amendmentAdmission: true,
+          reason: 'body_amendment_admitted', cycleId: admitted.cycle!.cycleId,
+          reviewedBodyDigest: origin.amendedBodyDigest, amendedBodyDigest: nextDigest,
+          requiredStatusState: 'pending', settled: false };
+      }
       return null;
     } catch (error) {
       const cause = sanitizedAmendmentCause(error, operation);
@@ -6604,7 +6666,8 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
   const frozenVerified = frozen.status === 'found' && Boolean(frozen.snapshotPath && frozen.snapshotHash)
     && frozen.metadata?.capturePhase === 'review-preflight'
     && !(boundDigest && frozen.snapshotHash !== boundDigest)
-    && !(cycle.amendmentOrigin && frozen.snapshotHash !== cycle.amendmentOrigin.amendedBodyDigest);
+    && !(cycle.amendmentOrigin && !cycle.amendmentOrigin.behaviorCriteria
+      && frozen.snapshotHash !== cycle.amendmentOrigin.amendedBodyDigest);
   // Without a resolvable A snapshot only a changed bound Issue may proceed, on
   // the digest A's own settled round recorded: a fresh ordinary cycle for B.
   const originalDigest: string | undefined = frozenVerified
@@ -6662,6 +6725,9 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     }
     const oldCriteria = reviewBehaviorCriteria(oldBody);
     const newCriteria = reviewBehaviorCriteria(currentIssue.body);
+    if (cycle.amendmentOrigin?.behaviorCriteria && oldCriteria !== cycle.amendmentOrigin.behaviorCriteria) {
+      return confirmUnreviewedBodyNonSuccess('amendment_immutable_terminal_unverified');
+    }
     if (!oldCriteria || !newCriteria) {
       return confirmUnreviewedBodyNonSuccess('amendment_behavior_criteria_missing_or_invalid');
     }
@@ -6754,6 +6820,8 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       priorTerminalRunId: terminal.runId,
       reviewedBodyDigest: originalDigest,
       amendedBodyDigest: nextDigest,
+      reviewedBehaviorCriteria: reviewBehaviorCriteria(oldBody) ?? undefined,
+      amendedBehaviorCriteria: reviewBehaviorCriteria(currentIssue.body) ?? undefined,
       options: { storeRoot: options.storeRoot },
     });
     operation = 'required_status';
@@ -10434,7 +10502,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     ));
     if (unfinished && !preacquiredClaimOwned()) return unownedPreacquiredResult(unfinished);
   }
-  const resumeCandidate = await findJournaledDeliveryResumeCandidate({
+  let resumeCandidate = await findJournaledDeliveryResumeCandidate({
     projectId,
     storeRoot,
     prNumber: target.prNumber,
@@ -10817,6 +10885,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         prNumber: target.prNumber,
         sourceRepoRoot: target.sourceRepoRoot,
       }, { projectId, storeRoot, repoSlug: target.repoSlug });
+      if (amendmentAdmission?.reason === 'body_amendment_admitted') resumeCandidate = null;
       if (amendmentAdmission && amendmentAdmission.reason !== 'body_amendment_admitted') {
         await releaseEarlyClaim(String(amendmentAdmission.reason));
         return { ok: false, created: false, reused: false,
@@ -10898,10 +10967,12 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         || (authority.cycle.consumedRoundOrdinals?.length ?? 0) >= authority.cycle.frozenCap));
     if (!supplementalMode && authority.cycle?.amendmentOrigin
         && (authority.cycle.consumedRoundOrdinals?.length ?? 0) === 0) {
-      const digest = authority.cycle.amendmentOrigin.amendedBodyDigest;
+      const origin = authority.cycle.amendmentOrigin;
       let verifiedPending = false;
       try {
-        verifiedPending = authoritative.snapshotDigest === digest
+        verifiedPending = (origin.behaviorCriteria
+          ? reviewBehaviorCriteria(authoritative.issueBody ?? '') === origin.behaviorCriteria
+          : authoritative.snapshotDigest === origin.amendedBodyDigest)
           && await readProjectionHead() === target.headSha.toLowerCase()
           && await readFinalCapRequiredStatus({
             sourceRepoRoot: target.sourceRepoRoot, repoSlug: target.repoSlug,

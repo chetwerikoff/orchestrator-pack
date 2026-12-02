@@ -2354,11 +2354,27 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       expect(await maybeAdmitPackReviewBodyAmendment(request(B1), {
         projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository,
       })).toBeNull();
-      expect(await maybeAdmitPackReviewBodyAmendment(request(B2), {
+      const editorialB1 = B1.replace('## Acceptance criteria', 'Editorial prose.\n\n## Fix criteria');
+      expect(await maybeAdmitPackReviewBodyAmendment(request(editorialB1), {
         projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository,
-      })).toMatchObject({ amendmentAdmission: false, reason: 'amendment_prior_round_not_terminal' });
+      })).toBeNull();
       expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.cycleId)
         .toBe(newAuthority?.cycle!.cycleId);
+      const replaced = await maybeAdmitPackReviewBodyAmendment(request(B2), {
+        projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository,
+      });
+      expect(replaced).toMatchObject({ amendmentAdmission: true, reason: 'body_amendment_admitted' });
+      expect(replaced?.cycleId).not.toBe(newAuthority?.cycle!.cycleId);
+      const returned = await maybeAdmitPackReviewBodyAmendment(request(B0), {
+        projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository,
+      });
+      expect(returned).toMatchObject({ amendmentAdmission: true, reason: 'body_amendment_admitted' });
+      expect(returned?.cycleId).not.toBe(replaced?.cycleId);
+      expect(returned?.cycleId).not.toBe(f.authority.cycle!.cycleId);
+      expect(await maybeAdmitPackReviewBodyAmendment(request(B0), {
+        projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository,
+      })).toBeNull();
+      expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.cycleId).toBe(returned?.cycleId);
       expect(writes).toEqual(['pending']);
     },
   );
