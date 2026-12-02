@@ -3399,7 +3399,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect(CONVERSATION_LENGTH_ALERT_TEXT).toContain("You've reached the maximum length for this conversation");
   });
 
-  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean }) {
+  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean; incompleteTranscriptAfterReads?: number; bannerAfterStatusReads?: number }) {
     const { randomUUID } = await import('node:crypto');
     const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -3412,6 +3412,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
       verifyProfile: vi.fn(async () => ({ state: 'verified' as const })),
     };
     let sent = false;
+    let statusReadsAfterSend = 0;
     vi.doMock('./browser-session.ts', () => fixture.createBrowserSessionModuleMock(runtimeMocks));
     vi.doMock('./coordination.ts', () => fixture.createCoordinationModuleMock());
     vi.doMock('./input.ts', () => ({ readStableInput: vi.fn(() => fixture.stableTurnInput('synthetic prompt')) }));
@@ -3419,7 +3420,9 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
       const actual = await original<typeof import('./ui-adapter.ts')>();
       return fixture.buildUiAdapterTestMock(actual, runtimeMocks, {
         classifyProductWall: actual.classifyProductWall,
-        productStatusText: async () => (sent ? options.bannerAfterSend : options.bannerBeforeSend)
+        productStatusText: async () => (sent
+          ? options.bannerAfterSend && ++statusReadsAfterSend > (options.bannerAfterStatusReads ?? 0)
+          : options.bannerBeforeSend)
           ? lengthSurface : { composer: true, text: '', parts: [] },
       } as any);
     });
@@ -3453,6 +3456,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
         role: 'assistant' as const, text: 'historical answer', finalAction: true, finalActionInTurnContainer: true,
       };
       let readsAfterSend = 0;
+      let sentRowReads = 0;
       const finalMessages = () => [
         historicalUser, historicalAnswer,
         ...(sent && (options.lateMarkerReads === undefined || ++readsAfterSend > options.lateMarkerReads)
@@ -3479,10 +3483,13 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
           if (selector === selectors.MESSAGE_NODE_SELECTOR) {
             const messages = finalMessages();
             return Object.assign(fixture.collectionLocator(messages), {
-              evaluateAll: vi.fn(async () => ({
+              evaluateAll: vi.fn(async () => {
+                const incompleteNow = sent && options.incompleteTranscriptAfterReads !== undefined
+                  && ++sentRowReads > options.incompleteTranscriptAfterReads;
+                return {
                 rows: messages.map((message, domIndex) => ({
                   role: message.role, text: renderedAssistantText(message), key: `length-limit-2921-${domIndex}`,
-                  domIndex, complete: true,
+                  domIndex, complete: !(incompleteNow && domIndex === messages.length - 1),
                   completionReady: Boolean('finalActionInTurnContainer' in message && message.finalActionInTurnContainer),
                   continuationVisible: false,
                 })),
@@ -3491,7 +3498,8 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
                   observedAssistantNodes: messages.filter((message) => message.role === 'assistant').length,
                   continueGeneratingVisible: false,
                 },
-              })),
+                };
+              }),
             });
           }
           if (selector === selectors.ASSISTANT_MESSAGE_SELECTOR) return fixture.collectionLocator(
@@ -3557,10 +3565,18 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect(result).toMatchObject({ cause: 'conversation_length_limit' });
     const nextAction = String((result as any).next_action);
     expect(nextAction).not.toContain('nothing was sent');
-    expect(nextAction).toMatch(/the prompt was sent|POSSIBLY_DELIVERED/);
-    expect(nextAction).toContain('open one new chat');
-    if (nextAction.includes('POSSIBLY_DELIVERED')) expect(result).toMatchObject({ send_attempted: true, send_count: 0 });
-    else expect(result).toMatchObject({ send_count: 1 });
+    expect(nextAction).toContain('the prompt was sent');
+    expect(result).toMatchObject({ send_count: 1 });
+  });
+
+  it('after Send with a persistently incomplete transcript: the length wall still ends as conversation_length_limit', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: true, incompleteTranscriptAfterReads: 2, bannerAfterStatusReads: 8,
+    });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'conversation_length_limit' });
+    expect(result.cause).not.toBe('observation_uncertain');
+    expect((result as any).next_action).toContain('open one new chat');
+    expect((result as any).next_action).not.toContain('nothing was sent');
   });
 
   it('names an attempted Send without a positive witness as possibly delivered', async () => {

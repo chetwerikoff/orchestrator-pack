@@ -7827,7 +7827,43 @@ async function runTurnCore(
         };
       }
 
+      // One builder for the maximum-length terminal, used by the complete and
+      // the incomplete transcript paths. The banner stays under a finished
+      // reply; only a turn without a completed owned reply and without
+      // generation is cut off by it. A complete snapshot promotes the owned
+      // marker send count before this runs; an incomplete one never does.
+      const lengthWallResult = () => {
+        if (!(wall.state === 'recovery_required' && wall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE)
+          || held429Witness?.current()
+          || (ownedWindowCompletionReady
+            && resolveOwnedReplyWindow(messages, baselineCount, marker).replyWindow.some((message) => message.role === 'assistant'))
+          || pageTurnEvidence?.generationInProgress === true) return undefined;
+        incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'retain_owned_page_no_resend');
+        return {
+          page,
+          browser,
+          cleanupAction: 'preserve' as const,
+          result: compactResult(
+            'recovery_required',
+            'conversation',
+            CONVERSATION_LENGTH_LIMIT_CAUSE,
+            invocationId,
+            profileKey,
+            sendCount,
+            pollCount, navigation, incidents,
+            {
+              next_action: conversationLengthLimitNextAction(sendCount, sendAttempted),
+              ...(sendAttempted ? { send_attempted: true } : {}),
+              ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
+            },
+            journalWriteFailed,
+          ),
+        };
+      };
+
       if (transcriptIncomplete) {
+        const incompleteLengthWall = lengthWallResult();
+        if (incompleteLengthWall) return incompleteLengthWall;
         streamRecoveryBannerReads = 0;
         streamRecoveryBannerCause = undefined;
         streamRecoveryBannerRoute = undefined;
@@ -7910,37 +7946,8 @@ async function runTurnCore(
       ) {
         completionReadySeen = true;
       }
-      if (wall.state === 'recovery_required' && wall.cause === CONVERSATION_LENGTH_LIMIT_CAUSE
-        && !held429Witness?.current()
-        && !(ownedWindowCompletionReady
-          && resolveOwnedReplyWindow(messages, baselineCount, marker).replyWindow.some((message) => message.role === 'assistant'))
-        && pageTurnEvidence?.generationInProgress !== true) {
-        // The banner stays under a finished reply; only a turn without a
-        // completed owned reply and without generation is cut off by it. It
-        // runs after the owned-marker send-count promotion above, so a landed
-        // Send is never reported as nothing sent.
-        incident('invocation_blocker', CONVERSATION_LENGTH_LIMIT_CAUSE, 'retain_owned_page_no_resend');
-        return {
-          page,
-          browser,
-          cleanupAction: 'preserve',
-          result: compactResult(
-            'recovery_required',
-            'conversation',
-            CONVERSATION_LENGTH_LIMIT_CAUSE,
-            invocationId,
-            profileKey,
-            sendCount,
-            pollCount, navigation, incidents,
-            {
-              next_action: conversationLengthLimitNextAction(sendCount, sendAttempted),
-              ...(sendAttempted ? { send_attempted: true } : {}),
-              ...(pageConversationUrl(page) ? { conversation_id: pageConversationUrl(page) } : {}),
-            },
-            journalWriteFailed,
-          ),
-        };
-      }
+      const lengthWallTerminal = lengthWallResult();
+      if (lengthWallTerminal) return lengthWallTerminal;
       // Issue #2721 revisits #2533 AC3/AC4 for one shape: ChatGPT can leave the
       // created tab without any user row after the reply finished (history 429
       // blocks hydration). The still-held page this invocation created and sent
