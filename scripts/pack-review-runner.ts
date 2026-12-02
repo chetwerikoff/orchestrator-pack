@@ -6399,11 +6399,12 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       || (authority.terminal?.reviewVerdict === 'clean'
         && cycle.reviewStageComplete === true));
   if (!isFinalTerminal && !cycle.amendmentOrigin) return null;
+  let observedHead: string | undefined;
   const failure = (reason: string,
     cause?: { binding: PackReviewAmendmentBinding; detail: string }) => {
     const failedBinding = cause?.binding ?? AMENDMENT_REASON_BINDING[reason] ?? 'immutable_terminal';
     return {
-      prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
+      prNumber, ...(observedHead ? { headSha: observedHead } : {}), finalCapSettlement: true,
       settled: false, amendmentAdmission: false, reason, failedBinding,
       ...(cause ? { detail: cause.detail } : {}),
       nextAction: AMENDMENT_BINDING_NEXT_ACTION[failedBinding],
@@ -6425,6 +6426,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     // terminal/status-only reconciliation remains a separate path.
     return null;
   }
+  observedHead = /^[0-9a-f]{40}$/.test(livePr.headSha) ? livePr.headSha : undefined;
   const issueNumber = extractClosingIssueNumber(livePr.body);
   if (!issueNumber) return failure('amendment_closing_issue_unverified');
   let currentIssue: { title: string; body: string };
@@ -7383,16 +7385,18 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       reason: payload.verdict === 'clean' ? 'final_cap_delta_clean'
         : 'final_cap_delta_findings_existing_fixer_required',
       runId: run.id, fromSha: frontier };
-  } catch (error) {
-    const persisted = getPackReviewRun(run.id,
-      { projectId: opts.projectId, storeRoot: opts.storeRoot });
-    if (persisted && !hasPersistedPackReviewVerdict(persisted)) {
-      try {
+  } catch {
+    // Store access can fail after a source was possibly sent. Retain the
+    // stable primary refusal even when the failed run cannot be read back.
+    try {
+      const persisted = getPackReviewRun(run.id,
+        { projectId: opts.projectId, storeRoot: opts.storeRoot });
+      if (persisted && !hasPersistedPackReviewVerdict(persisted)) {
         setPackReviewRunTerminal(run.id, 'failed', {
-          failureReason: 'final_cap_delta_incomplete:' + describeError(error),
+          failureReason: 'final_cap_delta_incomplete',
         }, { projectId: opts.projectId, storeRoot: opts.storeRoot });
-      } catch { /* preserve any possible source send for existing census */ }
-    }
+      }
+    } catch { /* preserve any possible source send for existing census */ }
     return refused('final_cap_delta_review_unverified');
   } finally {
     if (worktree && worktree !== input.sourceRepoRoot) {
@@ -7537,6 +7541,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       && currentHead.toLowerCase() !== authority.currentHeadSha.toLowerCase()) {
     return {
       prNumber,
+      headSha: currentHead,
       finalCapSettlement: true,
       settled: false,
       reason: 'final_cap_settlement_head_not_observed',
@@ -7549,7 +7554,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
   if (!priorRun || priorRun.reviewVerdict !== 'findings' || !authority.terminal) {
     return {
       prNumber,
-      headSha: authority.currentHeadSha,
+      headSha: currentHead,
       finalCapSettlement: true,
       settled: false,
       reason: 'final_cap_settlement_prior_findings_missing',
@@ -8484,12 +8489,26 @@ export async function reconcileStalePackReviewRuns(
     const identity = await resolvePackReviewRunCanonicalRepository(record, resolveSlug);
     return identity.ok ? { ...record, canonicalRepository: identity.slug } : record;
   };
-  const readBoundRecords = async (): Promise<PackReviewRunRecord[]> => Promise.all(
-    listPackReviewRunRecordsRaw({ projectId, storeRoot })
-      .filter((record) => !input.prNumber || record.prNumber === input.prNumber)
+  const readBoundRecords = async (raw = listPackReviewRunRecordsRaw({ projectId, storeRoot })):
+    Promise<PackReviewRunRecord[]> => Promise.all(
+    raw.filter((record) => !input.prNumber || record.prNumber === input.prNumber)
       .map(bindRepositoryIdentity),
   );
-  const records = await readBoundRecords();
+  let initialRecords: PackReviewRunRecord[];
+  try {
+    initialRecords = listPackReviewRunRecordsRaw({ projectId, storeRoot });
+  } catch (error) {
+    // An immediate scoped request has an actual PR identity even when the
+    // store is inaccessible before its head or review cycle can be observed.
+    if (!input.immediate || !input.prNumber) throw error;
+    const result = measureFinalCapRefusal({
+      prNumber: input.prNumber, settled: false, finalCapSettlement: true,
+      reason: 'final_cap_run_store_access_failed',
+      nextAction: 'Restore access to and writability of the existing pack-review run store, then observe/reconcile existing authority before continuation; do not resend a review.',
+    }, { projectId, storeRoot, repoSlug }, input.prNumber);
+    return { ok: true, results: [result!] };
+  }
+  const records = await readBoundRecords(initialRecords);
   // Guard journal-only recovery before any stale-status or review delivery write.
   if (records.some((run) =>
     run.canonicalRepository === repoSlug

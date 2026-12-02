@@ -2155,7 +2155,8 @@ export function recordPackReviewFinalCapRefusal(
       try {
         writeFileSync(temp, JSON.stringify(occurrence) + '\n', { encoding: 'utf8', flag: 'wx' });
         publicationAttempted = true;
-        renameRecordWithRetry(temp, path);
+        // Measurement is best-effort; never retry an unchanged failed write.
+        renameSync(temp, path);
       } finally {
         rmSync(temp, { force: true });
       }

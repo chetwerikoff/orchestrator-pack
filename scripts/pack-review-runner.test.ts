@@ -9732,6 +9732,35 @@ describe('Issue #2916 final-cap refusal occurrences', () => {
     }
   });
 
+  it('immediate scoped reconcile reports an actual pre-head store access failure without review or status writes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pack-final-cap-scoped-failure-'));
+    try {
+      const storeRoot = join(root, 'not-a-directory');
+      writeFileSync(storeRoot, 'synthetic obstruction');
+      const writer = vi.fn(async () => { throw new Error('must not write status'); });
+      const result = await reconcileStalePackReviewRuns({
+        projectId: 'synthetic-project', repoSlug: 'synthetic-owner/synthetic-repo',
+        sourceRepoRoot: root, storeRoot, prNumber: 2916, immediate: true,
+        fixtureRequiredStatusWriter: writer,
+      });
+      expect(result.results).toHaveLength(1);
+      expect(result.results[0]).toMatchObject({
+        prNumber: 2916, settled: false, reason: 'final_cap_run_store_access_failed',
+        refusalMeasurement: {
+          state: 'unrecorded', measurementFailure: 'store_access_or_write_failed',
+          projectId: 'synthetic-project', canonicalRepository: 'synthetic-owner/synthetic-repo',
+          prNumber: 2916, reason: 'final_cap_run_store_access_failed',
+        },
+        nextAction: expect.stringContaining('existing pack-review run store'),
+      });
+      expect(result.results[0]).not.toHaveProperty('headSha');
+      expect(result.results[0]?.refusalMeasurement).not.toHaveProperty('headSha');
+      expect(writer).not.toHaveBeenCalled();
+      expect(JSON.stringify(result)).not.toContain(storeRoot);
+      expect(readFileSync(storeRoot, 'utf8')).toBe('synthetic obstruction');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('returns original identity and stable reason on actual inaccessible store without claiming persistence', () => {
     const root = mkdtempSync(join(tmpdir(), 'pack-final-cap-refusal-failure-'));
     try {
