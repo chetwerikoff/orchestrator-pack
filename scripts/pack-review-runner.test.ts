@@ -5223,6 +5223,78 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   );
 
   it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: a terminal pre-invocation delta failure reaches order C through %s without resend',
+    async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const original = authenticateFinalCapOriginal(f);
+      const authority = observePackReviewHead({
+        prNumber, expectedTransitionSeq: f.authority.transitionSeq, headSha: g.h2, options: f.options,
+      });
+      const issueDigest = computeBoundIssueSnapshotHash(revisedBody);
+      const sourceSlotIds = original.reviewRound!.sourceSlots.map((slot) => slot.slotId);
+      const delta = {
+        originalRunId: original.id, originalCycleId: authority.cycle!.cycleId,
+        repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+        fromSha: g.h1, toSha: g.h2, reviewer: 'gpt' as const, sourceSlotIds,
+        issueDigest, priorFindings: original.findings,
+        contextDigest: createHash('sha256').update(stableJson({
+          originalRunId: original.id, cycleId: authority.cycle!.cycleId,
+          repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+          fromSha: g.h1, toSha: g.h2, reviewer: 'gpt', sourceSlotIds,
+          issueDigest, unresolved: original.findings,
+        })).digest('hex'),
+      };
+      const failed = createPackReviewRun({
+        ...f.options, prNumber, headSha: g.h2, sourceRepoRoot: g.checkout,
+        trustedPackRoot: process.cwd(), canonicalRepository: repository,
+        resolvedReviewer: 'gpt', reviewCycleId: authority.cycle!.cycleId,
+        accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+        surface: 'pack-review-runner', startReason: 'final-cap-delta',
+        automaticBudgetDisposition: 'non_consuming_explicit', allowRunnerFinalCapDeltaStart: true,
+        boundIssueSnapshotDigest: issueDigest, finalCapDelta: delta,
+        reviewRound: { ...original.reviewRound!, boundIssueSnapshotDigest: issueDigest,
+          settledSourceCount: undefined,
+          sourceSlots: original.reviewRound!.sourceSlots.map((slot) =>
+            ({ slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const })) },
+      });
+      expect(failed.created).toBe(true);
+      setPackReviewRunTerminal(failed.run.id, 'failed', { failureReason: 'final_cap_delta_incomplete' }, f.options);
+
+      const sends = vi.fn(async () => { throw new Error('reviewer resend forbidden'); });
+      const input = { ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReviewCompareStatus: 'ahead',
+        fixtureIssueBody: revisedBody, fixtureIssueTitle: '[T3] Frozen Issue 228',
+        fixturePrBody: `Closes #${issueNumber}`, fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+        fixtureBeforeGptSourceCommentCensus: sends };
+      const result = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_findings_bound_reached',
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(sends).not.toHaveBeenCalled();
+      expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
+      expect(getPackReviewRun(failed.run.id, f.options)).toMatchObject({
+        status: 'failed', reviewerInvokedForThisRun: undefined, reviewVerdict: undefined,
+      });
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+
+      updatePackReviewRun(failed.run.id, {
+        executedReviewer: 'gpt', reviewerExecutionRunId: failed.run.id,
+        reviewerInvokedForThisRun: true,
+      }, f.options);
+      const uncertain = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(uncertain, JSON.stringify(uncertain)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_incumbent_observation_required',
+      }));
+      expect(sends).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['scoped', 'pr-led'] as const)(
     'Issue #2916: moved head observes unresolved original COMMENT without a replacement delta through %s', async (entry) => {
       const g = finalCapDeltaBoundGraph('linear');
       const reviewed = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');

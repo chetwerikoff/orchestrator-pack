@@ -4590,6 +4590,21 @@ function finalCapDeltaHasIncumbentOwner(run: PackReviewRunRecord): boolean {
     && !isPackReviewRunStale(run) && !packReviewRunnerPidDead(run.runnerPid));
 }
 
+/** A terminal failed delta is safe to treat as an exhausted logical batch only
+ * when durable run evidence proves no reviewer invocation or source attempt
+ * ever began. Missing or partial evidence remains an incumbent. */
+function finalCapDeltaProvesNoInvocation(run: PackReviewRunRecord): boolean {
+  if (!run.finalCapDelta || run.status !== 'failed' || hasPersistedPackReviewVerdict(run)
+      || run.reviewerInvokedForThisRun !== undefined || run.reviewerExecutionRunId !== undefined
+      || run.nativeAttempt !== undefined) return false;
+  const round = run.reviewRound;
+  return !round || (round.settledSourceCount === undefined
+    && round.sourceSlots.every((slot) => slot.lifecycle === 'planned'
+      && slot.invocationId === undefined && slot.attemptOrdinal === undefined
+      && slot.admissionStartedAtUtc === undefined && slot.terminalClass === undefined
+      && slot.terminalResult === undefined && slot.attemptHistory === undefined));
+}
+
 function frozenGptSourceCommentId(slot: PackReviewSourceSlotRecord): number | string {
   const receipt = (slot.terminalResult as { source_comment_receipt?: { commentId?: number | string } } | undefined)
     ?.source_comment_receipt;
@@ -7416,8 +7431,10 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         && r.canonicalRepository?.toLowerCase() === opts.repoSlug.toLowerCase()
         && r.prNumber === opts.prNumber);
   } catch { return refused('final_cap_run_store_access_failed'); }
-  const incomplete = cycleDeltas.find((r) => !hasPersistedPackReviewVerdict(r)
-    || r.deliveryOutcomes.githubComment?.state !== 'succeeded');
+  const spentUninvokedFailures = cycleDeltas.filter(finalCapDeltaProvesNoInvocation);
+  const incomplete = cycleDeltas.find((r) => !finalCapDeltaProvesNoInvocation(r)
+    && (!hasPersistedPackReviewVerdict(r)
+      || r.deliveryOutcomes.githubComment?.state !== 'succeeded'));
   const journaledIncumbent = incomplete?.targetSha === opts.targetSha
     && hasPersistedPackReviewVerdict(incomplete) ? incomplete : undefined;
   if (incomplete && !journaledIncumbent) {
@@ -7430,7 +7447,8 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       && hasPersistedPackReviewVerdict(r)
       && r.deliveryOutcomes.githubComment?.state === 'succeeded')
     .sort((a, b) => Date.parse(a.completedAtUtc ?? '') - Date.parse(b.completedAtUtc ?? ''));
-  if (previous.length !== cycleDeltas.length - (journaledIncumbent ? 1 : 0)) {
+  if (previous.length !== cycleDeltas.length - spentUninvokedFailures.length
+      - (journaledIncumbent ? 1 : 0)) {
     return refused('final_cap_delta_review_chain_unverified');
   }
   let frontier = original.targetSha;
