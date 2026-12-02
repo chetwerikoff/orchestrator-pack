@@ -230,7 +230,8 @@ export function exactOrchestrationPointerFingerprint(preview: string): string | 
 /**
  * Caller-owned text is matched only against the composer region, never the
  * transcript. A rendered line break may be a soft wrap within a word or at a
- * space. Preserve all other characters and require the whole sent prefix.
+ * space. Preserve all other characters and require all visible composer text
+ * to match the caller's text, not just a prefix of the composer.
  */
 export function cursorComposerSubmissionFingerprint(
   preview: string,
@@ -250,11 +251,12 @@ export function cursorComposerSubmissionFingerprint(
   for (const line of lines) {
     if (offset > 0 && expected[offset] === ' ') offset += 1;
     const remaining = expected.slice(offset);
-    if (line.startsWith(remaining)) return 'sent-text:' + createHash('sha256').update(expected).digest('hex');
     if (!remaining.startsWith(line)) return undefined;
     offset += line.length;
   }
-  return undefined;
+  return offset === expected.length
+    ? 'sent-text:' + createHash('sha256').update(expected).digest('hex')
+    : undefined;
 }
 
 export function workerKey(identity: RuntimeWorkerIdentity): string {

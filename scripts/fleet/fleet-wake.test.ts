@@ -6713,7 +6713,9 @@ describe('Issue #2918 fleet-wake Cursor post-send composer check', () => {
     agentIdentity: 'cursor', incarnationId: 'cursor-2918-generation', status: 'running',
   };
   const json = JSON.stringify({ schema: 'fleet-escalation-content/v1', reason: 'synthetic escalation' });
-  const run = (message: string, draft: string, pane: FleetTerminal = cursor) => {
+  const run = (message: string, draft: string, pane: FleetTerminal = cursor, options: {
+    shown?: FleetTerminal; unavailableScreen?: boolean; confirmed?: boolean; failedEnter?: boolean;
+  } = {}) => {
     const calls: string[][] = [];
     const screen = [
       'prior output',
@@ -6723,10 +6725,26 @@ describe('Issue #2918 fleet-wake Cursor post-send composer check', () => {
       '~/fixture · main',
       '→ Switch to another CLI with the CLI switch command',
     ].join('\n');
-    const base = fakeOrca({ [pane.handle]: screen }, calls, [pane]);
+    const base = fakeOrca(options.unavailableScreen ? {} : { [pane.handle]: screen }, calls, [pane]);
     const executor: OrcaExecutor = (args) => {
+      if (args[0] === 'terminal' && args[1] === 'show') {
+        calls.push([...args]);
+        return options.shown
+          ? commandResult(JSON.stringify({ ok: true, result: { terminal: options.shown } }))
+          : commandResult('', false);
+      }
       if (args[0] !== 'terminal' || args[1] !== 'send') return base(args);
       calls.push([...args]);
+      if (!args.includes('--text') && options.failedEnter) return commandResult('', false);
+      if (args.includes('--text') && options.confirmed) return commandResult(JSON.stringify({
+        ok: true, result: {
+          send: { handle: pane.handle, accepted: true, prompt: {
+            observation: 'supported', provider: 'cursor', processIncarnation: pane.incarnationId,
+            requestId: 'fixture-request', stages: ['input_accepted', 'turn_started'],
+          } },
+          mutation: { requestId: 'fixture-request' },
+        },
+      }));
       return commandResult(JSON.stringify({
         ok: true, result: { send: {
           handle: pane.handle, accepted: true,
@@ -6759,6 +6777,61 @@ describe('Issue #2918 fleet-wake Cursor post-send composer check', () => {
       expect(run(json, draft).sends).toEqual([promptSendArgv(cursor.handle, json)]);
     },
   );
+
+  it.each([' — operator draft', '\noperator instruction'])(
+    'does not submit caller text with an extra draft suffix: %j',
+    (suffix) => {
+      const message = 'fleet alarm: synthetic';
+      expect(run(message, message + suffix).sends).toEqual([promptSendArgv(cursor.handle, message)]);
+    },
+  );
+
+  it('recovers a Cursor send with missing list agentIdentity using bound terminal show', () => {
+    const pane = { ...cursor, agentIdentity: undefined };
+    const result = run(json, json, pane, { shown: cursor });
+    expect(result.sends).toEqual([
+      promptSendArgv(pane.handle, json),
+      ['terminal', 'send', '--terminal', pane.handle, '--enter', '--json'],
+    ]);
+    expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'show'))
+      .toEqual([['terminal', 'show', '--terminal', pane.handle, '--json']]);
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+  });
+
+  it.each([
+    ['unavailable show', undefined],
+    ['replacement incarnation', { ...cursor, incarnationId: 'replacement' }],
+    ['wrong worktree', { ...cursor, worktreePath: '/tmp/other' }],
+    ['wrong handle', { ...cursor, handle: 'other' }],
+    ['unknown family', { ...cursor, agentIdentity: undefined }],
+    ['contradictory family', { ...cursor, agentIdentity: 'opencode' }],
+  ] as const)('does not submit when missing list agentIdentity has %s', (_name, shown) => {
+    const pane = { ...cursor, agentIdentity: undefined };
+    const result = run(json, json, pane, { shown });
+    expect(result.sends).toEqual([promptSendArgv(pane.handle, json)]);
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+  });
+
+  it('preserves authenticated turn_started without a recovery read or Enter when screen is unavailable', () => {
+    const result = run(json, json, cursor, { confirmed: true, unavailableScreen: true });
+    expect(result.receipt).toEqual({ status: 'turn_started' });
+    expect(result.calls).toEqual([promptSendArgv(cursor.handle, json)]);
+  });
+
+  it('preserves accepted_unobserved if optional composer screen read fails', () => {
+    const result = run(json, json, cursor, { unavailableScreen: true });
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    expect(result.sends).toEqual([promptSendArgv(cursor.handle, json)]);
+  });
+
+  it('preserves accepted_unobserved if optional composer Enter fails', () => {
+    const result = run(json, json, cursor, { failedEnter: true });
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    expect(result.sends).toEqual([
+      promptSendArgv(cursor.handle, json),
+      ['terminal', 'send', '--terminal', cursor.handle, '--enter', '--json'],
+    ]);
+  });
 
   it('does not apply the Cursor composer check to an OpenCode pane', () => {
     const pane = { ...cursor, agentIdentity: 'opencode' };

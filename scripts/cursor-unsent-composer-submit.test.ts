@@ -330,6 +330,21 @@ describe('Issue #2918 caller-owned Cursor composer text', () => {
     expect(submitted).toEqual([worker(id).identity]);
   });
 
+  it.each([' — operator draft', '\noperator instruction'])(
+    'leaves caller text followed by an extra draft suffix untouched: %j',
+    (suffix) => {
+      const message = 'fleet alarm: synthetic';
+      const id = 'term_2918_suffix';
+      const submitted: RuntimeWorkerIdentity[] = [];
+      const result = submitUnsentCursorComposerOnce(
+        { terminals: [id], sentText: message },
+        depsFor({ [id]: ['→ ' + message + suffix, ...CURSOR_FOOTER, notice] }, { submitted }),
+      );
+      expect(result.terminals[0]).toMatchObject({ reason: 'composer_not_orchestration_pointer', enter: false });
+      expect(submitted).toHaveLength(0);
+    },
+  );
+
   it.each(['operator draft', '{"schema":"fleet-escalation-content/v1","reason":"different"}', '{'])(
     'leaves a nonmatching draft untouched: %s',
     (draft) => {
