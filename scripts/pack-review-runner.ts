@@ -2648,6 +2648,16 @@ async function findJournaledDeliveryResumeCandidate(options: {
         || candidate.reviewerInvokedForThisRun !== true
         || candidate.reviewerExecutionRunId !== candidate.id
         || candidate.nativeAttempt?.reviewer !== candidate.resolvedReviewer))) continue;
+    let authority: ReturnType<typeof readPackReviewAuthority> = null;
+    if (candidate.reviewRound?.reviewer === 'gpt') {
+      try { authority = readPackReviewAuthority(options.prNumber, { storeRoot: options.storeRoot }); } catch {
+        // Preserve incumbent delivery recovery when authority cannot be read;
+        // the supersession guard requires positive, exact publication proof.
+      }
+    }
+    const completedStageOwnsStatus = candidate.reviewRound?.reviewer === 'gpt'
+      && candidate.deliveryOutcomes.githubComment?.state === 'succeeded'
+      && completedFinalCapStagePublicationSupersedesRunStatus(candidate, authority);
     if (candidate.automaticBudgetDisposition === 'non_consuming_explicit') {
       if (packReviewDeliveryNeedsResume(candidate)) repositoryBoundCandidates.push(candidate);
       continue;
@@ -2655,7 +2665,7 @@ async function findJournaledDeliveryResumeCandidate(options: {
     if (packReviewDeliveryNeedsResume(candidate)
         || (candidate.reviewRound?.reviewer === 'gpt'
           && candidate.deliveryOutcomes.requiredStatus?.state === 'failed')) {
-      repositoryBoundCandidates.push(candidate);
+      if (!completedStageOwnsStatus) repositoryBoundCandidates.push(candidate);
       continue;
     }
     // Only GPT scoped-reprojection is part of this Issue. Existing native
@@ -2663,7 +2673,7 @@ async function findJournaledDeliveryResumeCandidate(options: {
     if (candidate.reviewRound?.reviewer !== 'gpt') continue;
     // A successful local ACK can be overwritten on GitHub. Only reopen status
     // observation on the already-authoritative journaled GPT run and exact head.
-    const authority = readPackReviewAuthority(options.prNumber, { storeRoot: options.storeRoot });
+    if (completedStageOwnsStatus) continue;
     if (authority?.terminal?.runId !== candidate.id
       || authority.currentHeadSha !== options.headSha) continue;
     if (process.env.OPK_VITEST_HARNESS === '1' && !options.fixtureRequiredStatusReader) continue;
@@ -2693,6 +2703,20 @@ async function findJournaledDeliveryResumeCandidate(options: {
     throw new Error(`ambiguous journaled pack review deliveries for PR #${options.prNumber} head ${options.headSha}`);
   }
   return repositoryBoundCandidates[0] ?? null;
+}
+
+function completedFinalCapStagePublicationSupersedesRunStatus(
+  run: PackReviewRunRecord,
+  authority: ReturnType<typeof readPackReviewAuthority>,
+): boolean {
+  return authority?.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+    && authority.cycle.reviewStageComplete === true
+    && authority.cycle.settlementKind === 'same_head_issue_resolution'
+    && authority.terminal?.runId === run.id
+    && authority.currentHeadSha.toLowerCase() === run.targetSha.toLowerCase()
+    && authority.publication?.terminalRunId === run.id
+    && authority.publication.headSha.toLowerCase() === run.targetSha.toLowerCase()
+    && authority.publication.status === 'succeeded';
 }
 
 const GPT_REPLACEMENT_GENERATION_MAX_MS = 15 * 60 * 1_000;
@@ -9164,6 +9188,17 @@ export async function reconcileStalePackReviewRuns(
       }
       continue;
     }
+    if (candidate.reviewRound?.reviewer === 'gpt'
+        && packReviewJournaledPayload(candidate)
+        && packReviewDeliveryNeedsResume(candidate)
+        && completedFinalCapStagePublicationSupersedesRunStatus(
+          candidate, readPackReviewAuthority(candidate.prNumber, { storeRoot }),
+        )) {
+      // A completed final-cap stage owns the current status projection. The
+      // original GPT run's findings status is historical and must not be
+      // restored over it before the stage-complete Issue binding is rechecked.
+      continue;
+    }
     // The original delivered findings COMMENT is not a same-head disposition.
     // Leave the explicit scoped final-cap decision to its substantive owner.
     if (input.immediate && input.prNumber === candidate.prNumber
@@ -10985,6 +11020,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
           || selected.publication?.terminalRunId !== original.id
           || selected.publication.headSha !== target.headSha
           || selected.publication.status !== 'succeeded') continue;
+      if (completedFinalCapStagePublicationSupersedesRunStatus(original, selected)) continue;
       let exactHead = false;
       try { exactHead = await readProjectionHead() === target.headSha.toLowerCase(); } catch {
         // No live head observation, no explicit success.
