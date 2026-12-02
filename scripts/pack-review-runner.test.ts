@@ -2379,6 +2379,74 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
     },
   );
 
+  it('Issue #2916: A to B to A on one head executes two distinct amended cycles, not historical reuse', async () => {
+    const A = '<!-- source-revision: r01 -->\n```complexity-tier\ntier: T2\n```\n## Acceptance criteria\n- original behavior\n';
+    const B = A.replace('original behavior', 'amended behavior');
+    const editedB = B.replace('r01', 'r02').replace('## Acceptance criteria', 'Editorial prose.\n\n## Fix criteria');
+    const f = fixture('codex', A, true);
+    const options = { projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository };
+    const request = (body: string) => ({ ...f.request(body), fixtureCurrentPrHeadSha: f.reviewed });
+    const start = (body: string, id: number) => startPackReview({
+      ...request(body), headSha: f.reviewed, immediate: undefined,
+      claimMode: 'preacquired' as const, surface: 'pack-gpt-review' as const,
+      reviewerOverride: 'codex' as const,
+      fixturePostReviewHeadSha: f.reviewed,
+      fixturePostReviewPrBody: `Closes #${f.issueNumber}`,
+      fixtureReviewStdout: JSON.stringify({ verdict: 'clean', findingCount: 0, findings: [] }),
+      fixtureGithubReviewId: id,
+      fixtureRequiredCiPolicy: { contexts: ['CI'], checks: [] },
+      fixtureRequiredCiChecks: [{ name: 'CI', state: 'SUCCESS' }],
+      fixtureRequiredCiHeadAfterGate: f.reviewed,
+      fixtureWorkerNotifier: async () => ({ state: 'delivered' as const, reason: 'fixture' }),
+    });
+    f.setStatus('success');
+    const firstAdmission = await maybeAdmitPackReviewBodyAmendment(request(B), options);
+    expect(firstAdmission).toMatchObject({ amendmentAdmission: true });
+    expect(f.getStatus()).toBe('pending');
+    expect(await maybeAdmitPackReviewBodyAmendment(request(editedB), options)).toBeNull();
+    const first = await start(editedB, 29160051);
+    expect(first, JSON.stringify(first)).toMatchObject({ ok: true, created: true });
+    const firstRun = getPackReviewRun(String(first.runId), f);
+    expect(firstRun?.boundIssueSnapshotDigest).toBe(computeBoundIssueSnapshotHash(editedB));
+    expect(firstRun?.reviewCycleId).toBe(firstAdmission?.cycleId);
+    expect(f.getStatus()).toBe('success');
+    const secondAdmission = await maybeAdmitPackReviewBodyAmendment(request(A), options);
+    expect(secondAdmission).toMatchObject({ amendmentAdmission: true });
+    expect(secondAdmission?.cycleId).not.toBe(firstAdmission?.cycleId);
+    expect(secondAdmission?.cycleId).not.toBe(f.authority.cycle!.cycleId);
+    expect(f.getStatus()).toBe('pending');
+    expect(await maybeAdmitPackReviewBodyAmendment(request(A), options)).toBeNull();
+    const second = await start(A, 29160052);
+    expect(second, JSON.stringify(second)).toMatchObject({ ok: true, created: true });
+    const secondRun = getPackReviewRun(String(second.runId), f);
+    expect(secondRun?.reviewCycleId).toBe(secondAdmission?.cycleId);
+    expect(secondRun?.boundIssueSnapshotDigest).toBe(computeBoundIssueSnapshotHash(A));
+    expect(second.runId).not.toBe(first.runId);
+    expect(await maybeAdmitPackReviewBodyAmendment(request(A), options)).toBeNull();
+    expect(listPackReviewRuns(f)).toHaveLength(3);
+    expect(readPackReviewAuthority(f.prNumber, f)?.cycle?.consumedRoundOrdinals).toEqual([1]);
+  });
+
+  it('Issue #2916: PR-led initial store failure records an unconfirmed measurement without invoking review', async () => {
+    const f = fixture('codex');
+    const blockedStore = join(f.storeRoot, 'not-a-directory');
+    writeFileSync(blockedStore, 'synthetic obstruction');
+    const writer = vi.fn(async () => { throw new Error('must not write status'); });
+    const outcome = await startPackReview({
+      ...f.request(originalBody), headSha: f.reviewed, fixtureCurrentPrHeadSha: f.reviewed,
+      immediate: undefined, storeRoot: blockedStore, surface: 'pack-gpt-review',
+      fixtureRequiredStatusWriter: writer,
+    });
+    expect(outcome).toMatchObject({ ok: false, created: false,
+      reason: 'final_cap_run_store_access_failed', prNumber: f.prNumber, headSha: f.reviewed,
+      refusalMeasurement: { state: 'unrecorded', measurementFailure: 'store_access_or_write_failed',
+        reason: 'final_cap_run_store_access_failed', prNumber: f.prNumber, headSha: f.reviewed },
+    });
+    expect(writer).not.toHaveBeenCalled();
+    expect(JSON.stringify(outcome)).not.toContain(blockedStore);
+    expect(listPackReviewRuns(f)).toHaveLength(1);
+  });
+
   it('Issue #2743: admitted amendment on A restores pending on descendant B before review start', async () => {
     const B0 = '<!-- source-revision: r01 -->\n```complexity-tier\ntier: T2\n```\n## Acceptance criteria\n- original behavior\n';
     const B1 = B0.replace('original behavior', 'amended behavior');

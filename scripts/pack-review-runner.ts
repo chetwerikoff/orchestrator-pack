@@ -8802,7 +8802,8 @@ export async function reconcileStalePackReviewRuns(
     if (input.staleOnly && !activeStale) continue;
     const unfinishedTerminal = isPackReviewUnfinishedTerminalRun(candidate);
     const pendingJournalDelivery = candidate.reviewRound?.reviewer === 'gpt'
-      && candidate.automaticBudgetDisposition !== 'non_consuming_explicit'
+      && (candidate.automaticBudgetDisposition !== 'non_consuming_explicit'
+        || (candidate.finalCapDelta !== undefined && (input.immediate === true || input.recoverActiveGptSources === true)))
       && Boolean(packReviewJournaledPayload(candidate)) && packReviewDeliveryNeedsResume(candidate);
     const activeGptRecovery = (input.immediate === true || input.recoverActiveGptSources === true)
       && PACK_REVIEW_ACTIVE_STATUSES.has(candidate.status)
@@ -10454,7 +10455,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     fixtureIssueNumber: input.fixtureIssueNumber,
     fixtureRequiredStatusReader: input.fixtureRequiredStatusReader,
     fixtureGptSourceCommentTransport: input.fixtureGptSourceCommentTransport,
-    ...(recoverableGptFixture ? {
+    ...(recoverableGptFixture || existingStateCannotStartReviewer ? {
       fixtureGithubReviewId: input.fixtureGithubReviewId,
       fixtureGithubReviewTransport: input.fixtureGithubReviewTransport,
       fixtureRequiredStatusWriter: input.fixtureRequiredStatusWriter,
@@ -11024,12 +11025,14 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       } catch { /* No public read-back means no reviewer admission. */ }
       if (!verifiedPending) {
         await releaseEarlyClaim('amendment_pending_status_unverified');
-        return { ok: false, created: false, reused: false,
-          reason: 'amendment_pending_status_unverified',
-          nextAction: 'from the pack root run: '
-            + amendedReviewPendingRestoreCommand(target.repoSlug, target.prNumber)
-            + '; then retry the current-head amended review start',
-          prNumber: target.prNumber, headSha: target.headSha, httpStatus: 409 };
+        return { ok: false, created: false, reused: false, httpStatus: 409,
+          ...measureFinalCapRefusal({
+            settled: false, reason: 'amendment_pending_status_unverified',
+            nextAction: 'from the pack root run: '
+              + amendedReviewPendingRestoreCommand(target.repoSlug, target.prNumber)
+              + '; then retry the current-head amended review start',
+            prNumber: target.prNumber, headSha: target.headSha,
+          }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
       }
       const currentRequiredCi = await manualPackReviewRequiredCiGreen({
         startInput: input, targetContext: selectedTarget,
@@ -11039,9 +11042,12 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       });
       if (!currentRequiredCi) {
         await releaseEarlyClaim('required_ci_not_green_for_amendment');
-        return { ok: false, created: false, reused: false,
-          reason: 'required_ci_not_green_for_amendment',
-          prNumber: target.prNumber, headSha: target.headSha, httpStatus: 409 };
+        return { ok: false, created: false, reused: false, httpStatus: 409,
+          ...measureFinalCapRefusal({
+            settled: false, reason: 'required_ci_not_green_for_amendment',
+            nextAction: 'Restore green required CI on the exact live PR head before starting the amended review.',
+            prNumber: target.prNumber, headSha: target.headSha,
+          }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
       }
     }
     const priorTerminalRun = authority.currentHeadSha === target.headSha && authority.terminal?.runId
@@ -11286,11 +11292,12 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       };
       const unresolved = async (detail: string) => {
         await releaseEarlyClaim('status_not_published');
-        return {
-          ok: false, created: false, reused: true,
-          reason: 'status_not_published', detail,
-          nextAction: 'restart PR-led pack review for the live head or rerun scoped reconcile; no extra review round',
-          prNumber: target.prNumber, headSha: target.headSha, cycleId, httpStatus: 409,
+        return { ok: false, created: false, reused: true, httpStatus: 409,
+          ...measureFinalCapRefusal({
+            settled: false, reason: 'status_not_published', detail,
+            nextAction: 'Restore exact-head authority and required CI, then verify the existing journal and required status; no extra review round.',
+            prNumber: target.prNumber, headSha: target.headSha, cycleId,
+          }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber),
         };
       };
       if (!(await verifyStageCompleteHead())) {
@@ -11318,12 +11325,13 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             return unresolved(`${phase}:error_status_unverified`);
           }
           await releaseEarlyClaim('stage_complete_issue_body_unverified');
-          return { ok: false, created: false, reused: true,
-            reason: 'stage_complete_issue_body_unverified',
-            requiredStatusState: 'error', cycleId,
-            prNumber: target.prNumber, headSha: target.headSha,
-            nextAction: 'verify the current closing Issue against its original immutable review binding before any success',
-            httpStatus: 409 };
+          return { ok: false, created: false, reused: true, httpStatus: 409,
+            ...measureFinalCapRefusal({
+              settled: false, reason: 'stage_complete_issue_body_unverified',
+              requiredStatusState: 'error', cycleId,
+              prNumber: target.prNumber, headSha: target.headSha,
+              nextAction: 'verify the current closing Issue behavior criteria and actual scope against the immutable review binding before any success',
+            }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
         } catch (error) {
           return unresolved(`${phase}:non_success_publication_failed:${describeError(error)}`);
         }
@@ -12085,6 +12093,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
               repoRoot: target.sourceRepoRoot, repoSlug: target.repoSlug,
               headSha: target.headSha, request,
             })),
+            input.fixtureIssueBody,
           ),
         ),
         notifyWorker: input.fixtureWorkerNotifier ?? ((request) => sendPackReviewWorkerNotification({
