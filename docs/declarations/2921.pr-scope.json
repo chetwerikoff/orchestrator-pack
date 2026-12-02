@@ -2,7 +2,6 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2921,
   "declared_paths": [
-    "docs/declarations/2921.pr-scope.json",
     "scripts/chatgpt-browser-turn/state-light-page-observation.test.ts",
     "scripts/chatgpt-browser-turn/state-light-turn-base.ts",
     "scripts/chatgpt-browser-turn/ui-adapter.test.ts",
@@ -20,7 +19,6 @@
     "vendor/"
   ],
   "allowed_roots": [
-    "docs/declarations/",
     "scripts/chatgpt-browser-turn/state-light-fresh-conversation.test.ts",
     "scripts/chatgpt-browser-turn/state-light-page-observation.test.ts",
     "scripts/chatgpt-browser-turn/state-light-send-delivery.test.ts",
@@ -33,5 +31,5 @@
     "scripts/lib/execute-issue-manager-boundary.ts",
     "scripts/lib/manager-boundary-result.ts"
   ],
-  "source_revision": "c26b2a7b0c09b0ffb1b38f7039fa37e9eaa322ac"
+  "source_revision": "1b9447a39a4221d4c3be33e8070dc8c2fcf2df3a"
 }
