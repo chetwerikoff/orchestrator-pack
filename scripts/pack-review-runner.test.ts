@@ -2916,21 +2916,29 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
     }).status).toBe('found');
   });
 
-  it('Issue #2659: changed Binding with identical criteria deasserts the old clean green without minting review', async () => {
+  it('Issue #2916: changed Binding with identical criteria retains credentialed clean authority without minting review', async () => {
     const B0 = '<!-- source-revision: r02 -->\n```complexity-tier\ntier: T2\n```\n## Binding\nold\n## Acceptance criteria\n- unchanged\n';
     const B1 = B0.replace('old\n## Acceptance criteria', 'different contract\n## Acceptance criteria');
     const f = fixture('codex', B0, true, undefined, 'clean');
+    updatePackReviewRun(f.run.id, { boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(B0) }, f);
     f.setStatus('success');
     const outcome = await startPackReview({
       ...f.request(B1), headSha: f.reviewed, fixtureCurrentPrHeadSha: f.reviewed,
       immediate: undefined, claimMode: 'preacquired',
+      fixtureGithubReviewTransport: {
+        resolveActorLogin: async () => 'chetwerikoff',
+        listReviews: async () => [{ id: 8000000099, state: 'COMMENTED', userLogin: 'chetwerikoff',
+          commitId: f.reviewed, body: `## Pack review — no findings\nRun: \`${f.run.id}\`\nHead: \`${f.reviewed}\``,
+          submittedAt: '2026-10-19T00:00:00.000Z' }],
+        postReview: async () => { throw new Error('must not send a replacement review'); },
+      },
       fixturePostReviewHeadSha: f.reviewed, fixturePostReviewPrBody: `Closes #${f.issueNumber}`,
     });
     expect(outcome).toMatchObject({
-      ok: false, created: false, reason: 'amendment_unverified_body_mismatch',
+      ok: true, created: false,
     });
-    expect(f.statusWrites).toEqual(['error']);
-    expect(f.getStatus()).toBe('error');
+    expect(f.statusWrites).not.toContain('error');
+    expect(f.getStatus()).toBe('success');
     expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.terminal?.runId)
       .toBe(f.run.id);
     expect(listPackReviewRuns({ projectId: f.projectId, storeRoot: f.storeRoot })).toHaveLength(1);

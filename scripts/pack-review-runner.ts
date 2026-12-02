@@ -11025,8 +11025,6 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
               && (authority.publication?.headSha !== target.headSha
                 || authority.publication?.status !== 'succeeded')) return false;
           const originalDigestMatches = Boolean(bound && bound === authoritative.snapshotDigest);
-          if (!originalDigestMatches && !completedFinalCapVerified
-              && authority.cycle?.settlementKind !== 'same_head_issue_resolution') return false;
           const body = process.env.OPK_VITEST_HARNESS === '1'
             ? input.fixtureIssueBody
             : (await resolveCurrentIssueFields(
@@ -11040,8 +11038,25 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
               && computeBoundIssueSnapshotHash(body) === authoritative.snapshotDigest) return true;
           // A completed #2428 same-head correction accepted B1, not its B0
           // review-preflight body. Reverting to B0 must never use this shortcut.
-          if (authority.cycle?.settlementKind !== 'same_head_issue_resolution'
-              && originalDigestMatches && computeBoundIssueSnapshotHash(body) === bound) return true;
+          if (authority.cycle?.settlementKind !== 'same_head_issue_resolution') {
+            if (originalDigestMatches && computeBoundIssueSnapshotHash(body) === bound) return true;
+            const historicalDigest = original.boundIssueSnapshotDigest ?? original.reviewRound?.boundIssueSnapshotDigest;
+            const snapshot = resolveBoundIssueSnapshot({ projectId, prNumber: target.prNumber,
+              prHeadSha: original.targetSha, issueNumber: target.issueNumber,
+              snapshotDigest: historicalDigest,
+              storeDirOverride: process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR,
+            });
+            if (snapshot.status !== 'found' || !snapshot.snapshotPath
+                || snapshot.metadata?.capturePhase !== 'review-preflight') return false;
+            const historicalBody = readFileSync(snapshot.snapshotPath, 'utf8');
+            return sameReviewBehaviorCriteria(historicalBody, body)
+              && (completedFinalCapVerified || await verifyOriginalGithubSourcesAndReview(original,
+                input, target.repoSlug, target.sourceRepoRoot))
+              && await finalCapLiveScopeAdmits({ ...input, sourceRepoRoot: target.sourceRepoRoot }, {
+                repoSlug: target.repoSlug, prNumber: target.prNumber, issueNumber: target.issueNumber,
+                headSha: target.headSha,
+              }, historicalBody, body);
+          }
           if ((authority.cycle?.settlementKind !== 'same_head_issue_resolution'
                 || authority.terminal.reviewVerdict !== 'findings')) return false;
           // Both exceptional completions are proven by the existing scoped
