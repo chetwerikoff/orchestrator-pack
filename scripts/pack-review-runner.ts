@@ -7714,7 +7714,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       finalCapSettlement: true,
       settled: false,
       reason: 'final_cap_settlement_prior_findings_missing',
-      nextAction: 'rerun or reconcile the final capped review before settling the fix head',
+      nextAction: 'Restore the original capped findings run, its persisted verdict and authenticated delivery in the existing run store; observe that same terminal before continuing. Do not rerun or resend the review.',
     };
   }
 
@@ -8004,13 +8004,13 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             throw new Error('final-cap mismatch non-success not observed');
           }
         } catch (error) {
-          return { prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
+          return { prNumber, headSha: currentHead, finalCapSettlement: true,
             settled: false, reason: 'final_cap_issue_body_non_success_unverified',
             detail: describeError(error), reviewedIssueNumber: issueNumber,
             nextAction: 'repair and read back the exact-head non-success status; do not admit a reviewer or reuse prior green' };
         }
         return {
-          prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
+          prNumber, headSha: currentHead, finalCapSettlement: true,
           settled: false, reason: criteriaEqual ? 'final_cap_live_scope_unverified' : 'final_cap_issue_body_amended',
           reviewedIssueNumber: issueNumber,
           nextAction: criteriaEqual
@@ -8021,7 +8021,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       verifiedFinalIssue = { issueNumber, digest, body: liveIssue.body };
     } catch (error) {
       return {
-        prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
+        prNumber, headSha: currentHead, finalCapSettlement: true,
         settled: false, reason: 'final_cap_review_binding_unverified', detail: describeError(error),
         nextAction: bindingNextAction,
       };
@@ -8540,6 +8540,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     if (target.headSha !== authority.currentHeadSha) {
       return {
         prNumber,
+        headSha: target.headSha,
         finalCapSettlement: true,
         settled: false,
         reason: 'final_cap_settlement_head_changed',

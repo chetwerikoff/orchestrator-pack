@@ -4864,6 +4864,45 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
   });
 
+  it('Issue #2916: missing original findings refusal is measured on the live head and restoration reaches order C', async () => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+    const originalPath = join(f.options.storeRoot, 'runs', f.run.id + '.json');
+    const saved = readFileSync(originalPath);
+    rmSync(originalPath);
+    try {
+      const refused = await reconcileStalePackReviewRuns(f.input);
+      expect(refused.results, JSON.stringify(refused)).toContainEqual(expect.objectContaining({
+        prNumber, headSha: f.g.h3, settled: false,
+        reason: 'final_cap_settlement_prior_findings_missing',
+        refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
+        nextAction: expect.stringContaining('Restore the original capped findings run'),
+      }));
+      const reopened = listPackReviewFinalCapRefusals(f.options);
+      expect(reopened).toHaveLength(1);
+      expect(reopened[0]).toMatchObject({
+        projectId: f.options.projectId, canonicalRepository: repository, prNumber, headSha: f.g.h3,
+        reason: 'final_cap_settlement_prior_findings_missing',
+      });
+      expect(f.claim).not.toHaveBeenCalled();
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+    } finally {
+      // Execute the returned restoration action with the original immutable
+      // bytes, not a new run or a replacement reviewer.
+      writeFileSync(originalPath, saved);
+    }
+    const resumed = await reconcileStalePackReviewRuns(f.input);
+    expect(resumed.results, JSON.stringify(resumed)).toContainEqual(expect.objectContaining({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    }));
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+    expect(listPackReviewFinalCapRefusals(f.options)).toHaveLength(1);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(f.claim).not.toHaveBeenCalled();
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+  });
+
   it('Issue #2916: later non-equivalent head after a clean delta goes to order C without a new claim', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
     const runsBefore = listPackReviewRuns(f.options).length;
