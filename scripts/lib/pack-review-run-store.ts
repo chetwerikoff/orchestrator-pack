@@ -2063,6 +2063,117 @@ function writeRecordUnlocked(storeRoot: string, record: PackReviewRunRecord, cre
   }
 }
 
+/** A refusal is an occurrence, not a reviewer run or a verdict. Its suffix
+ * keeps older v1 run readers and existing round accounting unchanged. */
+export interface PackReviewFinalCapRefusal {
+  schema: 'pack-review-final-cap-refusal/v1';
+  id: string;
+  projectId: string;
+  canonicalRepository: string;
+  prNumber: number;
+  headSha?: string;
+  reason: string;
+  recordedAtUtc: string;
+}
+
+type FinalCapRefusalIdentity = Pick<PackReviewFinalCapRefusal,
+  'projectId' | 'canonicalRepository' | 'prNumber' | 'headSha' | 'reason'>;
+
+export type PackReviewFinalCapRefusalMeasurement =
+  | { state: 'recorded'; occurrence: PackReviewFinalCapRefusal }
+  | (FinalCapRefusalIdentity & {
+      state: 'unrecorded' | 'unconfirmed';
+      measurementFailure: 'store_access_or_write_failed' | 'store_readback_failed';
+      nextAction: string;
+    });
+
+function finalCapRefusalPath(storeRoot: string, id: string): string {
+  if (!/^refusal-[a-f0-9-]{36}$/.test(id)) throw new Error('invalid final-cap refusal id');
+  return join(recordsDir(storeRoot), id + '.refusal');
+}
+
+function refusalIdentity(input: FinalCapRefusalIdentity): FinalCapRefusalIdentity {
+  if (!/^[a-z][a-z0-9_]*$/.test(input.reason)) throw new Error('invalid final-cap refusal reason code');
+  return {
+    projectId: normalizePackReviewProjectId(input.projectId),
+    canonicalRepository: normalizePackReviewCanonicalRepository(input.canonicalRepository),
+    prNumber: requiredPositiveInteger(input.prNumber, 'prNumber'),
+    ...(input.headSha === undefined ? {} : { headSha: normalizePackReviewHeadSha(input.headSha) }),
+    reason: input.reason,
+  };
+}
+
+function readFinalCapRefusal(storeRoot: string, id: string): PackReviewFinalCapRefusal {
+  const value = asObject(JSON.parse(readFileSync(finalCapRefusalPath(storeRoot, id), 'utf8')));
+  if (value.schema !== 'pack-review-final-cap-refusal/v1' || value.id !== id
+      || typeof value.projectId !== 'string' || typeof value.canonicalRepository !== 'string'
+      || typeof value.prNumber !== 'number' || typeof value.reason !== 'string'
+      || (value.headSha !== undefined && typeof value.headSha !== 'string')
+      || typeof value.recordedAtUtc !== 'string' || !Number.isFinite(Date.parse(value.recordedAtUtc))) {
+    throw new Error('invalid final-cap refusal occurrence');
+  }
+  return {
+    schema: 'pack-review-final-cap-refusal/v1', id,
+    ...refusalIdentity({
+      projectId: value.projectId, canonicalRepository: value.canonicalRepository,
+      prNumber: value.prNumber, reason: value.reason,
+      ...(typeof value.headSha === 'string' ? { headSha: value.headSha } : {}),
+    }),
+    recordedAtUtc: value.recordedAtUtc,
+  };
+}
+
+/** Read occurrences through the existing run-store lock, separately from
+ * listPackReviewRuns so that no refusal can charge review accounting. */
+export function listPackReviewFinalCapRefusals(options: PackReviewStoreOptions = {}): PackReviewFinalCapRefusal[] {
+  const storeRoot = resolvePackReviewRunStoreRoot(options);
+  return withStoreLock(storeRoot, () => readdirSync(recordsDir(storeRoot))
+    .filter((name) => /^refusal-[a-f0-9-]{36}\.refusal$/.test(name))
+    .map((name) => readFinalCapRefusal(storeRoot, basename(name, '.refusal')))
+    .filter((record) => !options.projectId || record.projectId === normalizePackReviewProjectId(options.projectId))
+    .sort((left, right) => left.recordedAtUtc.localeCompare(right.recordedAtUtc) || left.id.localeCompare(right.id)));
+}
+
+/** Best-effort measurement only: no retry of an uncertain write and no raw
+ * exception text. Read the occurrence back in a new locked store access. */
+export function recordPackReviewFinalCapRefusal(
+  input: FinalCapRefusalIdentity & PackReviewStoreOptions,
+): PackReviewFinalCapRefusalMeasurement {
+  const identity = refusalIdentity(input);
+  const storeRoot = resolvePackReviewRunStoreRoot(input);
+  const occurrence: PackReviewFinalCapRefusal = {
+    schema: 'pack-review-final-cap-refusal/v1', id: 'refusal-' + randomUUID(),
+    ...identity, recordedAtUtc: (input.now ?? new Date()).toISOString(),
+  };
+  let publicationAttempted = false;
+  let writeCompleted = false;
+  try {
+    withStoreLock(storeRoot, () => {
+      const path = finalCapRefusalPath(storeRoot, occurrence.id);
+      if (existsSync(path)) throw new Error('final-cap refusal occurrence already exists');
+      const temp = join(recordsDir(storeRoot), '.' + randomUUID() + '.tmp');
+      try {
+        writeFileSync(temp, JSON.stringify(occurrence) + '\n', { encoding: 'utf8', flag: 'wx' });
+        publicationAttempted = true;
+        renameRecordWithRetry(temp, path);
+      } finally {
+        rmSync(temp, { force: true });
+      }
+    });
+    writeCompleted = true;
+    const observed = withStoreLock(storeRoot, () => readFinalCapRefusal(storeRoot, occurrence.id));
+    if (!isDeepStrictEqual(observed, occurrence)) throw new Error('final-cap refusal readback mismatch');
+    return { state: 'recorded', occurrence: observed };
+  } catch {
+    return {
+      ...identity,
+      state: publicationAttempted ? 'unconfirmed' : 'unrecorded',
+      measurementFailure: writeCompleted ? 'store_readback_failed' : 'store_access_or_write_failed',
+      nextAction: 'Restore access to and writability of the existing pack-review run store, then observe/reconcile existing authority before continuation; do not resend a review.',
+    };
+  }
+}
+
 export function listPackReviewRuns(options: PackReviewStoreOptions = {}): PackReviewRunRecord[] {
   const storeRoot = resolvePackReviewRunStoreRoot(options);
   const now = options.now ?? new Date();

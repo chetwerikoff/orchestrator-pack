@@ -62,6 +62,8 @@ import {
   getPackReviewRun,
   isPackReviewRunStale,
   listPackReviewRuns,
+  listPackReviewFinalCapRefusals,
+  recordPackReviewFinalCapRefusal,
   packReviewRunStaleMinutes,
   resolvePackReviewRequiredRunOrder,
   resolvePackReviewRunStoreRoot,
@@ -9712,5 +9714,59 @@ describe('Issue #2906 lost GPT source slot reconcile route', () => {
     const row = result.results.find((entry) => entry.runId === f.runId);
     expect(row, JSON.stringify(result)).toMatchObject({ recovered: true });
     expect(String(row?.nextAction ?? '')).not.toContain('pack-gpt-review');
+  });
+});
+
+describe('Issue #2916 final-cap refusal occurrences', () => {
+  it('retains repeated and distinct pre-head/head-bound refusals without creating reviewer runs', () => {
+    const storeRoot = mkdtempSync(join(tmpdir(), 'pack-final-cap-refusal-'));
+    try {
+      const identity = { storeRoot, projectId: 'synthetic-project',
+        canonicalRepository: 'synthetic-owner/synthetic-repo', prNumber: 2916 };
+      const first = recordPackReviewFinalCapRefusal({ ...identity, reason: 'final_cap_live_issue_invalid' });
+      const second = recordPackReviewFinalCapRefusal({ ...identity, reason: 'final_cap_live_issue_invalid' });
+      const third = recordPackReviewFinalCapRefusal({ ...identity, headSha: 'a'.repeat(40),
+        reason: 'final_cap_delta_head_drift_before_review' });
+      expect(first.state).toBe('recorded');
+      expect(second.state).toBe('recorded');
+      expect(third.state).toBe('recorded');
+      const reopened = listPackReviewFinalCapRefusals({ storeRoot, projectId: identity.projectId });
+      expect(reopened).toHaveLength(3);
+      expect(new Set(reopened.map((row) => row.id)).size).toBe(3);
+      expect(reopened.every((row) => row.prNumber === identity.prNumber
+        && row.canonicalRepository === identity.canonicalRepository)).toBe(true);
+      expect(reopened.filter((row) => row.reason === 'final_cap_live_issue_invalid')).toHaveLength(2);
+      expect(reopened.filter((row) => row.reason === 'final_cap_live_issue_invalid')
+        .every((row) => row.headSha === undefined)).toBe(true);
+      expect(reopened.find((row) => row.reason === 'final_cap_delta_head_drift_before_review')?.headSha)
+        .toBe('a'.repeat(40));
+      expect(listPackReviewRuns({ storeRoot })).toEqual([]);
+    } finally {
+      rmSync(storeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('returns original identity and stable reason on actual inaccessible store without claiming persistence', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pack-final-cap-refusal-failure-'));
+    try {
+      const storeRoot = join(root, 'not-a-directory');
+      writeFileSync(storeRoot, 'synthetic obstruction');
+      const result = recordPackReviewFinalCapRefusal({
+        storeRoot, projectId: 'synthetic-project', canonicalRepository: 'synthetic-owner/synthetic-repo',
+        prNumber: 2916, reason: 'final_cap_delta_run_admission_failed',
+      });
+      expect(result).toMatchObject({
+        state: 'unrecorded', measurementFailure: 'store_access_or_write_failed',
+        projectId: 'synthetic-project', canonicalRepository: 'synthetic-owner/synthetic-repo',
+        prNumber: 2916, reason: 'final_cap_delta_run_admission_failed',
+      });
+      expect(result).not.toHaveProperty('occurrence');
+      expect(result).not.toHaveProperty('headSha');
+      expect(JSON.stringify(result)).not.toContain(storeRoot);
+      expect(readFileSync(storeRoot, 'utf8')).toBe('synthetic obstruction');
+      if (result.state !== 'recorded') expect(result.nextAction).toContain('existing pack-review run store');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

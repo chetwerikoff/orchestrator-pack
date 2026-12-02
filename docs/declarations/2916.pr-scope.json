@@ -1,0 +1,46 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2916,
+  "declared_paths": [
+    ".cursor/skills/execute-issue-with-gpt/SKILL.md",
+    "docs/chat-executor-rules.md",
+    "docs/chatgpt-task-execution-runbook.md",
+    "docs/orchestration-runbook.md",
+    "scripts/lib/pack-review-run-store.ts",
+    "scripts/pack-gpt-review.ts",
+    "scripts/pack-review-no-review-reconcile.test.ts",
+    "scripts/pack-review-no-review-reconcile.ts",
+    "scripts/pack-review-runner-gpt.test.ts",
+    "scripts/pack-review-runner-issue-1591.test.ts",
+    "scripts/pack-review-runner.test.ts",
+    "scripts/pack-review-runner.ts",
+    "scripts/pack-review-state.test.ts",
+    "scripts/pack-review-state.ts"
+  ],
+  "denylist": [
+    "credentials/",
+    "packages/core/",
+    "plugins/",
+    "scripts/chatgpt-browser-turn/",
+    "scripts/fleet/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    ".cursor/skills/execute-issue-with-gpt/SKILL.md",
+    "docs/chat-executor-rules.md",
+    "docs/chatgpt-task-execution-runbook.md",
+    "docs/orchestration-runbook.md",
+    "scripts/lib/pack-review-run-store.ts",
+    "scripts/pack-gpt-review.ts",
+    "scripts/pack-review-no-review-reconcile.test.ts",
+    "scripts/pack-review-no-review-reconcile.ts",
+    "scripts/pack-review-runner-gpt.test.ts",
+    "scripts/pack-review-runner-issue-1591.test.ts",
+    "scripts/pack-review-runner.test.ts",
+    "scripts/pack-review-runner.ts",
+    "scripts/pack-review-state.test.ts",
+    "scripts/pack-review-state.ts"
+  ],
+  "source_revision": "f233724c6c544e35a2bc8aebab0e6516bd2e6204"
+}
