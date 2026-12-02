@@ -2,7 +2,7 @@
 import '../toolchain/native-entrypoint-preflight.ts';
 import { createHash } from 'node:crypto';
 import { runProcessSync } from '../kernel/subprocess.ts';
-import { existsSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,6 +82,8 @@ export interface FleetWakeConfig {
   readonly defaultBranch?: string;
   readonly requiredCi?: readonly string[];
   readonly architectHandle?: string;
+  /** Explicit operator-designated existing shared defect log; never a per-project fallback. */
+  readonly defectLogPath?: string;
   readonly busyRe: RegExp;
   readonly intervalSeconds: number;
   readonly chatCdpUrl?: string;
@@ -96,7 +98,7 @@ const PANE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
  * Coordinator-only incident and exact Browser-GPT envelope marks: a possibly effectful attempt
  * is unknown forever, never retyped by elapsed time. Direct unit Wakes keep their own retry.
  */
-const STICKY_ATTEMPT_PREFIXES = ['terminal-path:', 'gone-issue:', 'park-uncertain:'] as const;
+const STICKY_ATTEMPT_PREFIXES = ['terminal-path:', 'gone-issue:', 'park-uncertain:', 'missing-project-key:'] as const;
 
 export interface FleetWakeStateStore extends FleetPollingStore {
   readLastSentSignature(): string | null;
@@ -674,6 +676,7 @@ export interface TerminalEnvelopeEvent {
   readonly runIdentity?: string;
   readonly attemptIdentity?: string;
   readonly handoffReceiptPath?: string;
+  readonly terminalAt?: string;
   readonly lifecycleOutcome?: 'incident' | 'success';
   readonly turnResultState?: string;
   /** Separate native turn_result_cause; do not forward raw human text to a pane. */
@@ -734,6 +737,7 @@ export function listTerminalEnvelopes(
           ...(typeof envelope.run_identity === 'string' ? { runIdentity: envelope.run_identity } : {}),
           ...(typeof envelope.attempt_identity === 'string' ? { attemptIdentity: envelope.attempt_identity } : {}),
           ...(typeof envelope.handoff_receipt_path === 'string' ? { handoffReceiptPath: envelope.handoff_receipt_path } : {}),
+          ...(typeof envelope.terminal_at === 'string' ? { terminalAt: envelope.terminal_at } : {}),
           ...(envelope.lifecycle_outcome === 'incident' || envelope.lifecycle_outcome === 'success'
             ? { lifecycleOutcome: envelope.lifecycle_outcome } : {}),
           ...(typeof envelope.turn_result_state === 'string' ? { turnResultState: envelope.turn_result_state } : {}),
@@ -1968,16 +1972,14 @@ function failureTerminalEnvelope(event: TerminalEnvelopeEvent): boolean {
     || (event.turnResultState !== undefined && event.turnResultState !== 'ok');
 }
 
-function nativeReceiptLaunchingOwner(
+/** Join the original receipt to exactly one current selected-project assignment, before any native pane check. */
+function receiptAssignment(
   event: TerminalEnvelopeEvent,
   options: FleetAlarmTickOptions,
-  observations: readonly FleetPaneObservation[],
-  terminals: readonly FleetTerminal[],
-  executor: OrcaExecutor,
   assignments: readonly WorkerAssignmentRecord[] | null,
-  requireFailure = true,
+  requireFailure: boolean,
   failedLink?: (link: string) => void,
-): { readonly pane: FleetPaneObservation; readonly invocationId: string } | undefined {
+) {
   const unbound = (link: string): undefined => { failedLink?.(link); return undefined; };
   const repository = namedRepository(options.config);
   if (!repository || (requireFailure && !failureTerminalEnvelope(event)) || !assignments
@@ -2005,6 +2007,25 @@ function nativeReceiptLaunchingOwner(
   if (candidates.length !== 1) {
     return unbound(`Task/Dispatch assignment (${candidates.length} current manager rows match the receipt)`);
   }
+  return { receipt, assignment: candidates[0]! };
+}
+
+function nativeReceiptLaunchingOwner(
+  event: TerminalEnvelopeEvent,
+  options: FleetAlarmTickOptions,
+  observations: readonly FleetPaneObservation[],
+  terminals: readonly FleetTerminal[],
+  executor: OrcaExecutor,
+  assignments: readonly WorkerAssignmentRecord[] | null,
+  requireFailure = true,
+  failedLink?: (link: string) => void,
+): { readonly pane: FleetPaneObservation; readonly invocationId: string } | undefined {
+  const unbound = (link: string): undefined => { failedLink?.(link); return undefined; };
+  const joined = receiptAssignment(event, options, assignments, requireFailure, failedLink);
+  if (!joined) return undefined;
+  const { receipt } = joined;
+  // The receiptAssignment join proves these optional receipt fields before returning.
+  if (!receipt.owner_dispatch_id || !receipt.owner_task_id || !receipt.invocation_id) return undefined;
   const witness = orcaReceipt(executor, ['orchestration', 'worker-show', '--dispatch', receipt.owner_dispatch_id, '--full', '--json']);
   const dispatch = witness?.dispatch as { id?: unknown; taskId?: unknown; status?: unknown } | undefined;
   const native = witness?.terminal as {
@@ -2034,6 +2055,57 @@ function nativeReceiptLaunchingOwner(
     : unbound('park state (launching pane is not observed PARKED or STOPPED this tick)');
 }
 
+/** The producer's exact attempt/receipt identity, independent of the scanned filename. */
+function terminalEnvelopeIdentity(event: TerminalEnvelopeEvent): string | undefined {
+  if (!event.runIdentity || !event.attemptIdentity || !event.handoffReceiptPath) return undefined;
+  return createHash('sha256').update(JSON.stringify([
+    event.runIdentity, event.attemptIdentity, event.handoffReceiptPath, event.observedInvocationId ?? null,
+  ])).digest('hex');
+}
+
+/** Both producers emit UTC ISO timestamps. Reject malformed and normalized-overflow dates. */
+function exactUtcMillis(value: string | undefined): number | undefined {
+  if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u.test(value)) return undefined;
+  const millis = Date.parse(value);
+  if (!Number.isFinite(millis)) return undefined;
+  const normalized = value.includes('.') ? value : value.replace(/Z$/u, '.000Z');
+  return new Date(millis).toISOString() === normalized ? millis : undefined;
+}
+
+/** Retire positively aged envelopes before any of the three tick consumers can use them. */
+function excludeAgedTerminalEnvelopes(
+  events: readonly TerminalEnvelopeEvent[],
+  options: FleetAlarmTickOptions,
+  store: FleetWakeStateStore,
+  log: (line: string) => void,
+): TerminalEnvelopeEvent[] {
+  let assignments: readonly WorkerAssignmentRecord[] | null | undefined;
+  return events.filter((event) => {
+    const identity = terminalEnvelopeIdentity(event);
+    if (!identity) return true;
+    const key = 'terminal-aged:' + identity;
+    if (store.hasParkedWakeEvent(key)) return false;
+    const terminalAt = exactUtcMillis(event.terminalAt);
+    if (terminalAt === undefined) return true;
+    if (assignments === undefined) {
+      try {
+        assignments = (options.readCurrentAssignments
+          ?? (() => listCurrentWorkerAssignmentRecords(resolveWorkerAssignmentStorePath(options.config.projectId))))();
+      } catch { assignments = null; }
+    }
+    let joined;
+    try { joined = receiptAssignment(event, options, assignments, false); }
+    catch { return true; }
+    const createdAt = exactUtcMillis(joined?.assignment.createdAtUtc);
+    if (createdAt === undefined || terminalAt >= createdAt) return true;
+    try {
+      store.markParkedWakeEvent(key);
+      log('aged terminal envelope settled: ' + identity);
+    } catch { log('aged terminal envelope settlement mark unwritable: ' + identity); }
+    return false;
+  });
+}
+
 /** A non-ok envelope with its original receipt wakes its exact live launcher directly. */
 async function wakeOriginalTerminalFailures(
   options: FleetAlarmTickOptions,
@@ -2060,8 +2132,9 @@ async function wakeOriginalTerminalFailures(
       // A published receipt-bound fact with no bindable current owner has no supported
       // coordinator route: one log line, never a guessed pane or coordinator Wake.
       if (assignments && event.runIdentity && event.attemptIdentity && event.handoffReceiptPath) {
-        const unowned = `terminal-unowned:${event.path}`;
-        if (!store.hasParkedWakeEvent(unowned)) {
+        const unowned = 'terminal-unowned-identity:' + terminalEnvelopeIdentity(event);
+        // Preserve the pre-existing path marks without making them an age or delivery verdict.
+        if (!store.hasParkedWakeEvent(unowned) && !store.hasParkedWakeEvent(`terminal-unowned:${event.path}`)) {
           try { store.markParkedWakeEvent(unowned); }
           catch { continue; }
           log(`no bindable owner for terminal envelope ${event.path}: failed link=${failedLink}; re-check it with the original caller`);
@@ -2232,6 +2305,109 @@ function coordinatorRefusalReason(config: FleetWakeConfig): string | undefined {
   return selection.handle ? undefined : 'selected project file has no ORCH_HANDLE';
 }
 
+type MissingProjectKey = 'OPK_RUN_ID' | 'ORCH_HANDLE';
+
+function missingProjectKey(selection: ReturnType<typeof readSelectedProjectFile>): MissingProjectKey | undefined {
+  if (!selection.ok) return selection.reason === 'selected project file has no OPK_RUN_ID' ? 'OPK_RUN_ID' : undefined;
+  return selection.handle ? undefined : 'ORCH_HANDLE';
+}
+
+function coordinatorDefectReason(config: FleetWakeConfig): string {
+  const key = config.coordinatorPinFile
+    ? missingProjectKey(readSelectedProjectFile(config.coordinatorPinFile)) : undefined;
+  return key === 'OPK_RUN_ID' ? 'missing_opk_run_id'
+    : key === 'ORCH_HANDLE' ? 'missing_orch_handle' : 'coordinator_unavailable';
+}
+
+/** Append only to an explicitly designated, existing shared file; retained entries are the daily authority. */
+function recordFleetDefect(
+  options: FleetAlarmTickOptions, log: (line: string) => void, reason: string, context: string,
+): void {
+  const normalized = /^[a-z][a-z0-9_]{0,79}$/u.test(reason) ? reason : 'unverified_delivery';
+  const path = options.config.defectLogPath;
+  if (!path || !isAbsolute(path)) {
+    log('shared defect log unavailable: designate existing shared destination; reason=' + normalized);
+    return;
+  }
+  try {
+    const at = new Date((options.now ?? Date.now)()).toISOString();
+    const day = at.slice(0, 10);
+    const contents = readFileSync(path, 'utf8');
+    const marker = ' fleet-wake defect reason=' + normalized + ' ';
+    if (contents.split(/\r?\n/u).some((line) => line.startsWith(day + 'T') && line.includes(marker))) return;
+    const project = /^[a-zA-Z0-9_.-]+$/u.test(options.config.projectId) ? options.config.projectId : '[redacted]';
+    const route = /^[a-zA-Z0-9_.-]+$/u.test(context) ? context : 'fleet_wake';
+    // Do not create or truncate a substitute file, even if the existing sink vanishes after the read.
+    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND);
+    try {
+      appendFileSync(fd, (contents && !contents.endsWith('\n') ? '\n' : '')
+        + at + marker + 'project=' + project + ' context=' + route + '\n', 'utf8');
+    } finally { closeSync(fd); }
+  } catch {
+    log('shared defect log append unverified; reason=' + normalized + '; check existing destination');
+  }
+}
+
+/** The architect advisory never grants coordinator authority or participates in ordinary worker routing. */
+function adviseMissingProjectKey(
+  options: FleetAlarmTickOptions, terminals: readonly FleetTerminal[],
+  executor: OrcaExecutor, store: FleetWakeStateStore, log: (line: string) => void,
+): void {
+  const { config } = options;
+  const file = config.coordinatorPinFile;
+  if (!file) return;
+  const selection = readSelectedProjectFile(file);
+  const missing = missingProjectKey(selection);
+  const keyFor = (key: MissingProjectKey) => 'missing-project-key:' + key;
+  try {
+    // The reader short-circuits on invalid Run; only positively corrected keys rearm.
+    if (selection.ok) {
+      if (store.readParkedWakeEventStatus(keyFor('OPK_RUN_ID'))) store.clearParkedWakeEvent?.(keyFor('OPK_RUN_ID'));
+      if (selection.handle && store.readParkedWakeEventStatus(keyFor('ORCH_HANDLE'))) store.clearParkedWakeEvent?.(keyFor('ORCH_HANDLE'));
+    }
+    if (!missing || store.hasParkedWakeEvent(keyFor(missing))) return;
+    // Consume this episode before any possible send, including an ambiguous receipt.
+    store.markParkedWakeEvent(keyFor(missing), 'attempted_unverified');
+  } catch {
+    if (missing) recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
+    return;
+  }
+  const message = 'Fleet configuration defect: selected project file has no ' + missing
+    + '; set the correct ' + missing + ' in the selected project file and verify the Run/coordinator pin.';
+  log(message);
+  const architectIn = (census: readonly FleetTerminal[]): FleetTerminal | undefined => {
+    if (!config.architectHandle) return undefined;
+    const matches = census.filter((row) => row.handle === config.architectHandle);
+    if (matches.length !== 1) return undefined;
+    const pane = matches[0]!;
+    if (!pane.incarnationId || !pane.worktreePath || !isAbsolute(pane.worktreePath)
+      || pane.status?.toLowerCase() === 'exited') return undefined;
+    config.workspaceRe.lastIndex = 0;
+    return samePath(pane.worktreePath, config.primary)
+      || config.workspaceRe.test(pane.worktreePath.replaceAll('\\', '/')) ? pane : undefined;
+  };
+  const architect = architectIn(terminals);
+  let safe = false;
+  try {
+    const fresh = listFleetTerminals(executor);
+    const current = architectIn(fresh);
+    safe = Boolean(architect && current && terminalsIdentity(architect) === terminalsIdentity(current)
+      && freshSendSafePane(architect, fresh, options, executor));
+  } catch { /* No positive native witness. */ }
+  if (missingProjectKey(readSelectedProjectFile(file)) !== missing) return;
+  if (!architect || !safe) {
+    recordFleetDefect(options, log, 'architect_advisory_unavailable', missing);
+    return;
+  }
+  const receipt = sendCoordinatorReceipt(executor, architect, message);
+  if (receipt.status !== 'turn_started') {
+    recordFleetDefect(options, log, receipt.reason, missing);
+    return;
+  }
+  try { store.markParkedWakeEvent(keyFor(missing), 'sent'); }
+  catch { log('architect configuration advisory delivered but final mark unverified'); }
+}
+
 async function alarmParkUncertainty(
   reason: string,
   pane: FleetPaneObservation,
@@ -2249,13 +2425,6 @@ async function alarmParkUncertainty(
   let coordinator: FleetTerminal | undefined;
   try { coordinator = resolveCoordinatorPane(listFleetTerminals(executor), options.config, executor); }
   catch { /* Unknown coordinator is non-delivery. */ }
-  if (!coordinator || coordinator.status?.toLowerCase() === 'exited') {
-    const refusal = coordinator ? undefined : coordinatorRefusalReason(options.config);
-    log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason
-      + (refusal ? ' coordinator-refusal=' + JSON.stringify(refusal) : '')
-      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(pane.wait ?? excerpt)) : ''));
-    return;
-  }
   const legacyDigest = createHash('sha256').update(JSON.stringify([
     pane.handle, pane.incarnationId, pane.wait, epoch?.started ?? epoch?.since,
     reason, excerpt,
@@ -2271,6 +2440,15 @@ async function alarmParkUncertainty(
   // Recognizable legacy marks carried a recipient suffix; they keep suppressing regardless of old coordinator.
   if (store.hasParkedWakeEventPrefix?.(key + ':')
     || store.hasParkedWakeEventPrefix?.('park-uncertain:' + pane.handle + ':' + legacyDigest + ':')) return;
+  if (store.hasParkedWakeEvent(key)) return;
+  if (!coordinator || coordinator.status?.toLowerCase() === 'exited') {
+    const refusal = coordinator ? undefined : coordinatorRefusalReason(options.config);
+    log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason
+      + (refusal ? ' coordinator-refusal=' + JSON.stringify(refusal) : '')
+      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(pane.wait ?? excerpt)) : ''));
+    recordFleetDefect(options, log, coordinatorDefectReason(options.config), 'park_uncertainty');
+    return;
+  }
   const message = 'UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + pane.handle
     + ' ' + reason + ' — ' + safeParkExcerpt(excerpt);
   await sendMarkedUnitMessage(store, key, coordinator, message, executor, sleepMs, log, counts,
@@ -2283,6 +2461,7 @@ interface PaneWakeCounts {
   confirmed: number;
   /** Only this tick: exact producer fact already attempted for a pane. */
   attemptedProducerFacts: Set<string>;
+  defect?: (reason: string, context: string) => void;
 }
 
 /**
@@ -2318,6 +2497,7 @@ async function sendMarkedUnitMessage(
   // Keep the event eligible after transient failures or observed drift.
   if (stillSelected && !stillSelected()) {
     log('unit wake selected owner changed; send withheld: ' + key);
+    counts?.defect?.('wake_owner_recheck_refused', 'unit_wake');
     return false;
   }
   // Durable reservation must precede both text and Enter effects. A failed
@@ -2336,6 +2516,7 @@ async function sendMarkedUnitMessage(
     catch {
       clearCreated();
       log('unit wake pre-effect mark unwritable; send withheld: ' + key);
+      counts?.defect?.('wake_mark_unwritable', 'unit_wake');
       return false;
     }
   }
@@ -2349,6 +2530,7 @@ async function sendMarkedUnitMessage(
   if (receipt.status === 'unverified') {
     log('unit wake delivery unverified: ' + key + ' reason=' + receipt.reason
       + '; retry after 5 min if the exact pane and park remain selected');
+    counts?.defect?.(receipt.reason, 'unit_wake');
     return false;
   }
   try { for (const mark of allMarks) store.markParkedWakeEvent(mark, 'sent'); }
@@ -2690,11 +2872,13 @@ async function alarmGoneIssueOwners(
   log: (line: string) => void,
   counts: PaneWakeCounts,
 ): Promise<void> {
-  if (!coordinator) return;
   const repository = namedRepository(options.config);
   if (!repository) return;
-  const assignments = (options.readCurrentAssignments
-    ?? (() => listCurrentWorkerAssignmentRecords(resolveWorkerAssignmentStorePath(options.config.projectId))))();
+  let assignments: readonly WorkerAssignmentRecord[] | null;
+  try {
+    assignments = (options.readCurrentAssignments
+      ?? (() => listCurrentWorkerAssignmentRecords(resolveWorkerAssignmentStorePath(options.config.projectId))))();
+  } catch { return; }
   if (!assignments) return;
   for (const assignment of assignments) {
     if (assignment.projectId !== options.config.projectId || assignment.repository !== repository
@@ -2742,6 +2926,11 @@ async function alarmGoneIssueOwners(
       || (workerWorktree && resourceWorktree && workerWorktree !== resourceWorktree)
       || (priorHandle && terminals.some((row) => row.handle === priorHandle && row.status?.toLowerCase() !== 'exited'))) continue;
     const key = `gone-issue:${assignment.issueNumber}:${assignment.assignmentId}:${assignment.generation}:${assignment.bindingKey}`;
+    if (!coordinator) {
+      if (!store.hasParkedWakeEvent(key)) recordFleetDefect(options, log,
+        coordinatorDefectReason(options.config), 'gone_issue_owner');
+      continue;
+    }
     // Join one open unmerged PR by its unique closing Issue and current head; a failed required
     // check on that head is evidence for the same gone Dispatch, never a second route or key.
     let redCi: { readonly pull: number; readonly head: string; readonly check: string } | undefined;
@@ -2832,9 +3021,10 @@ async function wakePanesOnEvents(
   }
   store.rearmParkedWakeEvents(observedParkedKeys);
   for (const { pane, parked, key } of parkedEpisodes) {
-    if (coordinator && !store.hasParkedWakeEvent(key)) {
+    if (store.hasParkedWakeEvent(key)) continue;
+    if (coordinator) {
       wakes.push({ pane: coordinator, key, message: `Wake: FLEET unit ${pane.handle} parked on orchestrator answer: ${parked[1]}` });
-    }
+    } else recordFleetDefect(options, log, coordinatorDefectReason(options.config), 'parked_on_answer');
   }
   const unread = !coordinator ? [] : options.listUnreadRunMessages
     ? options.listUnreadRunMessages(coordinator.handle)
@@ -2981,10 +3171,6 @@ function sendAdvisoryReceipt(
   } catch { return { status: 'unverified', reason: 'native_send_threw' }; }
 }
 
-function sendCoordinator(executor: OrcaExecutor, pane: FleetTerminal, message: string): boolean {
-  return sendCoordinatorReceipt(executor, pane, message).status === 'turn_started';
-}
-
 // Bounded pre-effect native census. This is not an atomic generation guard on
 // the handle-only Orca sender: a replacement inside terminal send is still possible.
 function coordinatorStillSelected(expected: FleetTerminal, config: FleetWakeConfig, executor: OrcaExecutor): boolean {
@@ -3124,7 +3310,7 @@ function readSelectedProjectReviewRuns(options: FleetAlarmTickOptions): {
 }
 
 async function reconcileSelectedProjectStaleReviews(
-  options: FleetAlarmTickOptions, log: (line: string) => void,
+  options: FleetAlarmTickOptions, store: FleetWakeStateStore, log: (line: string) => void,
 ): Promise<void> {
   const selected = readSelectedProjectReviewRuns(options);
   if (!selected) return;
@@ -3132,6 +3318,18 @@ async function reconcileSelectedProjectStaleReviews(
   const eligible = records.filter((record) => record.reviewRound?.reviewer === 'gpt'
     && isPackReviewRunStale(record));
   for (const run of eligible) {
+    const key = 'stale-review-settled:' + createHash('sha256').update(JSON.stringify([
+      target.projectId, target.repository.toLowerCase(), resolve(target.primaryRoot), run.prNumber, run.id,
+    ])).digest('hex');
+    if (store.hasParkedWakeEvent(key)) continue;
+    let pull: NativePull | undefined;
+    try { pull = (options.readNamedPull ?? readNativePull)(target.repository, run.prNumber); }
+    catch { /* Unknown is not terminal evidence; retain incumbent reconciliation. */ }
+    if (pull?.number === run.prNumber && (pull.state === 'closed' || pull.merged)) {
+      store.markParkedWakeEvent(key);
+      log('pack-review stale run settled PR #' + run.prNumber + ' (closed or merged)');
+      continue;
+    }
     // Reconcile will independently re-check stale PID + heartbeat grace,
     // current head, selected run and competing run-order authority.
     const result = await (options.reconcilePackReview ?? reconcileStalePackReviewRuns)({
@@ -3239,7 +3437,8 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
   // already-scheduled tick, but must not delay coordinator/banner delivery.
   let unreadablePeer: string | undefined;
   const operationalTick = async (): Promise<FleetAlarmTickResult> => {
-  const wakeCounts: PaneWakeCounts = { attempts: 0, confirmed: 0, attemptedProducerFacts: new Set() };
+  const wakeCounts: PaneWakeCounts = { attempts: 0, confirmed: 0, attemptedProducerFacts: new Set(),
+    defect: (reason, context) => recordFleetDefect(options, log, reason, context) };
   let terminals: FleetTerminal[];
   try {
     terminals = listFleetTerminals(executor);
@@ -3254,6 +3453,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
   let operationalObservations: FleetPaneObservation[] | undefined;
   let activeChats: ProjectChat[] = [];
   try {
+    adviseMissingProjectKey(options, terminals, executor, store, log);
     const coordinator = resolveCoordinatorPane(terminals, config, executor);
     if (config.coordinatorPinFile && !coordinator) log('coordinator pin missing, malformed or not present; coordinator effects withheld');
     let observations: FleetPaneObservation[];
@@ -3306,7 +3506,8 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       // panes are already excluded from agent selection by the sweep.
       log('DIAG state=unverified reason=diagnostic_unreadable evidence=read_only_projection_failure');
     }
-    const envelopes = (options.listTerminalEnvelopes ?? (() => listTerminalEnvelopes(undefined, log)))();
+    const envelopes = excludeAgedTerminalEnvelopes(
+      (options.listTerminalEnvelopes ?? (() => listTerminalEnvelopes(undefined, log)))(), options, store, log);
     const tickOptions: FleetAlarmTickOptions = { ...options, listTerminalEnvelopes: () => envelopes };
     await wakeNamedParkedProducers(tickOptions, observations, terminals, store, executor, sleepMs, log, bareShellHandles, wakeCounts, unreadableSelected);
     await wakeOriginalTerminalFailures(tickOptions, observations, terminals, executor, store, sleepMs, log, bareShellHandles, wakeCounts);
@@ -3339,6 +3540,12 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
         const outage = readPaneHistory(store);
         const outageStates = mergePaneHistory(outage.history, outage.unknown, observations,
           bareShellHandles, (options.now ?? Date.now)());
+        const ordinaryWithheld = actionablePanes(observations).some((pane) =>
+          !bareShellHandles.has(pane.handle) && !outageStates[pane.handle]?.sent && !outageStates[pane.handle]?.attempted)
+          || [...bareShellHandles].some((handle) => !outageStates[handle]?.sent && !outageStates[handle]?.attempted);
+        if (ordinaryWithheld || observedPermissionWarnings(observations, config.projectId, store).length > 0) {
+          recordFleetDefect(options, log, coordinatorDefectReason(config), 'ordinary_alarm');
+        }
         store.writeLastSentSignature(JSON.stringify({
           panes: outageStates, routed: outage.history.routed, coordinator: outage.history.coordinator,
         }));
@@ -3456,12 +3663,14 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     if (pendingLocal.length > 0) {
       if (!coordinatorStillSelected(coordinator, config, executor)) {
         log(`${coordinator.handle} changed before local chat warning send`);
+        recordFleetDefect(options, log, 'coordinator_recheck_refused', 'local_chat_warning');
         return { state: 'send_failed', coordinator: coordinator.handle };
       }
       try {
         for (const banner of pendingLocal) store.markParkedWakeEvent(banner.key, 'attempted_unverified');
       } catch {
         log(`${coordinator.handle} cannot persist local chat attempt before send`);
+        recordFleetDefect(options, log, 'wake_mark_unwritable', 'local_chat_warning');
         deliverLocal = [];
       }
     }
@@ -3469,12 +3678,14 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       // Coordinator-only and pre-marked before any potentially effectful send.
       if (!coordinatorStillSelected(coordinator, config, executor)) {
         log(`${coordinator.handle} changed before OpenCode permission warning`);
+        recordFleetDefect(options, log, 'coordinator_recheck_refused', 'permission_warning');
         return { state: 'send_failed', coordinator: coordinator.handle };
       }
       try {
         for (const warning of pendingPermission) store.markParkedWakeEvent(warning.key, 'attempted_unverified');
       } catch {
         log('permission mark unwritable; no permission alert sent');
+        recordFleetDefect(options, log, 'wake_mark_unwritable', 'permission_warning');
         deliverPermission = [];
         if (stopped.length === 0 && pendingRouted.length === 0 && bareAlerts.length === 0
           && deliverLocal.length === 0) return { state: 'send_failed', coordinator: coordinator.handle };
@@ -3500,6 +3711,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     try { coordinatorScreen = readFleetScreen(coordinator.handle, executor); }
     catch {
       log(`${coordinator.handle} unreadable`);
+      recordFleetDefect(options, log, 'coordinator_screen_unreadable', 'ordinary_alarm');
       return { state: 'unreadable', handle: coordinator.handle };
     }
     const coordinatorState: 'idle' | 'busy' = isBusyScreen(coordinatorScreen, config.busyRe) ? 'busy' : 'idle';
@@ -3523,6 +3735,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
         // permission marks are queued, not delivered or attempted ambiguously.
         clearRefusedCoordinatorMarks();
         log('coordinator pin, native identity or screen unsafe before ordinary alarm');
+        recordFleetDefect(options, log, 'coordinator_recheck_refused', 'ordinary_alarm');
         return { state: 'send_failed', coordinator: coordinator.handle };
       }
       // Remember ordinary facts before input too: the next message can omit an
@@ -3539,10 +3752,12 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       if (receipt.status !== 'turn_started') {
         log('coordinator wake delivery unverified: ' + coordinator.handle + ' reason=' + receipt.reason
           + '; retry after 5 min if the idle pane is unchanged');
+        recordFleetDefect(options, log, receipt.reason, 'ordinary_alarm');
         return { state: 'send_failed', coordinator: coordinator.handle };
       }
     } catch {
       log(`${coordinator.handle} coordinator delivery uncertain; next: owner reads the exact pane; do not resend`);
+      recordFleetDefect(options, log, 'coordinator_delivery_uncertain', 'ordinary_alarm');
       return { state: 'send_failed', coordinator: coordinator.handle };
     }
     // Only the native turn-start witness confirms delivery.
@@ -3585,7 +3800,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     // Covers missing/unreadable coordinator and every early return, without
     // introducing a separate scheduler or an ahead-of-events network wait.
     try {
-      await reconcileSelectedProjectStaleReviews(options, log);
+      await reconcileSelectedProjectStaleReviews(options, store, log);
     } catch (error) {
       log(`pack-review stale reconcile unresolved: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -3627,6 +3842,7 @@ export function fleetWakeConfigFromEnv(
     defaultBranch: target.defaultBranch,
     ...(target.requiredCi ? { requiredCi: target.requiredCi } : {}),
     ...(env.ARCHITECT_HANDLE?.trim() ? { architectHandle: env.ARCHITECT_HANDLE.trim() } : {}),
+    ...(env.FLEET_DEFECT_LOG?.trim() ? { defectLogPath: env.FLEET_DEFECT_LOG.trim() } : {}),
     busyRe: compileRegex(env.BUSY_RE, DEFAULT_BUSY_RE),
     intervalSeconds,
     chatCdpUrl: env.PACK_GPT_BROWSER_CDP?.trim() || DEFAULT_CHAT_CDP_URL,
@@ -3650,27 +3866,34 @@ export async function runFleetWakeLoop(
       log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (startupWakePending) {
+      let startupEligible = false;
       try {
         const executor = dependencies.executor ?? defaultOrcaExecutor;
         const selected = resolveCoordinatorPane(listFleetTerminals(executor), config, executor);
         if (selected && selected.status !== 'exited') {
+          startupEligible = true;
           readFleetScreen(selected.handle, executor);
           const safeStartup = () => coordinatorStillSelected(selected, config, executor)
             && freshSendSafePane(selected, listFleetTerminals(executor),
               { ...dependencies, config }, executor);
           if (!safeStartup()) {
             log('startup wake exact coordinator unsafe before text; queued');
+            recordFleetDefect({ ...dependencies, config }, log, 'coordinator_recheck_refused', 'startup_wake');
           } else {
             // Ambiguous text-send failures still consume the process-local attempt.
             startupWakePending = false;
-            const submitted = sendCoordinator(executor, selected,
+            const receipt = sendCoordinatorReceipt(executor, selected,
               'fleet-wake started: run your PROMPT §7 start steps; resume every unit with an open Issue/PR and no live pane');
-            if (!submitted) log('startup wake delivery unverified: ' + selected.handle
-              + '; next: owner reads the exact pane; do not resend');
+            if (receipt.status !== 'turn_started') {
+              log('startup wake delivery unverified: ' + selected.handle
+                + '; next: owner reads the exact pane; do not resend');
+              recordFleetDefect({ ...dependencies, config }, log, receipt.reason, 'startup_wake');
+            }
           }
         }
       } catch {
         log('startup wake selection failed or delivery uncertain; next: owner reads the exact coordinator pane; do not resend');
+        if (startupEligible) recordFleetDefect({ ...dependencies, config }, log, 'coordinator_delivery_uncertain', 'startup_wake');
       }
     }
     await sleepMs(config.intervalSeconds * 1_000);
