@@ -7203,6 +7203,7 @@ function finalCapDeltaRefusalNextAction(reason: string): string {
       return 'Restore the original F..T delta run, immutable context and authenticated source/COMMENT history; do not replace or resend the run.';
     case 'final_cap_delta_head_drift_before_review':
       return 'Observe the new live PR head and required CI; reconcile any incumbent attempt before continuing on that head.';
+    case 'final_cap_run_store_access_failed':
     case 'final_cap_delta_run_admission_failed':
       return 'Restore access to and writability of the existing pack-review run store and inspect its original cycle/run binding before continuing; do not resend.';
     case 'final_cap_delta_journal_unavailable':
@@ -7355,7 +7356,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       || original.canonicalRepository?.toLowerCase() !== opts.repoSlug.toLowerCase()) {
     return refused('final_cap_delta_project_issue_base_unverified');
   }
-  const currentAuthority = readPackReviewAuthority(opts.prNumber, { storeRoot: opts.storeRoot });
+  let currentAuthority: ReturnType<typeof readPackReviewAuthority>;
+  try { currentAuthority = readPackReviewAuthority(opts.prNumber, { storeRoot: opts.storeRoot }); }
+  catch { return refused('final_cap_run_store_access_failed'); }
   if (!currentAuthority?.cycle || currentAuthority.terminal?.runId !== original.id
       || currentAuthority.terminal.reviewVerdict !== 'findings'
       || currentAuthority.cycle.cycleId !== opts.originalCycleId
@@ -7381,10 +7384,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     }
     catch { return false; } // Missing Git proof is non-success, not an uncaught exception.
   };
-  const cycleDeltas = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot })
-    .filter((r) => r.finalCapDelta?.originalCycleId === opts.originalCycleId
-      && r.canonicalRepository?.toLowerCase() === opts.repoSlug.toLowerCase()
-      && r.prNumber === opts.prNumber);
+  let cycleDeltas: PackReviewRunRecord[];
+  try {
+    cycleDeltas = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot })
+      .filter((r) => r.finalCapDelta?.originalCycleId === opts.originalCycleId
+        && r.canonicalRepository?.toLowerCase() === opts.repoSlug.toLowerCase()
+        && r.prNumber === opts.prNumber);
+  } catch { return refused('final_cap_run_store_access_failed'); }
   const incomplete = cycleDeltas.find((r) => !hasPersistedPackReviewVerdict(r)
     || r.deliveryOutcomes.githubComment?.state !== 'succeeded');
   const journaledIncumbent = incomplete?.targetSha === opts.targetSha
@@ -7507,13 +7513,15 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   let scopedLease: ClaimLease | undefined;
   if (!input.deltaClaimOwned) {
     const trusted = resolveTrustedRunnerPaths();
-    scopedLease = await acquireClaimLease({
-      trustedPackRoot: trusted.trustedPackRoot, claimPath: trusted.claimPath,
-      projectId: opts.projectId, storeRoot: opts.storeRoot,
-      prNumber: opts.prNumber, headSha: opts.targetSha,
-      surface: 'pack-review-runner-reconcile', startReason: 'final-cap-delta',
-      resumeRunId: journaledIncumbent?.id,
-    });
+    try {
+      scopedLease = await acquireClaimLease({
+        trustedPackRoot: trusted.trustedPackRoot, claimPath: trusted.claimPath,
+        projectId: opts.projectId, storeRoot: opts.storeRoot,
+        prNumber: opts.prNumber, headSha: opts.targetSha,
+        surface: 'pack-review-runner-reconcile', startReason: 'final-cap-delta',
+        resumeRunId: journaledIncumbent?.id,
+      });
+    } catch { return refused('final_cap_delta_run_admission_failed'); }
     if (!scopedLease.acquired) {
       return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required' };
     }
@@ -7526,9 +7534,11 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   if (!input.deltaClaimOwned?.()) {
     return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required' };
   }
-  if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha) !== opts.targetSha) {
-    return refused('final_cap_delta_head_drift_before_review');
-  }
+  try {
+    if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha) !== opts.targetSha) {
+      return refused('final_cap_delta_head_drift_before_review');
+    }
+  } catch { return refused('final_cap_delta_head_drift_before_review'); }
   const gptRound: PackReviewGptRoundRecord | undefined = reviewer === 'gpt' && original.reviewRound
     ? { ...original.reviewRound, boundIssueSnapshotDigest: delta.issueDigest,
         sourceSlots: original.reviewRound.sourceSlots.map((slot) => ({
@@ -7556,8 +7566,11 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     });
   } catch { return refused('final_cap_delta_run_admission_failed'); }
   if (created.reused) {
-    let persisted = getPackReviewRun(created.run.id,
-      { projectId: opts.projectId, storeRoot: opts.storeRoot });
+    let persisted: PackReviewRunRecord | null;
+    try {
+      persisted = getPackReviewRun(created.run.id,
+        { projectId: opts.projectId, storeRoot: opts.storeRoot });
+    } catch { return refused('final_cap_run_store_access_failed'); }
     if (!persisted?.finalCapDelta || persisted.targetSha !== opts.targetSha
         || !isDeepStrictEqual(persisted.finalCapDelta, delta)
         || !hasPersistedPackReviewVerdict(persisted)) {
@@ -7571,8 +7584,10 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       // second arbitrary POST.
       if (!input.deltaClaimOwned?.()) return { state: 'observing',
         reason: 'final_cap_delta_incumbent_observation_required', runId: persisted.id };
-      if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha)
-          !== opts.targetSha) return refused('final_cap_delta_head_drift_before_review');
+      try {
+        if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha)
+            !== opts.targetSha) return refused('final_cap_delta_head_drift_before_review');
+      } catch { return refused('final_cap_delta_head_drift_before_review'); }
       const journaled = packReviewJournaledPayload(persisted);
       if (!journaled) return refused('final_cap_delta_journal_unavailable');
       const transport = createGithubReviewTransport({
@@ -8637,6 +8652,11 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             && sameHeadPublicationDigest !== undefined),
       });
       if (deltaOutcome.state !== 'clean') {
+        // A store refusal is already the primary result. Do not turn it into a
+        // status repair or read the failed store again to manufacture progress.
+        if (deltaOutcome.reason === 'final_cap_run_store_access_failed') {
+          return finalCapStoreAccessRefusal(prNumber, currentHead);
+        }
         const boundReached = deltaOutcome.reason === 'final_cap_delta_findings_bound_reached';
         // Use the existing fixer/worker transport, once per persisted delta.
         const findingsHandoff = deltaOutcome.state === 'findings' && deltaOutcome.runId
@@ -11597,7 +11617,15 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       await releaseEarlyClaim('final_cap_run_store_access_failed');
       return storeAccessFailure();
     }
-    if (priorTerminalRun && !supplementalMode) {
+    // At the cap this helper has no pending promoted round to repair. Its
+    // first authority read alone could throw and route to an unrelated
+    // promotion-status correction. Leave genuine outstanding promotions
+    // (including historically delivered cap-one rounds) on their existing path.
+    if (priorTerminalRun && !supplementalMode
+        && authority.cycle && priorTerminalRun.logicalRoundCap !== undefined
+        && priorTerminalRun.logicalRoundCap < authority.cycle.frozenCap
+        && authority.cycle.reviewStageComplete !== true
+        && (authority.cycle.consumedRoundOrdinals?.length ?? 0) < authority.cycle.frozenCap) {
       try {
         await ensurePromotedRoundPublicPending({
           run: priorTerminalRun, projectId, storeRoot,
@@ -11611,22 +11639,28 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         const refusal = { prNumber: target.prNumber, headSha: target.headSha,
           settled: false, reason: 'status_not_published', detail: describeError(error),
           nextAction: 'repair the incumbent exact-head required status using scoped reconcile; do not create another review' };
-        const atCap = authority.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
-          && (authority.cycle.reviewStageComplete === true
-            || (authority.cycle.consumedRoundOrdinals?.length ?? 0) >= authority.cycle.frozenCap);
-        return { ok: false, created: false, reused: true, httpStatus: 409,
-          ...(atCap ? measureFinalCapRefusal(refusal,
-            { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) : refusal) };
+        return { ok: false, created: false, reused: true, httpStatus: 409, ...refusal };
       }
     }
     const priorAuthority = authority.currentHeadSha === target.headSha ? undefined : authority;
     if (authority.currentHeadSha !== target.headSha) {
-      authority = observePackReviewHead({
-        prNumber: target.prNumber,
-        expectedTransitionSeq: authority.transitionSeq,
-        headSha: target.headSha,
-        options: authorityOptions,
-      });
+      try {
+        authority = observePackReviewHead({
+          prNumber: target.prNumber,
+          expectedTransitionSeq: authority.transitionSeq,
+          headSha: target.headSha,
+          options: authorityOptions,
+        });
+      } catch (error) {
+        if (explicitReviewer || !hasFinalCapOrAmendedAuthority(authority)) throw error;
+        await releaseEarlyClaim('final_cap_delta_current_authority_unverified');
+        return { ok: false, created: false, reused: false, httpStatus: 409,
+          ...measureFinalCapRefusal({
+            prNumber: target.prNumber, headSha: target.headSha, settled: false,
+            finalCapSettlement: true, reason: 'final_cap_delta_current_authority_unverified',
+            nextAction: 'Restore and reread the existing authority store, then observe the live PR head and original terminal before continuing; do not resend.',
+          }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
+      }
     }
 
     // Reuse the same final-cap evidence and publication decision as scoped
@@ -11708,6 +11742,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             ...(target.issueNumber ? { issueNumber: target.issueNumber } : {}),
             httpStatus: 200 }
         : { ok: false, created: false, reused: false, prNumber: target.prNumber,
+            settled: false,
             ...(result ? (result.headSha ? { headSha: result.headSha } : {}) : { headSha: target.headSha }),
             reason: result?.reason ?? 'final_cap_settlement_unverified',
             ...(!result ? measureFinalCapRefusal({
@@ -11724,7 +11759,8 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             httpStatus: 409 };
       // Revalidate original evidence above, then use the incumbent completed-
       // stage projection below. Only a first settlement has the descendant reason.
-      authority = readPackReviewAuthority(target.prNumber, authorityOptions) ?? authority;
+      try { authority = readPackReviewAuthority(target.prNumber, authorityOptions) ?? authority; }
+      catch { return storeAccessFailure(); }
       completedFinalCapVerified = true;
     }
     if (authority.cycle?.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
@@ -11766,6 +11802,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         && !incumbentGptDeliveryResume
         && !explicitReviewer) {
       const cycleId = authority.cycle.cycleId;
+      let nestedStageRefusal: Record<string, unknown> | null = null;
       const verifyStageCompleteIssue = async (): Promise<boolean> => {
         try {
           if (!authority.terminal?.runId || !target.issueNumber
@@ -11828,9 +11865,14 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             repoSlug: target.repoSlug, sourceRepoRoot: target.sourceRepoRoot,
             immediate: true,
             fixtureCurrentPrHeadSha: input.fixtureCurrentPrHeadSha,
+            fixtureReadCurrentPrHead: input.fixtureReadCurrentPrHead,
             fixturePrBody: input.fixturePrBody, fixturePrState: input.fixturePrState,
             fixtureIssueNumber: input.fixtureIssueNumber,
             fixtureIssueBody: input.fixtureIssueBody, fixtureIssueTitle: input.fixtureIssueTitle,
+            fixtureSameHeadIssueResolutionRunner: input.fixtureSameHeadIssueResolutionRunner,
+            fixtureGptSourceCommentTransport: input.fixtureGptSourceCommentTransport,
+            fixtureGithubReviewTransport: input.fixtureGithubReviewTransport,
+            fixtureChangedPaths: input.fixtureChangedPaths,
             fixtureRequiredStatusReader: input.fixtureRequiredStatusReader,
             fixtureRequiredStatusWriter: input.fixtureRequiredStatusWriter,
             fixtureReviewCompareStatus: input.fixtureReviewCompareStatus,
@@ -11842,6 +11884,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             fixtureRequiredCiBaseAfterGate: input.fixtureRequiredCiBaseAfterGate,
             baseRef: `origin/${target.prBaseRef}`,
           }, { projectId, storeRoot, repoSlug: target.repoSlug });
+          if (accepted?.settled === false) nestedStageRefusal = accepted;
           return accepted?.settled === true;
         } catch { return false; }
       };
@@ -11874,8 +11917,28 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         request,
       }));
       const refuseUnreviewedStage = async (phase: string) => {
+        const nested = nestedStageRefusal;
+        // The nested producer already measured the refusal. Preserve it and
+        // its actual identity; status repair is secondary and cannot create a
+        // second refusal occurrence or mask an unavailable measurement store.
+        const forwardNested = async (statusConfirmed: boolean) => {
+          await releaseEarlyClaim(String(nested!.reason));
+          return { ok: false, created: false, reused: true, httpStatus: 409,
+            ...nested,
+            ...(statusConfirmed ? { requiredStatusState: 'error' }
+              : { statusPublicationUnconfirmed: true }) };
+        };
+        const measurement = nested?.refusalMeasurement;
+        if (nested && (nested.reason === 'final_cap_run_store_access_failed'
+            || nested.finalCapProgress === true || nested.amendmentAdmission === true
+            || (measurement && typeof measurement === 'object' && 'state' in measurement
+              && measurement.state !== 'recorded'))) {
+          return forwardNested(false);
+        }
         try {
-          if (!(await verifyStageCompleteHead())) return unresolved(`${phase}:head_changed`);
+          if (!(await verifyStageCompleteHead())) {
+            return nested ? forwardNested(false) : unresolved(`${phase}:head_changed`);
+          }
           await writeRequiredStatus({
             state: 'error', context: PACK_REVIEW_REQUIRED_STATUS_CONTEXT,
             description: 'Completed review has no verified current linked Issue-body binding.',
@@ -11886,8 +11949,9 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
             fixtureRequiredStatusReader: input.fixtureRequiredStatusReader,
           }, target.repoSlug, target.headSha);
           if (state !== 'error' || !(await verifyStageCompleteHead())) {
-            return unresolved(`${phase}:error_status_unverified`);
+            return nested ? forwardNested(false) : unresolved(`${phase}:error_status_unverified`);
           }
+          if (nested) return forwardNested(true);
           await releaseEarlyClaim('stage_complete_issue_body_unverified');
           return { ok: false, created: false, reused: true, httpStatus: 409,
             ...measureFinalCapRefusal({
@@ -11897,7 +11961,8 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
               nextAction: 'verify the current closing Issue behavior criteria and actual scope against the immutable review binding before any success',
             }, { projectId, storeRoot, repoSlug: target.repoSlug }, target.prNumber) };
         } catch (error) {
-          return unresolved(`${phase}:non_success_publication_failed:${describeError(error)}`);
+          return nested ? forwardNested(false)
+            : unresolved(`${phase}:non_success_publication_failed:${describeError(error)}`);
         }
       };
       if (!(await verifyStageCompleteIssue())) {
