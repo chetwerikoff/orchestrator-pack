@@ -5246,35 +5246,80 @@ function issueScopeFences(body: string): { denylist: string[]; allowed_roots?: s
   return parseIssueScopeFences(body).constraints;
 }
 
-const ISSUE_DENYLIST_FENCE = /^```denylist[ \t]*\r?\n[\s\S]*?^```[ \t]*(?:\r?\n|$)/gm;
-/** Repository-denied roots that an Issue may restate without changing scope. */
-const FORM_ONLY_DENYLIST_ROOTS = ['vendor/**', 'packages/core/**'] as const;
+/** Compare the actual contract, not its revision or surrounding prose. Legacy
+ * unchanged bodies remain readable, but missing criteria cannot prove an edit. */
+function sameReviewBehaviorCriteria(reviewedBody: string, liveBody: string): boolean {
+  if (reviewedBody === liveBody) return true;
+  const reviewed = reviewBehaviorCriteria(reviewedBody);
+  return reviewed !== null && reviewed === reviewBehaviorCriteria(liveBody);
+}
 
-/** #2875: the only form-only Issue change is one-way: a reviewed body with no
- * denylist fence gains exactly one fence holding exactly vendor/** and
- * packages/core/**. Every other byte stays equal, except one blank-line
- * separator next to the inserted fence. Deletion, extra roots, or any other
- * edit is not form-only. */
-function isFormOnlyDenylistInsertion(reviewedBody: string, liveBody: string): boolean {
-  if ([...reviewedBody.matchAll(ISSUE_DENYLIST_FENCE)].length !== 0) return false;
-  const fences = [...liveBody.matchAll(ISSUE_DENYLIST_FENCE)];
-  if (fences.length !== 1) return false;
-  const entries = issueScopeFences(liveBody).denylist;
-  if (entries.length !== FORM_ONLY_DENYLIST_ROOTS.length
-      || !FORM_ONLY_DENYLIST_ROOTS.every((root) => entries.includes(root))) return false;
-  const start = fences[0]!.index!;
-  const head = liveBody.slice(0, start);
-  const tail = liveBody.slice(start + fences[0]![0].length);
-  // The fence must stand alone: outside any open fenced literal block and
-  // outside the reviewed behavior criteria, which must stay byte-equal.
-  if ((head.match(/^(?:```|~~~)/gm) ?? []).length % 2 !== 0) return false;
-  const criteria = reviewBehaviorCriteria(reviewedBody);
-  if (!criteria || reviewBehaviorCriteria(liveBody) !== criteria) return false;
-  const candidates = [head + tail];
-  if (tail.startsWith('\r\n')) candidates.push(head + tail.slice(2));
-  else if (tail.startsWith('\n')) candidates.push(head + tail.slice(1));
-  if (/\r?\n\r?\n$/.test(head)) candidates.push(head.replace(/\r?\n$/, '') + tail);
-  return candidates.includes(reviewedBody);
+/** Scope remains an independent check when its effective constraints change.
+ * Use the actual PR file census, including both sides of renames, rather than
+ * asking for a scope-only witness just to accept unrelated Issue prose. */
+async function finalCapLiveScopeAdmits(
+  input: Pick<ReconcileStalePackReviewRunsInput, 'sourceRepoRoot' | 'fixtureChangedPaths' | 'fixtureSameHeadIssueResolutionRunner'>,
+  options: { repoSlug: string; prNumber: number; issueNumber: number; headSha: string },
+  reviewedBody: string, liveBody: string,
+): Promise<boolean> {
+  const effective = (body: string) => {
+    const scope = issueScopeFences(body);
+    return {
+      denylist: [...new Set([...REPOSITORY_DENYLIST, ...scope.denylist])].sort(),
+      allowed_roots: scope.allowed_roots ? [...new Set(scope.allowed_roots)].sort() : undefined,
+    };
+  };
+  const scope = effective(liveBody);
+  if (isDeepStrictEqual(scope, effective(reviewedBody))) return true;
+  try {
+    let paths: string[];
+    let baseRef: string | undefined;
+    const harness = process.env.OPK_VITEST_HARNESS === '1';
+    if (harness && input.fixtureChangedPaths) {
+      paths = input.fixtureChangedPaths;
+    } else {
+      if (harness && !input.fixtureSameHeadIssueResolutionRunner) return false;
+      const read = input.fixtureSameHeadIssueResolutionRunner ?? runProcess;
+      const endpoint = `repos/${options.repoSlug}/pulls/${options.prNumber}`;
+      const pr = githubEvidenceObject(await readFinalCapGithubJson(input, ['api', endpoint], read));
+      baseRef = trim(githubEvidenceObject(pr.base).ref);
+      if (pr.number !== options.prNumber || pr.state !== 'open' || pr.merged === true
+          || trim(githubEvidenceObject(pr.head).sha) !== options.headSha
+          || !baseRef || !Number.isInteger(pr.changed_files)) return false;
+      paths = [];
+      let count = 0;
+      for (let page = 1; page <= 30; page += 1) {
+        const files = await readFinalCapGithubJson(input, ['api', endpoint + '/files?per_page=100&page=' + page], read);
+        if (!Array.isArray(files)) return false;
+        for (const value of files) {
+          const file = githubEvidenceObject(value);
+          if (!trim(file.filename) || (file.status === 'renamed' && !trim(file.previous_filename))) return false;
+          paths.push(trim(file.filename));
+          if (trim(file.previous_filename)) paths.push(trim(file.previous_filename));
+        }
+        count += files.length;
+        if (files.length < 100 || count === pr.changed_files) break;
+      }
+      if (count !== pr.changed_files) return false;
+      const checked = githubEvidenceObject(await readFinalCapGithubJson(input, ['api', endpoint], read));
+      if (trim(githubEvidenceObject(checked.head).sha) !== options.headSha
+          || trim(githubEvidenceObject(checked.base).ref) !== baseRef
+          || checked.state !== 'open' || checked.merged === true
+          || extractClosingIssueNumber(trim(checked.body)) !== options.issueNumber) return false;
+    }
+    for (const raw of paths) {
+      const path = normalizePath(raw);
+      if (!path.ok || pathMatchesAnyPattern(path.path, scope.denylist)) return false;
+      if (scope.allowed_roots && !pathMatchesAnyPattern(path.path, scope.allowed_roots)) {
+        const declaration = `docs/declarations/${options.issueNumber}.pr-scope.json`;
+        if (path.path !== declaration || !baseRef) return false;
+        const applicability = resolvePrScopeGuardApplicability(input.sourceRepoRoot, { baseRef });
+        if (applicability.status !== 'guarded'
+            || applicability.repository?.toLowerCase() !== options.repoSlug.toLowerCase()) return false;
+      }
+    }
+    return true;
+  } catch { return false; }
 }
 
 /** #2428 same-head dispositions authorize the stated scope correction, not
@@ -6286,7 +6331,6 @@ const AMENDMENT_REASON_BINDING: Record<string, PackReviewAmendmentBinding> = {
   amendment_binding_changed_before_pending: 'pr_head_lineage',
   amendment_pending_status_unverified: 'required_status',
   amendment_behavior_criteria_missing_or_invalid: 'issue_criteria',
-  amendment_unverified_body_mismatch: 'issue_body_digest',
   amendment_tier_invalid: 'issue_criteria',
   amendment_immutable_terminal_unverified: 'immutable_terminal',
   amendment_post_commit_pending_unverified: 'required_status',
@@ -6595,8 +6639,6 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     }
   } else {
     if (nextDigest === frozen.snapshotHash) return null;
-    // #2875: the existing final-cap owner settles a form-only denylist restatement.
-    if (isFormOnlyDenylistInsertion(oldBody, currentIssue.body)) return null;
     // The pre-existing #2537 T2 -> T3 promotion changes the authoritative tier
     // without amending any reviewed behavior. Leave exactly that byte-level
     // tier-only transition to the existing tier/CI/head admission owner.
@@ -6620,34 +6662,11 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       return confirmUnreviewedBodyNonSuccess('amendment_behavior_criteria_missing_or_invalid');
     }
     if (oldCriteria === newCriteria) {
-      // Only a genuine behavior-criteria change admits a new review. A full
-      // mismatch elsewhere must still deassert success, except for the separately
-      // proven authorized scope-only correction on the reviewed head or a fix descendant.
-      let scopeProofFailure: { binding: PackReviewAmendmentBinding; detail: string } | undefined;
-      if (terminal.reviewVerdict === 'findings' && priorRun.reviewRound) {
-        // The only criteria-equal body exception is an independently verified,
-        // authorized #2428 post-terminal Issue-only scope correction. It is not
-        // a generic equal-criteria shortcut for completed green statuses.
-        try {
-          const proof = await resolveSameHeadIssueResolution(
-            input, options, authority, priorRun, livePr.headSha,
-          );
-          if (proof.correctedBodyDigest === nextDigest
-              && (cycle.settlementKind !== 'same_head_issue_resolution'
-                || authority.publication?.status !== 'succeeded'
-                || (authority.publication.terminalRunId === priorRun.id
-                  && authority.publication.publicationDigest === proof.publicationDigest))) {
-            return null; // The existing final-cap owner commits/reads status.
-          }
-          scopeProofFailure = { binding: 'scope_proof_witness', detail: 'scope_proof_witness:corrected_digest_or_publication_mismatch' };
-        } catch (error) {
-          // Unproved exception retains the full-body mismatch veto.
-          scopeProofFailure = sanitizedAmendmentCause(error,
-            (error as { amendmentBinding?: PackReviewAmendmentBinding } | undefined)?.amendmentBinding
-              ?? 'scope_proof_witness');
-        }
-      }
-      return confirmUnreviewedBodyNonSuccess('amendment_unverified_body_mismatch', scopeProofFailure);
+      // Equal criteria do not authorize settlement by themselves. The
+      // final-cap owner independently checks current scope and head.
+      try { parseAuthoritativeTier(currentIssue.body, currentIssue.title); }
+      catch { return failure('amendment_tier_invalid'); }
+      return null;
     }
   }
   let liveTier: PackReviewTier;
@@ -6993,11 +7012,6 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   const selectedBaseRef = 'origin/' + selected.defaultBranch;
   if (selected.repository.toLowerCase() !== opts.repoSlug.toLowerCase()
       || (input.baseRef && input.baseRef !== selectedBaseRef)
-      // An independently proved and currently rechecked scope-only Issue
-      // correction is the sole exception to B0/B1 digest equality. Never
-      // infer an amendment from current Issue bytes or from the delta record.
-      || (opts.issueDigest !== original.boundIssueSnapshotDigest
-        && opts.verifiedScopeCorrection !== true)
       || original.canonicalRepository?.toLowerCase() !== opts.repoSlug.toLowerCase()) {
     return refused('final_cap_delta_project_issue_base_unverified');
   }
@@ -7273,6 +7287,11 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         || computeBoundIssueSnapshotHash(issueBody) !== opts.issueDigest) {
       throw new Error('delta review current Issue not exact bound body');
     }
+    captureBoundIssueSnapshot({
+      projectId: opts.projectId, prNumber: opts.prNumber, prHeadSha: opts.targetSha,
+      issueNumber: opts.issueNumber, issueBody, snapshotDigest: opts.issueDigest,
+      storeDirOverride: process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR,
+    });
     const frozenScope = reviewIssueScopeContext(opts.issueNumber, issueBody);
     if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha) !== opts.targetSha) {
       throw new Error('delta review head changed before invocation');
@@ -7577,7 +7596,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
 
   // At the findings cap, review completion and required success use the old
   // preflight body snapshot, not a revision tag or an amended current Issue.
-  let verifiedFinalIssue: { issueNumber: number; digest: string } | undefined;
+  let verifiedFinalIssue: { issueNumber: number; digest: string; body?: string } | undefined;
   let bindingNextAction = 'restore the original exact terminal, Issue snapshot and Issue body named in detail, then rerun scoped reconcile; if that evidence cannot be restored, open a new PR from the same head; it starts a fresh review cycle (final-cap success is never published without the original evidence)';
   let verifiedScopeCorrection = false;
   let sameHeadPublicationDigest: string | undefined;
@@ -7772,11 +7791,14 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           verifiedScopeCorrection = true;
         } catch { /* A nonqualifying correction retains the ordinary body-mismatch refusal below. */ }
       }
-      if (digest !== expectedDigest && expectedDigest === frozen.snapshotHash && frozen.snapshotPath
-          && isFormOnlyDenylistInsertion(readFileSync(frozen.snapshotPath, 'utf8'), liveIssue.body)) {
-        expectedDigest = digest; // #2875: no effective scope change; not an amendment.
-      }
-      if (digest !== expectedDigest) {
+      const reviewedBody = frozen.snapshotPath ? readFileSync(frozen.snapshotPath, 'utf8') : undefined;
+      const criteriaEqual = reviewedBody !== undefined
+        && sameReviewBehaviorCriteria(reviewedBody, liveIssue.body);
+      const scopeAdmitted = reviewedBody !== undefined
+        && await finalCapLiveScopeAdmits(input, { ...options, prNumber, issueNumber, headSha: currentHead },
+          reviewedBody, liveIssue.body);
+      if (criteriaEqual && scopeAdmitted) expectedDigest = digest;
+      if (digest !== expectedDigest || !scopeAdmitted) {
         // This path also owns legacy/incomplete-terminal mismatch refusals,
         // for which amendment admission may have returned null. At the first
         // exact-head observation, never let an old public green survive it.
@@ -7812,12 +7834,14 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
         }
         return {
           prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
-          settled: false, reason: 'final_cap_issue_body_amended',
+          settled: false, reason: criteriaEqual ? 'final_cap_live_scope_unverified' : 'final_cap_issue_body_amended',
           reviewedIssueNumber: issueNumber,
-          nextAction: 'recheck the immutable final-cap terminal, exact linked Issue-body bytes and authorized scope disposition/diff/CI evidence; a nonqualifying mismatch must retain a non-success status, and only a genuine behavior amendment may enter one ordinary digest-bound continuation round',
+          nextAction: criteriaEqual
+            ? 'Restore the complete current PR path census or correct the actual live Issue scope violation before settlement.'
+            : 'Establish the active cycle criteria and original terminal evidence; admit the changed criteria through the existing ordinary continuation, without using old green.',
         };
       }
-      verifiedFinalIssue = { issueNumber, digest };
+      verifiedFinalIssue = { issueNumber, digest, body: liveIssue.body };
     } catch (error) {
       return {
         prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true,
@@ -7952,7 +7976,12 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           currentIssueStillBound = currentPr.headSha === publicationHead.toLowerCase()
             && extractClosingIssueNumber(currentPr.body ?? '') === verifiedFinalIssue.issueNumber
             && typeof currentIssue.body === 'string'
-            && computeBoundIssueSnapshotHash(currentIssue.body) === verifiedFinalIssue.digest;
+            && (verifiedFinalIssue.body === undefined
+              ? computeBoundIssueSnapshotHash(currentIssue.body) === verifiedFinalIssue.digest
+              : sameReviewBehaviorCriteria(verifiedFinalIssue.body, currentIssue.body)
+                && await finalCapLiveScopeAdmits(input, { ...options, prNumber,
+                  issueNumber: verifiedFinalIssue.issueNumber, headSha: publicationHead },
+                  verifiedFinalIssue.body, currentIssue.body));
           if (currentIssueStillBound && verifiedScopeCorrection && latest) {
             const proof = await resolveSameHeadIssueResolution(input, options, latest, priorRun, publicationHead);
             currentIssueStillBound = proof.correctedBodyDigest === verifiedFinalIssue.digest
@@ -10873,6 +10902,7 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
         fixtureBeforeRebaseSettlementRecheck: input.fixtureBeforeRebaseSettlementRecheck,
         fixtureStrictDescendantTreeChanged: input.fixtureStrictDescendantTreeChanged,
         fixtureSameHeadIssueResolutionRunner: input.fixtureSameHeadIssueResolutionRunner,
+        fixtureChangedPaths: input.fixtureChangedPaths,
         fixtureGptSourceCommentTransport: input.fixtureGptSourceCommentTransport,
         fixtureGithubReviewTransport: input.fixtureGithubReviewTransport,
         fixtureRequiredCi: input.fixtureRequiredCi,
