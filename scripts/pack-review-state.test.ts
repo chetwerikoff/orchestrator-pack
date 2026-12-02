@@ -1654,13 +1654,19 @@ describe('Issue #2659 immutable same-head body-amendment authority', () => {
       },
       status: 'up_to_date', findingCount: 0, options: opts,
     });
-    expect(() => beginPackReviewBodyAmendmentContinuation({
+    const returned = beginPackReviewBodyAmendmentContinuation({
       prNumber, expectedTransitionSeq: cleanB2.transitionSeq,
       headSha: sha('a'), closingIssueNumber: 2659,
       priorTerminalRunId: 'second-amendment',
       reviewedBodyDigest: digest('2'), amendedBodyDigest: digest('0'),
       options: opts,
-    })).toThrow(/reversion|already admitted/);
+    });
+    expect(returned.cycle?.cycleId).not.toBe(final.cycle?.cycleId);
+    expect(returned.cycle?.cycleId).not.toBe(cleanB2.cycle?.cycleId);
+    expect(returned.cycle?.consumedRoundOrdinals).toEqual([]);
+    expect(returned.terminal).toBeUndefined();
+    expect(readPackReviewAuthority(prNumber, opts)?.cycle?.amendmentOrigin?.amendedBodyDigest)
+      .toBe(digest('0'));
   });
 
   it('opens a same-H1 B1 review after a completed clean B0 without audited reset', () => {

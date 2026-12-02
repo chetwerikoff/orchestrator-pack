@@ -517,7 +517,6 @@ function validateCycle(cycle: PackReviewCycle | null): void {
       if (!Array.isArray(origin.previouslyAdmittedBodyDigests)
           || new Set(origin.previouslyAdmittedBodyDigests).size !== origin.previouslyAdmittedBodyDigests.length
           || !origin.previouslyAdmittedBodyDigests.includes(origin.reviewedBodyDigest)
-          || origin.previouslyAdmittedBodyDigests.includes(origin.amendedBodyDigest)
           || cycle.resetProvenance !== undefined) {
         throw new PackReviewAuthorityError('cap_state_invalid', 'amendment origin/replay invalid');
       }
@@ -743,13 +742,9 @@ export function beginPackReviewBodyAmendmentContinuation(input: {
         throw new PackReviewAuthorityError('amendment_serial_order_invalid',
           'prior amendment body or closing Issue changed');
       }
-      const previouslyAdmittedBodyDigests = old
-        ? [...old.previouslyAdmittedBodyDigests, old.amendedBodyDigest]
-        : [input.reviewedBodyDigest];
-      if (previouslyAdmittedBodyDigests.includes(input.amendedBodyDigest)) {
-        throw new PackReviewAuthorityError('amendment_digest_replayed',
-          'reversion or already admitted body cannot consume another round');
-      }
+      const previouslyAdmittedBodyDigests = [...new Set([
+        ...(old?.previouslyAdmittedBodyDigests ?? []), input.reviewedBodyDigest,
+      ])];
       current.cycle = createNewPackReviewCycle(previous.frozenTier, {
         now: input.options.now,
         capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,

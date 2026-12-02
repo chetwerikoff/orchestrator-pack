@@ -4324,7 +4324,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   });
 
   it.each(['FAILURE', 'PENDING'] as const)(
-    'incident 1705: a clean ordinary F..T delta settles with pre-delta required CI %s and no extra round or Order C',
+    'Issue #2916: a clean ordinary F..T delta does not settle while required CI is %s',
     async (ciState) => {
       const f = unchangedDescendantFixture();
       completeFinalCapDelta(f, HEAD, revisedBody);
@@ -4333,14 +4333,11 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       f.input.fixtureRequiredCiChecks = [{ name: 'CI', state: ciState }];
       const result = await reconcileStalePackReviewRuns(f.input);
       expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
-        headSha: HEAD, settled: true, statusPublished: true, publicationHeadSha: HEAD,
-        reason: 'final_cap_descendant_settled',
+        headSha: HEAD, settled: false, reason: 'final_cap_required_ci_not_green',
       }));
       expect(listPackReviewRuns(f.options)).toHaveLength(2);
-      const authority = readPackReviewAuthority(prNumber, f.options);
-      expect(authority?.cycle).toMatchObject({ state: 'closed', reviewStageComplete: true, consumedRoundOrdinals: [1, 2] });
-      expect(authority?.cycle?.settlementKind).toBeUndefined();
-      expect(f.statuses).toEqual([expect.objectContaining({ state: 'success', context: 'orchestrator-pack/pack-review' })]);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
       expect(f.input.fixtureRequiredCiChecks).toEqual([{ name: 'CI', state: ciState }]);
     },
   );
@@ -4542,39 +4539,32 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(source).not.toContain('review-cycle reset');
   });
 
-  it('Issue #2906: unclaimed scoped reconcile of the PR 803 state names the PR-led command, and that command does not point back', async () => {
+  it('Issue #2916: scoped reconcile cannot spend the used delta budget on a later head', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
     delete (f.input as { deltaClaimOwned?: unknown }).deltaClaimOwned;
     const runsBefore = listPackReviewRuns(f.options).length;
-    const refused = await reconcileStalePackReviewRuns(f.input);
-    const row = refused.results.find((entry) => entry.headSha === f.g.h3);
-    expect(row, JSON.stringify(refused)).toMatchObject({
-      settled: false, reason: 'final_cap_delta_requires_claimed_pr_led_review',
+    const result = await reconcileStalePackReviewRuns(f.input);
+    const row = result.results.find((entry) => entry.headSha === f.g.h3);
+    expect(row, JSON.stringify(result)).toMatchObject({
+      settled: false, reason: 'final_cap_delta_findings_bound_reached',
+      finalCapProgress: true,
     });
-    const command = `OPK_PROJECT_ID=${f.options.projectId} npm run --silent pack-gpt-review -- --project ${f.options.projectId} --pr-number ${prNumber}`;
-    expect(String(row!.nextAction)).toContain(command);
+    expect(String(row?.nextAction)).toContain('architect diff check');
     expect(listPackReviewRuns(f.options)).toHaveLength(runsBefore);
     expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
-    // Follow it once: the claimed PR-led runner takes the delta claim and runs the delta
-    // reviewer (the offline harness has no credentialed source comments, so delivery
-    // stops later; that later refusal must not send the caller back to the PR-led runner).
-    const { immediate: _immediate, ...startInput } = f.input;
-    const claimed = await startPackReview({
-      ...startInput, headSha: f.g.h3, claimMode: 'acquire',
-      fixtureRepoSlug: f.input.repoSlug, fixturePostReviewHeadSha: f.g.h3,
-      fixturePostReviewPrBody: `Closes #${issueNumber}`,
-      fixtureReviewStdout: JSON.stringify({ verdict: 'clean', findingCount: 0, findings: [] }),
-    } as never);
-    expect(JSON.stringify(claimed)).not.toContain('final_cap_delta_requires_claimed_pr_led_review');
-    expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta?.toSha === f.g.h3)).toHaveLength(1);
-    expect(String(claimed.nextAction ?? '')).not.toContain('pack-gpt-review');
   });
 
-  it('PR 2852: a clean final-cap delta still admits the next ordinary delta on a new head', async () => {
+  it('Issue #2916: later non-equivalent head after a clean delta goes to order C without a new claim', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
+    const runsBefore = listPackReviewRuns(f.options).length;
     const result = await reconcileStalePackReviewRuns(f.input);
-    expect(JSON.stringify(result)).not.toContain('final_cap_delta_findings_bound_reached');
-    expect(f.claim).toHaveBeenCalled();
+    expect(result.results).toContainEqual(expect.objectContaining({
+      settled: false, reason: 'final_cap_delta_findings_bound_reached',
+      nextAction: expect.stringContaining('architect diff check'),
+    }));
+    expect(f.claim).not.toHaveBeenCalled();
+    expect(listPackReviewRuns(f.options)).toHaveLength(runsBefore);
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
   });
 
   it('Issue #2897: a pure selected-base merge after a settled clean delta carries the clean settlement without a new review', async () => {

@@ -2302,14 +2302,18 @@ export function createPackReviewRun(input: CreatePackReviewRunInput): {
     const key = packReviewRunKey(input.prNumber, headSha, canonicalRepository);
     if (input.finalCapDelta) {
       const requested = normalizePackReviewFinalCapDelta(input.finalCapDelta);
-      const conflicted = boundRecords.some((record) =>
+      // The logical delta budget belongs to the cycle, not the head or
+      // mutable context. Elect under the existing store lock so different-head
+      // claims cannot create two reviewer batches. Old records remain intact.
+      const incumbents = boundRecords.filter((record) =>
         record.projectId === projectId && record.prNumber === input.prNumber
-        && record.targetSha === headSha
         && record.canonicalRepository === canonicalRepository
-        && record.finalCapDelta
-        && !isDeepStrictEqual(record.finalCapDelta, requested));
-      if (conflicted) {
-        throw new Error('finalCapDelta same-head F/reviewer/Issue/context drift; never alias or replace the previous run');
+        && record.finalCapDelta?.originalCycleId === requested.originalCycleId);
+      if (incumbents.length) {
+        const incumbent = incumbents.find((record) =>
+          isDeepStrictEqual(record.finalCapDelta, requested)) ?? incumbents[0]!;
+        return { created: false, reused: true, reason: 'final_cap_delta_cycle_incumbent',
+          run: consumerRow(incumbent), storeRoot };
       }
     }
     const matchesTargetIdentity = (record: PackReviewRunRecord) => matchesPackReviewRunInput(

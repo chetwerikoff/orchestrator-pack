@@ -6283,7 +6283,6 @@ const AMENDMENT_REASON_BINDING: Record<string, PackReviewAmendmentBinding> = {
   amendment_head_not_descendant: 'pr_head_lineage',
   amendment_binding_changed_before_pending: 'pr_head_lineage',
   amendment_pending_status_unverified: 'required_status',
-  amendment_digest_replayed: 'issue_body_digest',
   amendment_behavior_criteria_missing_or_invalid: 'issue_criteria',
   amendment_unverified_body_mismatch: 'issue_body_digest',
   amendment_tier_invalid: 'issue_criteria',
@@ -6582,9 +6581,6 @@ export async function maybeAdmitPackReviewBodyAmendment(
           return null;
         }
       } catch { /* Not a valid tier-only promotion. */ }
-    }
-    if (cycle.amendmentOrigin?.previouslyAdmittedBodyDigests.includes(nextDigest)) {
-      return confirmUnreviewedBodyNonSuccess('amendment_digest_replayed');
     }
     const oldCriteria = reviewBehaviorCriteria(oldBody);
     const newCriteria = reviewBehaviorCriteria(currentIssue.body);
@@ -6936,7 +6932,7 @@ export async function handoffFinalCapDeltaFindings(input: {
 }
 
 interface FinalCapDeltaOutcome {
-  state: 'clean' | 'findings' | 'unverified';
+  state: 'clean' | 'findings' | 'unverified' | 'observing';
   reason: string;
   runId?: string;
   fromSha?: string;
@@ -6999,17 +6995,25 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     }
     catch { return false; } // Missing Git proof is non-success, not an uncaught exception.
   };
-  const previous = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot })
-    .filter((r) => r.finalCapDelta?.originalRunId === original.id
-      && r.finalCapDelta.originalCycleId === opts.originalCycleId
+  const cycleDeltas = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot })
+    .filter((r) => r.finalCapDelta?.originalCycleId === opts.originalCycleId
       && r.canonicalRepository?.toLowerCase() === opts.repoSlug.toLowerCase()
-      && r.prNumber === opts.prNumber
+      && r.prNumber === opts.prNumber);
+  const incomplete = cycleDeltas.find((r) => !hasPersistedPackReviewVerdict(r)
+    || r.deliveryOutcomes.githubComment?.state !== 'succeeded');
+  if (incomplete) {
+    return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required',
+      runId: incomplete.id, fromSha: incomplete.finalCapDelta!.fromSha };
+  }
+  const previous = cycleDeltas.filter((r) => r.finalCapDelta?.originalRunId === original.id
       && r.resolvedReviewer === reviewer
-      && r.boundIssueSnapshotDigest === opts.issueDigest
       && isDeepStrictEqual(r.finalCapDelta.sourceSlotIds, sourceSlotIds)
       && hasPersistedPackReviewVerdict(r)
       && r.deliveryOutcomes.githubComment?.state === 'succeeded')
     .sort((a, b) => Date.parse(a.completedAtUtc ?? '') - Date.parse(b.completedAtUtc ?? ''));
+  if (previous.length !== cycleDeltas.length) {
+    return refused('final_cap_delta_review_chain_unverified');
+  }
   let frontier = original.targetSha;
   // Occurrences the arbiter decided `not-fixing` are not outstanding prior blockers.
   let unresolved: unknown[] = arbiterOutstandingFindings(original.findings);
@@ -7059,7 +7063,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   const settledHead = frontier;
   const carriedUnresolved = unresolved;
   if (!await ancestry(settledHead, opts.targetSha)) {
-    return refused('final_cap_delta_frontier_not_ancestor');
+    return cycleDeltas.length
+      ? { state: 'findings', reason: 'final_cap_delta_findings_bound_reached', fromSha: frontier }
+      : refused('final_cap_delta_frontier_not_ancestor');
   }
   const pureMerge = await finalCapPureSelectedBaseMerge(
     input.sourceRepoRoot, settledHead, opts.targetSha, selectedBaseRef);
@@ -7082,9 +7088,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     return { state: 'clean', reason: 'final_cap_pure_base_merge_verified',
       fromSha: settledHead, zeroCall: true };
   }
-  // At most one final-cap delta per original cycle may end with findings; the
-  // fix of those findings goes to the architect diff check, not another delta.
-  if (lastComplete?.reviewVerdict === 'findings') {
+  // Any completed delta spends the cycle-wide budget. Only exact reuse or
+  // proven equivalent carry above may avoid the existing architect check.
+  if (cycleDeltas.length) {
     return { state: 'findings', reason: 'final_cap_delta_findings_bound_reached', fromSha: frontier };
   }
   const contextDigest = sha256Bytes(stableJson({
@@ -7100,17 +7106,28 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     reviewer, sourceSlotIds, issueDigest: opts.issueDigest,
     contextDigest, priorFindings: unresolved,
   };
-  const existing = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot })
-    .filter((r) => r.finalCapDelta && r.prNumber === opts.prNumber
-      && r.targetSha === opts.targetSha);
-  if (existing.some((r) => !isDeepStrictEqual(r.finalCapDelta, delta))) {
-    return refused('final_cap_delta_same_head_context_changed');
+  // Scoped reconciliation uses the same claim as PR-led start. The claim
+  // is acquired only for an unused delta; exact verdict reuse needs no claim.
+  let scopedLease: ClaimLease | undefined;
+  if (!input.deltaClaimOwned) {
+    const trusted = resolveTrustedRunnerPaths();
+    scopedLease = await acquireClaimLease({
+      trustedPackRoot: trusted.trustedPackRoot, claimPath: trusted.claimPath,
+      projectId: opts.projectId, storeRoot: opts.storeRoot,
+      prNumber: opts.prNumber, headSha: opts.targetSha,
+      surface: 'pack-review-runner-reconcile', startReason: 'final-cap-delta',
+    });
+    if (!scopedLease.acquired) {
+      return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required' };
+    }
+    const lease = scopedLease;
+    input = { ...input, deltaClaimOwned: () => lease.owns(),
+      deltaBindClaimRun: (id) => lease.bindRunId(id) };
   }
-  if (existing.some((r) => !hasPersistedPackReviewVerdict(r))) {
-    return refused('final_cap_delta_original_attempt_requires_reconciliation');
-  }
+  let ownedRunId: string | undefined;
+  try {
   if (!input.deltaClaimOwned?.()) {
-    return refused('final_cap_delta_requires_claimed_pr_led_review');
+    return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required' };
   }
   if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha) !== opts.targetSha) {
     return refused('final_cap_delta_head_drift_before_review');
@@ -7140,13 +7157,15 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       ...(gptRound ? { reviewRound: gptRound,
         accountingVersion: gptRound.accountingVersion } : {}),
     });
-  } catch (error) { return refused('final_cap_delta_run_admission_failed: ' + describeError(error)); }
+  } catch { return refused('final_cap_delta_run_admission_failed'); }
   if (created.reused) {
     let persisted = getPackReviewRun(created.run.id,
       { projectId: opts.projectId, storeRoot: opts.storeRoot });
-    if (!persisted?.finalCapDelta || !isDeepStrictEqual(persisted.finalCapDelta, delta)
+    if (!persisted?.finalCapDelta || persisted.targetSha !== opts.targetSha
+        || !isDeepStrictEqual(persisted.finalCapDelta, delta)
         || !hasPersistedPackReviewVerdict(persisted)) {
-      return refused('final_cap_delta_incumbent_must_be_reconciled');
+      return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required',
+        runId: created.run.id };
     }
     if (persisted.deliveryOutcomes.githubComment?.state !== 'succeeded') {
       // Never reinvoke the reviewer for an existing journaled terminal.
@@ -7186,13 +7205,14 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
           return refused('final_cap_delta_original_comment_delivery_unconfirmed');
         }
       } catch (error) {
-        return refused('final_cap_delta_journal_delivery_requires_reconcile: ' + describeError(error));
+        return refused('final_cap_delta_journal_delivery_requires_reconcile');
       }
     }
     return { state: persisted.reviewVerdict === 'clean' ? 'clean' : 'findings',
       reason: 'final_cap_delta_exact_result_reused', runId: persisted.id, fromSha: frontier };
   }
   const run = created.run;
+  ownedRunId = run.id;
   input.deltaBindClaimRun?.(run.id);
   const trusted = resolveTrustedRunnerPaths();
   const budgetLedger = createReviewerBudgetLedger(process.env, Date.now());
@@ -7204,7 +7224,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   try {
     updatePackReviewRun(run.id, { status: 'preparing', latestRunStatus: 'preparing',
       runnerPid: process.pid }, { projectId: opts.projectId, storeRoot: opts.storeRoot });
-    if (!input.deltaClaimOwned()) throw new Error('final-cap reviewer claim lost');
+    if (!input.deltaClaimOwned?.()) throw new Error('final-cap reviewer claim lost');
     if (process.env.OPK_VITEST_HARNESS === '1' && !input.fixtureUseRealReviewWorktree
         && input.fixtureReviewStdout !== undefined) {
       worktree = input.sourceRepoRoot;
@@ -7310,13 +7330,22 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         }, { projectId: opts.projectId, storeRoot: opts.storeRoot });
       } catch { /* preserve any possible source send for existing census */ }
     }
-    return refused('final_cap_delta_review_unverified: ' + describeError(error));
+    return refused('final_cap_delta_review_unverified');
   } finally {
     if (worktree && worktree !== input.sourceRepoRoot) {
       const cleanup = await removeReviewWorktree(ctx, run.id, worktree, 'finally');
       if (cleanup !== 'removed' && cleanup !== 'absent') {
         process.stderr.write('[final-cap delta] checkout preserved for reconciliation: ' + cleanup + '\\n');
       }
+    }
+  }
+  } finally {
+    if (scopedLease?.acquired) {
+      try {
+        const records = listPackReviewRuns({ projectId: opts.projectId, storeRoot: opts.storeRoot });
+        await scopedLease.release(ownedRunId ? 'run_started' : 'failure',
+          records, 'final-cap scoped reconcile', ownedRunId);
+      } catch { /* Preserve the incumbent record/claim for existing observation. */ }
     }
   }
 }
@@ -7825,6 +7854,12 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
     }
   }
 
+  if (finalCapCurrentHeadCiGreen === false) {
+    return { prNumber, headSha: currentHead, finalCapSettlement: true, settled: false,
+      reason: 'final_cap_required_ci_not_green',
+      nextAction: 'Restore required CI to green on the exact current head before continuing final-cap settlement.' };
+  }
+
   // Observe H2 only after proving the original terminal and current Issue
   // binding. A refusal above retains B0/B1 quorum and historical evidence.
   if (unobservedDescendant) {
@@ -7913,7 +7948,7 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
             && trim(input.fixtureRequiredCiBaseAfterGate || selectedFinalCap.defaultBranch)
               === selectedFinalCap.defaultBranch;
         }
-        if (freshCiAndBase && selectedFinalCap && lane.ordinaryCleanDelta !== true
+        if (freshCiAndBase && selectedFinalCap
             && (process.env.OPK_VITEST_HARNESS !== '1'
             || input.fixtureRequiredCiChecks !== undefined
             || input.fixtureRequiredCiPolicy !== undefined)) {
@@ -8159,19 +8194,17 @@ async function reconcileFinalCapSettlement(input: ReconcileStalePackReviewRunsIn
         return {
           prNumber, headSha: currentTarget, finalCapSettlement: true, settled: false,
           reason: deltaOutcome.reason,
+          ...(deltaOutcome.state === 'observing' || deltaOutcome.state === 'findings'
+            ? { finalCapProgress: true } : {}),
           ...(deltaOutcome.runId ? { deltaRunId: deltaOutcome.runId } : {}),
           ...(findingsHandoff ? { findingsHandoff } : {}),
           nextAction: boundReached
             ? finalCapBoundReachedNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'findings'
             ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state)
-            : deltaOutcome.reason === 'final_cap_delta_requires_claimed_pr_led_review'
-            ? 'scoped reconcile holds no review claim for the final-cap delta on this head; run the PR-led claimed runner once: '
-              + packGptReviewCommand(options.projectId, prNumber)
-              + ' (it claims the head, then runs or reuses the delta; never resend uncertain output)'
-            : input.deltaClaimOwned?.()
-            ? 'reconcile the existing exact-head delta run/source census with scoped reconcile; the PR-led claim is already held, so do not rerun the PR-led runner; never resend uncertain output'
-            : 'reconcile the existing exact-head delta run/source census, or run the PR-led claimed runner once: ' + packGptReviewCommand(options.projectId, prNumber) + '; never resend uncertain output',
+            : deltaOutcome.state === 'observing'
+            ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
+            : 'Restore the missing original delta evidence or exact-head binding named by the reason before continuing; never resend uncertain output.',
         };
       }
       if (deltaOutcome.zeroCall && finalCapCurrentHeadCiGreen === false) {
