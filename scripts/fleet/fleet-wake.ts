@@ -2366,15 +2366,10 @@ function adviseMissingProjectKey(
       if (selection.handle && store.readParkedWakeEventStatus(keyFor('ORCH_HANDLE'))) store.clearParkedWakeEvent?.(keyFor('ORCH_HANDLE'));
     }
     if (!missing || store.hasParkedWakeEvent(keyFor(missing))) return;
-    // Consume this episode before any possible send, including an ambiguous receipt.
-    store.markParkedWakeEvent(keyFor(missing), 'attempted_unverified');
   } catch {
     if (missing) recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
     return;
   }
-  const message = 'Fleet configuration defect: selected project file has no ' + missing
-    + '; set the correct ' + missing + ' in the selected project file and verify the Run/coordinator pin.';
-  log(message);
   const architectIn = (census: readonly FleetTerminal[]): FleetTerminal | undefined => {
     if (!config.architectHandle) return undefined;
     const matches = census.filter((row) => row.handle === config.architectHandle);
@@ -2389,12 +2384,25 @@ function adviseMissingProjectKey(
   const architect = architectIn(terminals);
   let safe = false;
   try {
-    const fresh = listFleetTerminals(executor);
-    const current = architectIn(fresh);
-    safe = Boolean(architect && current && terminalsIdentity(architect) === terminalsIdentity(current)
-      && freshSendSafePane(architect, fresh, options, executor));
+    if (architect) {
+      const fresh = listFleetTerminals(executor);
+      const current = architectIn(fresh);
+      safe = Boolean(current && terminalsIdentity(architect) === terminalsIdentity(current)
+        && freshSendSafePane(architect, fresh, options, executor));
+    }
   } catch { /* No positive native witness. */ }
   if (missingProjectKey(readSelectedProjectFile(file)) !== missing) return;
+  try {
+    // Reserve only after positive revalidation, before a send or deliberate non-delivery.
+    // An ambiguous native receipt still consumes this episode.
+    store.markParkedWakeEvent(keyFor(missing), 'attempted_unverified');
+  } catch {
+    recordFleetDefect(options, log, 'advisory_mark_unwritable', missing);
+    return;
+  }
+  const message = 'Fleet configuration defect: selected project file has no ' + missing
+    + '; set the correct ' + missing + ' in the selected project file and verify the Run/coordinator pin.';
+  log(message);
   if (!architect || !safe) {
     recordFleetDefect(options, log, 'architect_advisory_unavailable', missing);
     return;
@@ -3426,6 +3434,36 @@ function mergePaneHistory(
   return paneStates;
 }
 
+/** Shared observation and two-tick admission for coordinator and outage banner paths. */
+function eligibleChatBanners(
+  chats: readonly ProjectChat[], config: FleetWakeConfig, store: FleetWakeStateStore,
+): ChatErrorBanner[] {
+  const observed = chats.filter((chat) => !chat.generating)
+    .flatMap((chat) => chat.banners.filter((banner) => banner.url === chat.url));
+  // The two-tick stall evidence is URL-identity-based, not a mutable CDP target.
+  const bannerIdentity = (banner: ChatErrorBanner) => localChatIdentity(banner.url, config)?.key ?? banner.url;
+  const stalledNow = observed.filter((banner) => banner.kind === 'stalled')
+    .map(bannerIdentity).sort();
+  const stalledBefore = new Set((store.readStalledSeen?.() ?? '').split('\n').filter(Boolean));
+  store.writeStalledSeen?.(stalledNow.join('\n'));
+  const seenUrls = new Set<string>();
+  return observed.filter((banner) => {
+    const identity = bannerIdentity(banner);
+    return (banner.kind !== 'stalled' || stalledBefore.has(identity))
+      && !seenUrls.has(identity) && Boolean(seenUrls.add(identity));
+  });
+}
+
+function pendingLocalChatWarnings(
+  banners: readonly ChatErrorBanner[], config: FleetWakeConfig, store: FleetWakeStateStore,
+): Array<{ readonly key: string; readonly url: string; readonly kind: ChatErrorBanner['kind'] }> {
+  return banners.flatMap((banner) => {
+    if (!isLocalPlaceholderUrl(banner.url)) return [];
+    const identity = localChatIdentity(banner.url, config);
+    return identity && !store.hasParkedWakeEvent(identity.key) ? [{ ...identity, kind: banner.kind }] : [];
+  });
+}
+
 export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise<FleetAlarmTickResult> {
   const { config } = options;
   const executor = options.executor ?? defaultOrcaExecutor;
@@ -3445,6 +3483,8 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
   } catch {
     log('DIAG handle=none incarnation=unknown state=unverified reason=fleet_census_unreadable evidence=terminal list --json: incomplete_or_malformed');
     log('terminal list unreadable');
+    // Selected-file evidence is independent of native census availability.
+    adviseMissingProjectKey(options, [], executor, store, log);
     return { state: 'unreadable', handle: 'terminal-list' };
   }
 
@@ -3523,6 +3563,10 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       const chatsWithoutCoordinator = config.chatCdpUrl && config.chatScope
         ? await (options.readChats ?? readProjectChats)(config.chatCdpUrl, config.chatScope).catch(() => []) : [];
       activeChats = chatsWithoutCoordinator;
+      const pendingLocal = pendingLocalChatWarnings(eligibleChatBanners(activeChats, config, store), config, store);
+      if (pendingLocal.length > 0) {
+        recordFleetDefect(options, log, coordinatorDefectReason(config), 'local_chat_warning');
+      }
       for (const chat of chatsWithoutCoordinator) {
         if (chat.generating || isLocalPlaceholderUrl(chat.url)) continue;
         for (const banner of chat.banners.filter((row) => row.url === chat.url)) {
@@ -3572,32 +3616,13 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       log(`${closed ? 'closed' : 'close failed for'} superseded chat ${chat.url}`);
     }
     activeChats = chats.filter((chat) => !superseded.has(chat));
-    const observed = activeChats.filter((chat) => !chat.generating)
-      .flatMap((chat) => chat.banners.filter((banner) => banner.url === chat.url));
-    // The two-tick stall evidence is URL-identity-based, not a mutable CDP target.
-    const bannerIdentity = (banner: ChatErrorBanner) => localChatIdentity(banner.url, config)?.key ?? banner.url;
-    const stalledNow = observed.filter((banner) => banner.kind === 'stalled')
-      .map(bannerIdentity).sort();
-    const stalledBefore = new Set((store.readStalledSeen?.() ?? '').split('\n').filter(Boolean));
-    store.writeStalledSeen?.(stalledNow.join('\n'));
-    const seenUrls = new Set<string>();
-    const banners = observed.filter((banner) => {
-      const identity = bannerIdentity(banner);
-      return (banner.kind !== 'stalled' || stalledBefore.has(identity))
-        && !seenUrls.has(identity) && Boolean(seenUrls.add(identity));
-    });
+    const banners = eligibleChatBanners(activeChats, config, store);
     const direct: Array<readonly [FleetTerminal, ChatErrorBanner]> = [];
     const routed: ChatErrorBanner[] = [];
-    const pendingLocal: Array<{ readonly key: string; readonly url: string; readonly kind: ChatErrorBanner['kind'] }> = [];
+    const pendingLocal = pendingLocalChatWarnings(banners, config, store);
     for (const banner of banners) {
-      if (isLocalPlaceholderUrl(banner.url)) {
-        const identity = localChatIdentity(banner.url, config);
-        if (identity && !store.hasParkedWakeEvent(identity.key)) {
-          pendingLocal.push({ ...identity, kind: banner.kind });
-        }
-        // Invalid/foreign local placeholders remain read-only diagnostic evidence.
-        continue;
-      }
+      // Invalid/foreign local placeholders remain read-only diagnostic evidence.
+      if (isLocalPlaceholderUrl(banner.url)) continue;
       const owner = boundChatBannerPane(banner, terminals, config);
       if (owner) direct.push([owner, banner]);
       // Missing/ambiguous bindings are silent, never coordinator-routed.

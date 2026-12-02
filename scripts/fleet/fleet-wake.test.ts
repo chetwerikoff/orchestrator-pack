@@ -1775,6 +1775,50 @@ describe('Issue #2471 local-chatgpt coordinator-only and one-attempt routing', (
     expect(withoutCoordinator.parkedWakeEvents.size).toBe(0);
   });
 
+  it.each(['error_banner', 'unloadable', 'stalled'] as const)(
+    '#2915 AC4 records only eligible local warnings without a coordinator: %s', async (kind) => {
+      const root = mkdtempSync(join(tmpdir(), 'fleet-2915-local-'));
+      try {
+        const shared = join(root, 'defects.log');
+        writeFileSync(shared, '');
+        const store = new MemoryWakeStore();
+        const cfg = config({ ...settings, defectLogPath: shared });
+        let now = Date.parse('2026-12-01T12:00:00Z');
+        const step = (rows: ProjectChat[], roster = terminals.slice(1)) => tick({
+          config: cfg, store, terminals: roster, screens: idle,
+          readChats: async () => rows, now: () => now,
+          readCurrentAssignments: () => [], readPackReviewRuns: () => [],
+        });
+        await step([]);
+        await step([row(local, kind, { generating: true }), row(local.replace(uuid1, 'bad-id'), kind),
+          row(local.replace('/project/test/', '/project/foreign/'), kind)]);
+        expect(readFileSync(shared, 'utf8')).toBe('');
+        const first = await step([row(local, kind)]);
+        expect(first.result.state).toBe('no_orchestrator');
+        expect(sends(first.calls)).toHaveLength(0);
+        if (kind === 'stalled') expect(readFileSync(shared, 'utf8')).toBe('');
+        const second = await step([row(local, kind)]);
+        expect(sends(second.calls)).toHaveLength(0);
+        expect(store.parkedWakeEvents.size).toBe(0);
+        const defect = readFileSync(shared, 'utf8');
+        expect(defect.trim().split('\n')).toHaveLength(1);
+        expect(defect).toContain('reason=coordinator_unavailable ');
+        expect(defect).toContain('context=local_chat_warning');
+        await step([row(local, kind)]);
+        expect(readFileSync(shared, 'utf8')).toBe(defect);
+        const recovered = await step([row(local, kind)], [...terminals]);
+        expect(sendsTo(recovered.calls, 'coord')).toHaveLength(1);
+        now += 86_400_000;
+        await step([row(local, kind)]);
+        await step([row(local, kind)]);
+        await step([]);
+        expect(readFileSync(shared, 'utf8')).toBe(defect);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('isolates local attempts from per-pane STOPPED state and fresh local IDs', async () => {
     const store = new MemoryWakeStore();
     const screens = { coord: 'idle', one: 'A decision is needed', two: 'working\nesc interrupt' };
@@ -7652,6 +7696,89 @@ describe('Issue #2915 fleet-wake configuration advisory and shared defect log', 
       expect(readFileSync(shared, 'utf8')).toContain('reason=architect_advisory_unavailable ');
     } finally {
       fixtureRuns.delete('run_2915');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2915 AC3/AC4 reports missing-key startup despite malformed native census once across restart', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-census-'));
+    try {
+      const pin = join(root, 'selected.env');
+      const shared = join(root, 'defects.log');
+      writeFileSync(pin, 'ORCH_HANDLE=coord\n');
+      writeFileSync(shared, '');
+      const settings = config({ coordinatorPinFile: pin, architectHandle: architect.handle, defectLogPath: shared });
+      const makeStore = () => new FileFleetWakeStateStore(settings.projectId, { XDG_RUNTIME_DIR: root });
+      const calls: string[][] = [];
+      const logs: string[] = [];
+      const executor: OrcaExecutor = (args) => {
+        calls.push([...args]);
+        return commandResult('malformed native census');
+      };
+      const now = () => Date.parse('2026-12-01T12:00:00Z');
+      let iterations = 0;
+      await expect(runFleetWakeLoop(settings, {
+        executor, store: makeStore(), log: (line) => logs.push(line), now,
+        listTerminalEnvelopes: () => [], readCurrentAssignments: () => [], readPackReviewRuns: () => [],
+        listOpenPulls: () => [], listUnreadRunMessages: () => [],
+        sleepMs: async () => { if (++iterations === 2) throw Error('bounded malformed census loop'); },
+      })).rejects.toThrow('bounded malformed census loop');
+      expect(advisoryLines(logs)).toHaveLength(1);
+      expect(advisoryLines(logs)[0]).toContain('set the correct OPK_RUN_ID');
+      expect(sends(calls)).toHaveLength(0);
+      const defect = readFileSync(shared, 'utf8');
+      expect(defect.trim().split('\n')).toHaveLength(1);
+      expect(defect).toContain('reason=architect_advisory_unavailable ');
+      expect(defect).toContain('context=OPK_RUN_ID');
+      const restarted = await tick({ config: settings, store: makeStore(), executor, screens: {},
+        now, readPackReviewRuns: () => [], readCurrentAssignments: () => [] });
+      expect(restarted.result.state).toBe('unreadable');
+      expect(advisoryLines(restarted.logs)).toHaveLength(0);
+      expect(sends(restarted.calls)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toBe(defect);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2915 AC3/AC4 leaves a transiently unreadable advisory recheck eligible after restart', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-recheck-'));
+    try {
+      const pin = join(root, 'selected.env');
+      const shared = join(root, 'defects.log');
+      writeFileSync(pin, 'ORCH_HANDLE=coord\n');
+      writeFileSync(shared, '');
+      const settings = config({ coordinatorPinFile: pin, architectHandle: architect.handle, defectLogPath: shared });
+      const makeStore = () => new FileFleetWakeStateStore(settings.projectId, { XDG_RUNTIME_DIR: root });
+      const screens = { coord: 'idle', [architect.handle]: 'idle' };
+      const roster = [coord, architect];
+      const base = fakeOrca(screens, [], roster);
+      let censusCount = 0;
+      const executor: OrcaExecutor = (args) => {
+        if (args[0] === 'terminal' && args[1] === 'list' && ++censusCount === 2) rmSync(pin);
+        return base(args);
+      };
+      const run = (store: FleetWakeStateStore, native = base) => tick({
+        config: settings, store, screens, terminals: roster, executor: native,
+        readCurrentAssignments: () => [], readPackReviewRuns: () => [],
+        now: () => Date.parse('2026-12-01T12:00:00Z'),
+      });
+      const refused = await run(makeStore(), executor);
+      expect(sends(refused.calls)).toHaveLength(0);
+      expect(advisoryLines(refused.logs)).toHaveLength(0);
+      expect(makeStore().hasParkedWakeEvent('missing-project-key:OPK_RUN_ID')).toBe(false);
+      expect(readFileSync(shared, 'utf8')).toBe('');
+      writeFileSync(pin, 'ORCH_HANDLE=coord\n');
+      const recovered = await run(makeStore());
+      expect(sendsText(recovered.calls, architect.handle)).toHaveLength(1);
+      expect(sendsText(recovered.calls, architect.handle)[0]?.join(' ')).toContain('OPK_RUN_ID');
+      expect(sendsText(recovered.calls, coord.handle)).toHaveLength(0);
+      expect(advisoryLines(recovered.logs)).toHaveLength(1);
+      const repeated = await run(makeStore());
+      expect(sends(repeated.calls)).toHaveLength(0);
+      expect(advisoryLines(repeated.logs)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toBe('');
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
