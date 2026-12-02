@@ -1,6 +1,6 @@
 // @vitest-ci-lane light
 // @vitest-pre-topology-seconds 120
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -4660,6 +4660,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       const comments = f.transports.sourceProofs.map((row) => row.comment);
       const reviews: GithubReviewSummary[] = [f.transports.review];
       const sends: PackGptSourceIdentity[] = [];
+      let compete: (() => Promise<void>) | undefined;
       const invocations = join(f.options.storeRoot, 'delta-invocations.jsonl');
       process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
       const sourceTransport: PackGptSourceCommentTransport = {
@@ -4699,14 +4700,29 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
             actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
             url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
             issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+          // The source comment exists, but the incumbent has not yet finished
+          // its census/journal. Run the competing production entrypoint here.
+          if (sends.length === 1) await compete?.();
         },
       };
-      const execute = async (body: string) => entry === 'scoped'
+      const execute = async (body: string, caller: 'scoped' | 'pr-led' = entry) => caller === 'scoped'
         ? (await reconcileStalePackReviewRuns({ ...input, fixtureIssueBody: body })).results
         : [await startPackReview({ ...input, fixtureIssueBody: body, headSha: g.h2,
           fixtureRepoSlug: repository, claimMode: 'acquire',
           fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      const otherEntry = entry === 'scoped' ? 'pr-led' : 'scoped';
+      let competingCalls = 0;
+      compete = async () => {
+        competingCalls++;
+        const competing = await execute(edited, otherEntry);
+        expect(competing, JSON.stringify(competing)).toContainEqual(expect.objectContaining({
+          reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+        }));
+        expect(competing.some((row) => row.statusPublished === true || row.settled === true)).toBe(false);
+        expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
+      };
       const first = await execute(edited);
+      expect(competingCalls).toBe(1);
       expect(first, JSON.stringify(first)).toContainEqual(expect.objectContaining({
         reason: 'final_cap_descendant_settled', statusPublished: true, publicationHeadSha: g.h2,
       }));
@@ -4731,8 +4747,107 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
       expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
       expect(reviews).toHaveLength(2);
+      const crossEntry = await execute(edited, otherEntry);
+      expect(crossEntry, JSON.stringify(crossEntry)).toContainEqual(expect.objectContaining({
+        statusPublished: true, publicationHeadSha: g.h2,
+      }));
+      expect(sends).toHaveLength(original.reviewRound!.cardinality);
+      expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
+      expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
+      expect(reviews).toHaveLength(2);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
     },
   );
+
+  it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: moved head observes unresolved original COMMENT without a replacement delta through %s', async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const reviewed = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+      const f = fixture({ frozenBodyOverride: reviewed, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const delta = completeFinalCapDelta(f, g.h2, reviewed, g.h1, undefined, 'clean', false);
+      const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+      const postReview = vi.fn(async () => { throw new Error('moved-head COMMENT forbidden'); });
+      const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+      const invocations = join(f.options.storeRoot, 'moved-head-invocations.jsonl');
+      process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
+      const input = {
+        ...f.input, fixtureCurrentPrHeadSha: g.h3, fixtureReviewCompareStatus: 'ahead',
+        fixtureIssueBody: reviewed, fixtureIssueTitle: '[T3] Synthetic final cap',
+        fixtureStrictDescendantTreeChanged: true,
+        fixtureChangedPaths: ['feature.txt', 'fix.txt'],
+        fixtureReviewStdout: cleanPayload(), fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview },
+      };
+      const results = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h3, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h3, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(results, JSON.stringify(results)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+      }));
+      expect(sends).not.toHaveBeenCalled();
+      expect(postReview).not.toHaveBeenCalled();
+      expect(existsSync(invocations)).toBe(false);
+      expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+      expect(getPackReviewRun(delta.id, f.options)?.deliveryOutcomes.githubComment?.state).not.toBe('succeeded');
+      expect(getPackReviewRun(delta.id, f.options)?.reviewRound?.sourceSlots).toEqual(delta.reviewRound?.sourceSlots);
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      expect(listPackReviewFinalCapRefusals(f.options)).toHaveLength(0);
+    },
+  );
+
+  it('Issue #2916: actual admission-time store access failure preserves the measured refusal result', async () => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const reviewed = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+    const f = fixture({ frozenBodyOverride: reviewed, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+    authenticateFinalCapOriginal(f);
+    const before = listPackReviewRuns(f.options).map((run) => run.id).sort();
+    const runsDir = join(f.options.storeRoot, 'runs');
+    const savedRuns = join(f.options.storeRoot, 'saved-runs');
+    const sends = vi.fn(async () => { throw new Error('reviewer invocation forbidden'); });
+    const claim = vi.fn(() => {
+      // The real run admission opens this directory after the ownership check.
+      // Replace it with a file so admission and refusal measurement both fail.
+      renameSync(runsDir, savedRuns);
+      writeFileSync(runsDir, 'synthetic admission obstruction');
+      return true;
+    });
+    const invocations = join(f.options.storeRoot, 'failed-admission-invocations.jsonl');
+    process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
+    try {
+      const result = await reconcileStalePackReviewRuns({
+        ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReviewCompareStatus: 'ahead',
+        fixtureIssueBody: reviewed, fixtureIssueTitle: '[T3] Synthetic final cap',
+        fixtureStrictDescendantTreeChanged: true,
+        fixtureChangedPaths: ['feature.txt', 'fix.txt'],
+        fixtureReviewStdout: cleanPayload(), fixtureBeforeGptSourceCommentCensus: sends,
+        deltaClaimOwned: claim,
+      });
+      expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        prNumber, headSha: g.h2, settled: false, reason: 'final_cap_delta_run_admission_failed',
+        refusalMeasurement: expect.objectContaining({
+          state: 'unrecorded', measurementFailure: 'store_access_or_write_failed',
+          projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+          headSha: g.h2, reason: 'final_cap_delta_run_admission_failed',
+        }),
+        nextAction: expect.stringContaining('existing pack-review run store'),
+      }));
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(sends).not.toHaveBeenCalled();
+      expect(existsSync(invocations)).toBe(false);
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+      expect(JSON.stringify(result)).not.toContain(runsDir);
+      expect(readFileSync(runsDir, 'utf8')).toBe('synthetic admission obstruction');
+    } finally {
+      if (existsSync(savedRuns)) {
+        rmSync(runsDir, { force: true });
+        renameSync(savedRuns, runsDir);
+      }
+    }
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(before);
+    expect(listPackReviewFinalCapRefusals(f.options)).toHaveLength(0);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+  });
 
   it('Issue #2916: scoped reconcile cannot spend the used delta budget on a later head', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');

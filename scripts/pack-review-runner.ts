@@ -9877,7 +9877,17 @@ export async function reconcileStalePackReviewRuns(
       results.push(mergedStatus);
     } else {
       const settlement = await reconcileFinalCapSettlement(input, { projectId, storeRoot, repoSlug });
-      if (settlement) results.push(settlement);
+      if (settlement) {
+        results.push(settlement);
+        const measurement = settlement.refusalMeasurement;
+        if (measurement && typeof measurement === 'object' && 'state' in measurement
+            && (measurement.state === 'unrecorded' || measurement.state === 'unconfirmed')) {
+          // The primary refusal and restoration action have already been produced.
+          // Further status repair would read the same unavailable store and could
+          // mask that result. Observe existing authority after access is restored.
+          return { ok: true, results };
+        }
+      }
     }
   }
 
