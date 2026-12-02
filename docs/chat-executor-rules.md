@@ -253,13 +253,15 @@ After every new commit or history rewrite:
   round. The pack-owned status projection writes
   `orchestrator-pack/pack-review=success` on the current head with
   `Required pack-review stage completed; no additional review round required.`
-  only while the original closing-Issue body remains verified against its
-  immutable reviewed binding, or the scope-only lane (live-body `allowed-roots` additions only)
-  in the [worker lifecycle](orchestration-runbook.md#worker-lifecycle-concise-reference)
-  is fully proven for this Issue/PR and exact fix head. A verified changed
-  behavior-criteria body instead requires current-head non-success status
-  write/read-back on first observation and one genuine digest-bound ordinary
-  continuation round; an unverified mismatch cannot inherit historical green.
+  only with authenticated reviewed criteria and independently valid live scope,
+  or a fully proven scope-only lane, as specified in the
+  [worker lifecycle](orchestration-runbook.md#worker-lifecycle-concise-reference).
+  Final-cap findings fixes get at most one non-consuming F..T batch in the active
+  cycle; after that, a later non-equivalent head requires the existing order-C
+  architect check. A verified changed behavior-criteria body requires current-head
+  non-success status write/read-back on first observation and an ordinary
+  digest-bound continuation cycle, even when returning to historical criteria.
+  An unverified mismatch cannot inherit historical green.
   The pre-observation interval may still display the previous same-SHA green;
   no watcher or new gate is implied;
 - direct connected-GitHub reviews remain exact-commit evidence and do not

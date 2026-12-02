@@ -6314,7 +6314,7 @@ type PackReviewAmendmentBinding = 'issue_criteria' | 'issue_body_digest' | 'immu
 
 const AMENDMENT_BINDING_NEXT_ACTION: Record<PackReviewAmendmentBinding, string> = {
   issue_criteria: 'restore the reviewed Issue behavior criteria as exactly one nonempty `## Acceptance criteria` or `## Fix criteria` section (or publish one genuine behavior amendment) with a valid authoritative tier, then rerun scoped reconcile; do not reset the cycle or send a new review',
-  issue_body_digest: 'restore the linked Issue body to the reviewed immutable bytes or amend only its allowed-roots scope on the live Issue, then rerun scoped reconcile; do not reset the cycle or send a new review',
+  issue_body_digest: 'restore the original immutable snapshot evidence and the live linked Issue criteria, then rerun scoped reconcile; preserve the historical review and do not resend its sources',
   immutable_terminal: 'reconcile the original exact-head terminal and its immutable record, then rerun scoped reconcile; do not reset the cycle or send a new review',
   pr_head_lineage: 'observe the open PR head (a strict descendant of the reviewed head) and make the PR body bind exactly one Issue (one Closes #N, or one Part of #N when there is no closing reference), then rerun scoped reconcile; do not reset the cycle or send a new review',
   scope_proof_witness: 'restore the original credentialed sources and canonical terminal REVIEW, and keep the live Issue scope-only amended (actual PR paths admitted, behavior criteria unchanged), then rerun scoped reconcile; do not send a new review',
@@ -7561,7 +7561,10 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
   // GPT T1 source-final path uses the same strict-descendant proof as T2/T3.
   const sourceBoundT1 = priorRun.resolvedReviewer === 'gpt'
     && frozenLogicalGptSourceIdentity(priorRun);
-  // The unique-C proof precedes the H1-only ancestry veto on both entries.
+  const usedDelta = logicalAccounting && listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
+    .some((run) => run.finalCapDelta?.originalCycleId === authority.cycle?.cycleId
+      && run.prNumber === prNumber && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase());
+  // Once the cycle budget is spent, the delta path owns later-head routing.
   let rebasedC: VerifiedRebasedC | undefined;
   if (logicalFinalFindings && (authority.cycle.frozenTier !== 'T1' || sourceBoundT1)
       && authority.terminal && currentHead !== authority.terminal.targetSha) {
@@ -7571,7 +7574,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       currentHeadSha: currentHead,
       fixtureReviewCompareStatus: input.fixtureReviewCompareStatus,
     });
-    if (strict) {
+    if (strict && !usedDelta) {
       try {
         if (!(await verifiedStrictDescendantTreeChanged(
           input, authority.terminal.targetSha, currentHead,
@@ -7586,7 +7589,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           nextAction: 'restore current-head Git tree proof, then rerun reconcile' };
       }
     }
-    if (!strict) {
+    if (!strict && !usedDelta) {
       try {
         rebasedC = await proveUniqueRebasedC(input, options, prNumber,
           authority.terminal.targetSha, currentHead);
@@ -8211,7 +8214,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     // The distinct rewritten-C lane can be reused on the exact already
     // published head only after re-proving its original full C witness.
     // A later H3 cannot inherit H2's publication or its C proof.
-    if (completedFinalFindings && !rebasedC
+    if (completedFinalFindings && !rebasedC && !usedDelta
         && authority.cycle?.settlementKind === undefined
         && authority.publication?.headSha === authority.currentHeadSha
         && authority.publication.terminalRunId === priorRun.id) {

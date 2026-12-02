@@ -134,6 +134,9 @@ A code-required
 findings fix advances to a proven strict-descendant head with green required CI;
 an independently credentialed final-cap Issue-only scope correction can instead
 settle on the original head through scoped reconcile and its original cap.
+Use the final-cap rules in the execution runbook: one non-consuming delta batch
+per active criteria cycle, then order C for a later non-equivalent head. Do not
+resend uncertain sources or treat a criteria-equal Issue edit as a new cycle.
 A completed review stage stays complete; smoke/CI-only changes do not reopen it. The manager never manufactures scheduler `ready_for_review` state or
 delegates required smoke to a separate smoke actor.
 

@@ -2112,7 +2112,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
       const result = await reconcileStalePackReviewRuns(f.request(originalBody + 'new authoritative requirement\n'));
       expect(result.results).toContainEqual(expect.objectContaining({
         settled: false, reason: 'final_cap_issue_body_amended',
-        nextAction: expect.stringContaining('a nonqualifying mismatch must retain a non-success status'),
+        nextAction: expect.stringContaining('Establish the active cycle criteria'),
       }));
       expect(f.statusWrites).not.toContain('success');
       expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.reviewStageComplete)
@@ -2218,7 +2218,7 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
     });
     expect(outcome).toMatchObject({
       ok: false, created: false, reason: 'final_cap_issue_body_amended',
-      nextAction: expect.stringContaining('a nonqualifying mismatch must retain a non-success status'),
+      nextAction: expect.stringContaining('Establish the active cycle criteria'),
     });
     expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle)
       .toMatchObject({ cycleId: beforeCycle, consumedRoundOrdinals: [1] });
@@ -2545,13 +2545,13 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
         });
     });
 
-    it('heading spelling alone is not a behavior change and keeps non-success; mixed, duplicate and empty criteria name the accepted headings and recover', async () => {
+    it('heading spelling alone is not a behavior change; mixed, duplicate and empty criteria name the accepted headings and recover', async () => {
       const f = fixture('codex', acceptanceBody('original'), true);
       const h = harness(f);
       // Same criteria text under the other heading spelling: no fabricated change.
       expect(await maybeAdmitPackReviewBodyAmendment(h.request(fixBody('original')), admitOptions(f)))
-        .toMatchObject({ amendmentAdmission: false, reason: 'amendment_unverified_body_mismatch' });
-      expect(h.getStatus()).toBe('error');
+        .toBeNull();
+      expect(h.getStatus()).toBe('success');
       for (const bad of [
         `${fixBody('amended')}\n## Acceptance criteria\n- both\n`,
         `${fixBody('amended')}\n## Fix criteria\n- twice\n`,
