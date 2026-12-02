@@ -4649,8 +4649,13 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(source).not.toContain('review-cycle reset');
   });
 
-  it.each(['scoped', 'pr-led'] as const)(
-    'Issue #2916: criteria-equal edit invokes all original delta sources once through %s', async (entry) => {
+  it.each([
+    { entry: 'scoped', lateSource: false },
+    { entry: 'pr-led', lateSource: false },
+    { entry: 'scoped', lateSource: true },
+    { entry: 'pr-led', lateSource: true },
+  ] as const)(
+    'Issue #2916: criteria-equal edit invokes all original delta sources once through $entry (late source=$lateSource)', async ({ entry, lateSource }) => {
       const g = finalCapDeltaBoundGraph('linear');
       const reviewed = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
       const edited = reviewed.replace('r12', 'r13').replace('## Acceptance criteria',
@@ -4660,6 +4665,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       const comments = f.transports.sourceProofs.map((row) => row.comment);
       const reviews: GithubReviewSummary[] = [f.transports.review];
       const sends: PackGptSourceIdentity[] = [];
+      let withheld: PackGptSourceGithubComment | undefined;
       let compete: (() => Promise<void>) | undefined;
       const invocations = join(f.options.storeRoot, 'delta-invocations.jsonl');
       process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
@@ -4696,20 +4702,25 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
           sends.push(identity);
           const id = 29161000 + sends.length;
           const timestamp = new Date().toISOString();
-          comments.push({ id, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+          const comment: PackGptSourceGithubComment = { id, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
             actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
             url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
-            issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+            issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` };
+          if (lateSource && identity.slotId === original.reviewRound!.sourceSlots.at(-1)!.slotId) {
+            withheld = comment;
+          } else {
+            comments.push(comment);
+          }
           // The source comment exists, but the incumbent has not yet finished
           // its census/journal. Run the competing production entrypoint here.
           if (sends.length === 1) await compete?.();
         },
       };
-      const execute = async (body: string, caller: 'scoped' | 'pr-led' = entry) => caller === 'scoped'
-        ? (await reconcileStalePackReviewRuns({ ...input, fixtureIssueBody: body })).results
-        : [await startPackReview({ ...input, fixtureIssueBody: body, headSha: g.h2,
+      const execute = async (body: string, caller: 'scoped' | 'pr-led' = entry, head = g.h2) => caller === 'scoped'
+        ? (await reconcileStalePackReviewRuns({ ...input, fixtureIssueBody: body, fixtureCurrentPrHeadSha: head })).results
+        : [await startPackReview({ ...input, fixtureIssueBody: body, headSha: head, fixtureCurrentPrHeadSha: head,
           fixtureRepoSlug: repository, claimMode: 'acquire',
-          fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+          fixturePostReviewHeadSha: head, fixturePostReviewPrBody: input.fixturePrBody })];
       const otherEntry = entry === 'scoped' ? 'pr-led' : 'scoped';
       let competingCalls = 0;
       let competing: Awaited<ReturnType<typeof execute>> | undefined;
@@ -4719,7 +4730,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         competing = await execute(edited, otherEntry);
         competingDeltas = listPackReviewRuns(f.options).filter((row) => row.finalCapDelta);
       };
-      const first = await execute(edited);
+      let first = await execute(edited);
       // Assert outside the source census callback: its production error handling
       // deliberately converts callback exceptions to source-census conflicts.
       expect(competingCalls).toBe(1);
@@ -4730,6 +4741,41 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(competingDeltas).toHaveLength(1);
       expect(competingDeltas[0]?.reviewVerdict).toBeUndefined();
       expect(competingDeltas[0]?.journalOutcome?.state).not.toBe('persisted');
+      if (lateSource) {
+        expect(first, JSON.stringify(first)).toContainEqual(expect.objectContaining({
+          reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+        }));
+        const incumbent = listPackReviewRuns(f.options).find((row) => row.finalCapDelta)!;
+        expect(incumbent.reviewVerdict).toBeUndefined();
+        expect(incumbent.reviewRound?.settledSourceCount).toBeUndefined();
+        expect(sends).toHaveLength(original.reviewRound!.cardinality);
+        expect(reviews).toHaveLength(1);
+        expect(f.statuses.some((row) => row.state === 'success')).toBe(false);
+        // Simulate the original owner disappearing and the existing grace
+        // expiring. All invocations already occurred; no replacement is sent.
+        updatePackReviewRun(incumbent.id, { runnerPid: 99999999 }, f.options);
+        vi.useFakeTimers({ toFake: ['Date'], now: new Date(Date.now() + (packReviewRunStaleMinutes() + 2) * 60_000) });
+        try {
+          const waiting = await execute(edited, 'scoped');
+          expect(waiting, JSON.stringify(waiting)).toContainEqual(expect.objectContaining({
+            reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+          }));
+          const partial = getPackReviewRun(incumbent.id, f.options)!;
+          expect(partial.reviewVerdict).toBeUndefined();
+          expect(partial.journalOutcome?.state).not.toBe('persisted');
+          expect(partial.reviewRound?.settledSourceCount).toBeUndefined();
+          expect(reviews).toHaveLength(1);
+          expect(f.statuses.some((row) => row.state === 'success')).toBe(false);
+          expect(listPackReviewFinalCapRefusals(f.options)).toHaveLength(0);
+          // Only the original source becomes observable, with its original
+          // identity and bytes. Recovery must credential it, not launch it.
+          expect(withheld).toBeDefined();
+          comments.push(withheld!);
+          first = await execute(edited, 'scoped');
+        } finally {
+          vi.useRealTimers();
+        }
+      }
       expect(first, JSON.stringify(first)).toContainEqual(expect.objectContaining({
         reason: 'final_cap_descendant_settled', statusPublished: true, publicationHeadSha: g.h2,
       }));
@@ -4758,6 +4804,19 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(crossEntry, JSON.stringify(crossEntry)).toContainEqual(expect.objectContaining({
         statusPublished: true, publicationHeadSha: g.h2,
       }));
+      expect(sends).toHaveLength(original.reviewRound!.cardinality);
+      expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
+      expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
+      expect(reviews).toHaveLength(2);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      const statusCount = f.statuses.length;
+      const later = await execute(edited, otherEntry, g.h3);
+      expect(later, JSON.stringify(later)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(later.some((row) => row.statusPublished === true || row.settled === true)).toBe(false);
+      expect(f.statuses.slice(statusCount).some((row) => row.state === 'success')).toBe(false);
       expect(sends).toHaveLength(original.reviewRound!.cardinality);
       expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
       expect(listPackReviewRuns(f.options).filter((row) => row.finalCapDelta)).toHaveLength(1);
@@ -5046,6 +5105,51 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(f.statuses).toHaveLength(1);
   });
 
+  it.each(['unavailable', 'malformed'] as const)(
+    'Issue #2916: %s live head refusal records the requested PR without a historical SHA and restores the reused delta', async (mode) => {
+      const f = unchangedDescendantFixture();
+      const delta = completeFinalCapDelta(f, HEAD, revisedBody);
+      f.input.fixtureCurrentPrHeadSha = HEAD;
+      f.input.fixtureReviewCompareStatus = 'ahead';
+      const originalIds = listPackReviewRuns(f.options).map((run) => run.id).sort();
+      const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+      const blocked = await reconcileStalePackReviewRuns({
+        ...f.input, fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureReadCurrentPrHead: async () => {
+          if (mode === 'unavailable') throw new Error('synthetic head read outage');
+          return 'not-a-sha';
+        },
+      });
+      const refused = blocked.results.find((row) => row.reason === 'final_cap_settlement_head_not_observed');
+      expect(refused, JSON.stringify(blocked)).toMatchObject({
+        prNumber, settled: false,
+        nextAction: expect.stringContaining('Restore the live GitHub PR head read'),
+        refusalMeasurement: { state: 'recorded' },
+      });
+      expect(refused).not.toHaveProperty('headSha');
+      const reopened = listPackReviewFinalCapRefusals(f.options);
+      expect(reopened).toHaveLength(1);
+      expect(reopened[0]).toMatchObject({
+        projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+        reason: 'final_cap_settlement_head_not_observed',
+      });
+      expect(reopened[0]).not.toHaveProperty('headSha');
+      expect(f.statuses.some((row) => row.state === 'success')).toBe(false);
+      const restored = await reconcileStalePackReviewRuns({
+        ...f.input, fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureReadCurrentPrHead: async () => HEAD,
+      });
+      expect(restored.results, JSON.stringify(restored)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_descendant_settled', statusPublished: true, publicationHeadSha: HEAD,
+      }));
+      expect(sends).not.toHaveBeenCalled();
+      expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(originalIds);
+      expect(getPackReviewRun(delta.id, f.options)?.reviewRound?.sourceSlots).toEqual(delta.reviewRound?.sourceSlots);
+      expect(listPackReviewFinalCapRefusals(f.options)).toEqual(reopened);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    },
+  );
+
   it('Issue #2451: strict descendant retries failed publication without a second settlement', async () => {
     const f = unchangedDescendantFixture();
     // Ancestry alone is not enough: this is the persisted, authenticated
@@ -5058,6 +5162,13 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(first.results).toContainEqual(expect.objectContaining({
       settled: false, reason: 'status_not_published',
       detail: expect.stringContaining('offline descendant status failure'),
+      refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
+    }));
+    const originalRuns = listPackReviewRuns(f.options);
+    const refusals = listPackReviewFinalCapRefusals(f.options);
+    expect(refusals).toContainEqual(expect.objectContaining({
+      projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+      headSha: HEAD, reason: 'status_not_published',
     }));
     const before = readPackReviewAuthority(prNumber, f.options);
     expect(before?.cycle).toMatchObject({ state: 'closed', reviewStageComplete: true, consumedRoundOrdinals: [1, 2] });
@@ -5070,6 +5181,9 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(f.statuses).toContainEqual(expect.objectContaining({ state: 'success' }));
     expect(readPackReviewAuthority(prNumber, f.options)?.transitionSeq).toBe(before!.transitionSeq + 1);
     expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort())
+      .toEqual(originalRuns.map((run) => run.id).sort());
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual(refusals);
   });
 
 

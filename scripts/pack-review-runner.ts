@@ -4787,12 +4787,25 @@ async function recoverStaleGptSourceComments(options: {
     };
   }
   const settlePartialAfterGrace = options.input.settlePartialAfterGrace ?? true;
-  const degradedEligible = round.cardinality === 3
+  // A final-cap delta is one batch of every originally authorized slot.
+  // Generic T3 degraded recovery must not turn its incomplete census into
+  // a clean verdict (or discard a late original source).
+  const degradedEligible = !options.run.finalCapDelta && round.cardinality === 3
     && (round.accountingVersion !== PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
       || round.tier === 'T3');
-  const requiredSourceCount = round.settledSourceCount
-    ?? (degradedEligible && graceExpired && settlePartialAfterGrace ? 2 : round.cardinality);
+  const requiredSourceCount = options.run.finalCapDelta ? round.cardinality
+    : round.settledSourceCount
+      ?? (degradedEligible && graceExpired && settlePartialAfterGrace ? 2 : round.cardinality);
   if (usableSourceCount < requiredSourceCount) {
+    if (options.run.finalCapDelta) {
+      return {
+        recovered: false,
+        reason: 'final_cap_delta_incumbent_observation_required',
+        hydratedSourceCount, usableSourceCount, graceExpired,
+        missingFirstAttemptIdentities,
+        nextAction: 'Observe or restore the missing original delta source comments and their exact invocation identities; do not resend the batch.',
+      };
+    }
     // A failed actor lookup, incomplete comment page, or conflicting identity
     // is not proof that the corresponding GitHub comment is absent.
     if (uncertainSourceObservations.length > 0) {
@@ -7692,9 +7705,21 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
       || authority.currentHeadSha !== authority.terminal.targetSha);
   if (!logicalFinalFindings && !completedFinalFindings && authority.cycle.state !== 'at_cap_continuation_required') return null;
 
-  const currentHead = await readCheckedReviewPrHead(
-    input, options.repoSlug, prNumber, authority.currentHeadSha,
-  );
+  let currentHead: string;
+  try {
+    currentHead = await readCheckedReviewPrHead(
+      input, options.repoSlug, prNumber, authority.currentHeadSha,
+    );
+    if (!/^[0-9a-f]{40}$/.test(currentHead)) throw new Error('live head unavailable');
+  } catch {
+    // No live SHA has been established. Attribute this refusal to the actual
+    // requested PR, not the historical authority's head.
+    return {
+      prNumber, finalCapSettlement: true, settled: false,
+      reason: 'final_cap_settlement_head_not_observed',
+      nextAction: 'Restore the live GitHub PR head read for this PR, then observe/reconcile the original run; do not resend.',
+    };
+  }
   // An unverified descendant cannot consume the original terminal authority.
   // Treat the observed head as a candidate until the immutable Issue body (or
   // exact §11 exception) is verified. Preserve the old terminal on refusal.
@@ -8999,6 +9024,19 @@ export async function reconcileStalePackReviewRuns(
         storeRoot,
         repoSlug,
       });
+      if (!recovery.recovered && run.finalCapDelta && run.reviewRound?.reviewer === 'gpt') {
+        // Keep the original delta census observable. Ordinary stale-round
+        // failure/status/slot-retry paths do not own this non-consuming run.
+        // In particular a moved head does not authorize another batch.
+        results.push({
+          runId: run.id, terminalized: false, statusReconciled: false,
+          reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+          hydratedSourceCount: recovery.hydratedSourceCount,
+          usableSourceCount: recovery.usableSourceCount,
+          nextAction: 'Observe or restore the original delta source census and COMMENT delivery; do not resend or replace the run.',
+        });
+        continue;
+      }
       if (!recovery.recovered && deadRunnerPublishedSources) {
         // Without every published source the existing stale recovery owns it.
         results.push({
