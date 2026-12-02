@@ -34,7 +34,7 @@ import {
 import { resolveWakeSupervisorStateRoot } from '../pr2-foundation/wake-supervisor-state-root.ts';
 import {
   HANDOFF_SCHEMA, COMPLETION_MODE, RECEIPT_LOCATOR_SCHEMA, TERMINAL_SCHEMA, invocationReceiptLocatorPath,
-  readPredecessorReceiptLocator, type HandoffReceipt,
+  readHandoffReceipt, readPredecessorReceiptLocator, type HandoffReceipt,
 } from '../flow-manager-long-running-child.ts';
 import {
   currentWorkerAssignment, listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath,
@@ -93,7 +93,7 @@ class MemoryWakeStore implements FleetWakeStateStore {
   }
   hasParkedWakeEvent(key: string): boolean {
     return this.parkedWakeEvents.has(key) && (this.eventStatus.get(key) !== 'attempted_unverified'
-      || ['terminal-path:', 'gone-issue:', 'park-uncertain:'].some((prefix) => key.startsWith(prefix))
+      || ['terminal-path:', 'gone-issue:', 'park-uncertain:', 'missing-project-key:'].some((prefix) => key.startsWith(prefix))
       || (this.attemptedAt.has(key) && Date.now() - this.attemptedAt.get(key)! < 5 * 60_000));
   }
   hasParkedWakeEventPrefix(prefix: string): boolean {
@@ -3111,6 +3111,57 @@ describe('Issue #2556 stale-only selected-project pack-review fleet backstop', (
     expect(calls).toHaveLength(1);
   });
 
+  it.each([false, true])('#2915 AC1 settles closed/merged stale review once across restart (merged=%s)', async (merged) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-review-'));
+    try {
+      const run = makeRun();
+      const readNamedPull = vi.fn((_repository: string, number: number) => ({
+        number, headSha: run.targetSha, state: 'closed' as const, merged,
+      }));
+      const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
+        ok: true, results: [],
+      }));
+      const input = {
+        terminals: [] as readonly FleetTerminal[], screens: {},
+        config: config({ selectedRepository: repository }),
+        readPackReviewRuns: () => [run], resolveSelectedReviewProject: selected,
+        readCurrentAssignments: () => [], readNamedPull, reconcilePackReview,
+      };
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const first = await tick({ ...input, store });
+      const second = await tick({ ...input, store });
+      const third = await tick({ ...input, store: new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root }) });
+      expect(readNamedPull).toHaveBeenCalledTimes(1);
+      expect(reconcilePackReview).not.toHaveBeenCalled();
+      expect(run.status).toBe('reviewing');
+      expect(first.logs.filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(1);
+      expect([...second.logs, ...third.logs].filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(0);
+      await tick({ ...input, store, readPackReviewRuns: () => [makeRun({ id: 'prr-2915-distinct' })] });
+      expect(readNamedPull).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['open', 'unknown'] as const)('#2915 AC1 retains stale reconcile for %s PR state', async (state) => {
+    const run = makeRun();
+    const readNamedPull = vi.fn((_repository: string, number: number) => state === 'open'
+      ? { number, headSha: run.targetSha, state: 'open' as const, merged: false } : undefined);
+    const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
+      ok: true, results: [],
+    }));
+    const input = {
+      terminals: [] as readonly FleetTerminal[], screens: {}, store: new MemoryWakeStore(),
+      config: config({ selectedRepository: repository }),
+      readPackReviewRuns: () => [run], resolveSelectedReviewProject: selected,
+      readCurrentAssignments: () => [], readNamedPull, reconcilePackReview,
+    };
+    await tick(input);
+    await tick(input);
+    expect(readNamedPull).toHaveBeenCalledTimes(2);
+    expect(reconcilePackReview).toHaveBeenCalledTimes(2);
+  });
+
   it('rejects missing, contradictory, foreign and observation-only repository identities', async () => {
     const run = makeRun();
     const calls: string[] = [];
@@ -4916,7 +4967,7 @@ describe('Issue #2687: original receipt association never replaces GPT completio
     ...updates,
   });
   const perform = (
-    envelope: TerminalEnvelopeEvent, store = new MemoryWakeStore(),
+    envelope: TerminalEnvelopeEvent, store: FleetWakeStateStore = new MemoryWakeStore(),
     overrides: Partial<Parameters<typeof tick>[0]> = {},
   ) => tick({
     executor: executor(), screens: { coord: 'idle', one: parked },
@@ -4983,6 +5034,87 @@ describe('Issue #2687: original receipt association never replaces GPT completio
     expect(one.logs.filter((line) => line.startsWith('no bindable owner for terminal envelope'))).toHaveLength(1);
     const again = await perform(failure, unowned, noRow);
     expect(again.logs.filter((line) => line.startsWith('no bindable owner'))).toHaveLength(0);
+  });
+
+  it('#2915 AC2 settles real aged envelopes before owner checks and preserves fresh/unknown evidence', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-envelope-'));
+    try {
+      const writeEnvelope = (name: string, terminalAt: string, invocationId: string) => {
+        const handoffPath = join(root, name + '-handoff.json');
+        const envelopePath = join(root, name + '-terminal.json');
+        const boundReceipt = {
+          ...receipt, run_identity: 'run-2915-' + name, attempt_identity: 'attempt-2915-' + name,
+          invocation_id: invocationId,
+        };
+        writeFileSync(handoffPath, JSON.stringify(boundReceipt));
+        writeFileSync(envelopePath, JSON.stringify({
+          schema: TERMINAL_SCHEMA,
+          run_identity: boundReceipt.run_identity, attempt_identity: boundReceipt.attempt_identity,
+          observed_invocation_id: invocationId, terminal_at: terminalAt, handoff_receipt_path: handoffPath,
+          lifecycle_outcome: 'incident', turn_result_state: 'rate_limit',
+          terminal_handle: owner.handle, cwd: receipt.child_cwd,
+        }));
+        return { handoffPath, envelopePath };
+      };
+      const old = writeEnvelope('old', '2026-10-21T12:00:00.000Z', 'inv-a');
+      const readReceipt = vi.fn(readHandoffReceipt);
+      const scan = () => listTerminalEnvelopes(root);
+      expect(scan().find((row) => row.path === old.envelopePath)?.terminalAt).toBe('2026-10-21T12:00:00.000Z');
+      const makeStore = () => new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const store = makeStore();
+      const run = (current: FleetWakeStateStore) => perform(event(), current, {
+        listTerminalEnvelopes: scan, extra: { ...ownerSeams, readOriginalHandoffReceipt: readReceipt },
+      });
+      const oldReads = () => readReceipt.mock.calls.filter(([path]) => path === old.handoffPath).length;
+      const first = await run(store);
+      expect(first.logs.filter((line) => line.includes('aged terminal envelope settled'))).toHaveLength(1);
+      expect(textTo(first.calls, owner.handle)).toHaveLength(0);
+      expect(oldReads()).toBe(1);
+      const again = await run(store);
+      const restarted = await run(makeStore());
+      expect(oldReads()).toBe(1);
+      expect([...again.logs, ...restarted.logs].filter((line) => line.includes('aged terminal envelope settled'))).toHaveLength(0);
+      writeEnvelope('fresh', '2026-10-22T12:00:00.000Z', 'inv-a');
+      const fresh = await run(makeStore());
+      expect(textTo(fresh.calls, owner.handle)).toHaveLength(1);
+      expect(oldReads()).toBe(1);
+      writeEnvelope('unknown', 'not-a-timestamp', 'inv-b');
+      const unknown = await run(makeStore());
+      expect(textTo(unknown.calls, owner.handle)).toHaveLength(1);
+      expect(oldReads()).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2915 AC2 keeps unowned-envelope diagnostics settled across restart without retiring the envelope', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-unowned-'));
+    try {
+      const handoffPath = join(root, 'unowned-handoff.json');
+      const envelopePath = join(root, 'unowned-terminal.json');
+      writeFileSync(handoffPath, JSON.stringify(receipt));
+      writeFileSync(envelopePath, JSON.stringify({
+        schema: TERMINAL_SCHEMA,
+        run_identity: receipt.run_identity, attempt_identity: receipt.attempt_identity,
+        observed_invocation_id: 'inv-a', handoff_receipt_path: handoffPath,
+        lifecycle_outcome: 'incident', turn_result_state: 'rate_limit',
+        terminal_handle: owner.handle, cwd: receipt.child_cwd,
+      }));
+      const makeStore = () => new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const run = (store: FleetWakeStateStore, owned: boolean) => perform(event(), store, {
+        listTerminalEnvelopes: () => listTerminalEnvelopes(root),
+        readCurrentAssignments: () => owned ? [assignment] : [],
+        extra: { ...ownerSeams, readOriginalHandoffReceipt: readHandoffReceipt },
+      });
+      const first = await run(makeStore(), false);
+      const next = await run(makeStore(), false);
+      expect(first.logs.filter((line) => line.startsWith('no bindable owner'))).toHaveLength(1);
+      expect(next.logs.filter((line) => line.startsWith('no bindable owner'))).toHaveLength(0);
+      const recovered = await run(makeStore(), true);
+      expect(textTo(recovered.calls, owner.handle)).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('Issue #2773: a foreign launcher handle with the exact observed ID is an ordinary partial triplet', async () => {
@@ -7441,6 +7573,140 @@ describe('Issue #2908: unverified manager still gets its own producer wake, and 
       expect(text).toContain('PARKED on [redacted]');
       for (const secret of secrets) expect(line).not.toContain(secret);
       expect(text).not.toMatch(/[\u001b\u0000-\u001f\u202e]/u);
+    }
+  });
+});
+
+
+describe('Issue #2915 fleet-wake configuration advisory and shared defect log', () => {
+  const architect: FleetTerminal = {
+    handle: 'architect-2915', title: 'Claude architect', worktreePath: primary,
+    incarnationId: 'arch-2915-inc', status: 'running', agentIdentity: 'claude',
+  };
+  const coord = terminals[0]!;
+  const unit = terminals[1]!;
+  const advisoryLines = (logs: readonly string[]) => logs.filter((line) => line.includes('Fleet configuration defect:'));
+  const sendsText = (calls: readonly string[][], handle: string) =>
+    sendsTo(calls, handle).filter((row) => row.includes('--text'));
+
+  it('#2915 AC3 uses the real selected file, consumes one episode durably and rearms only after correction', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-config-'));
+    try {
+      const pin = join(root, 'selected.env');
+      const shared = join(root, 'defects.log');
+      writeFileSync(shared, '');
+      writeFileSync(pin, 'ORCH_HANDLE=coord\n');
+      const settings = config({ coordinatorPinFile: pin, architectHandle: architect.handle, defectLogPath: shared });
+      const makeStore = () => new FileFleetWakeStateStore(settings.projectId, { XDG_RUNTIME_DIR: root });
+      const startup = async (store: FleetWakeStateStore) => {
+        const calls: string[][] = [];
+        const logs: string[] = [];
+        let iterations = 0;
+        await expect(runFleetWakeLoop(settings, {
+          executor: fakeOrca({ coord: 'idle', [architect.handle]: 'idle' }, calls, [coord, architect]),
+          store, log: (line) => logs.push(line), listTerminalEnvelopes: () => [],
+          readCurrentAssignments: () => [], listOpenPulls: () => [], readPackReviewRuns: () => [],
+          listUnreadRunMessages: () => [], readNamedPull: () => undefined,
+          sleepMs: async () => { if (++iterations === 2) throw Error('bounded 2915 loop'); },
+        })).rejects.toThrow('bounded 2915 loop');
+        return { calls, logs };
+      };
+      const first = await startup(makeStore());
+      expect(sendsText(first.calls, architect.handle)).toHaveLength(1);
+      expect(sendsText(first.calls, architect.handle)[0]?.join(' ')).toContain('OPK_RUN_ID');
+      expect(sendsText(first.calls, coord.handle)).toHaveLength(0);
+      expect(advisoryLines(first.logs)).toHaveLength(1);
+      const restarted = await startup(makeStore());
+      expect(sendsText(restarted.calls, architect.handle)).toHaveLength(0);
+      expect(advisoryLines(restarted.logs)).toHaveLength(0);
+      const run = (store: FleetWakeStateStore, roster: readonly FleetTerminal[] = [coord, architect, unit],
+        screen = 'PARKED on time 2026-10-22T11:43:00Z') => tick({
+        config: settings, store, terminals: roster,
+        screens: { coord: 'idle', [architect.handle]: 'idle', one: screen },
+        readCurrentAssignments: () => [], readPackReviewRuns: () => [],
+        now: () => Date.parse('2026-10-22T11:44:00Z'),
+      });
+      const independent = await run(makeStore());
+      expect(sendsText(independent.calls, unit.handle)).toHaveLength(1);
+      expect(sendsText(independent.calls, coord.handle)).toHaveLength(0);
+      writeFileSync(pin, 'OPK_RUN_ID=run_2915\n');
+      const missingHandle = await run(makeStore());
+      expect(sendsText(missingHandle.calls, architect.handle)).toHaveLength(1);
+      expect(sendsText(missingHandle.calls, architect.handle)[0]?.join(' ')).toContain('ORCH_HANDLE');
+      expect(advisoryLines(missingHandle.logs)).toHaveLength(1);
+      expect(sendsText(missingHandle.calls, coord.handle)).toHaveLength(0);
+      expect(advisoryLines((await run(makeStore())).logs)).toHaveLength(0);
+      fixtureRuns.set('run_2915', coord.handle);
+      writeFileSync(pin, 'OPK_RUN_ID=run_2915\nORCH_HANDLE=coord\n');
+      const valid = await run(makeStore(), [coord, architect, unit], 'done');
+      expect(sendsText(valid.calls, coord.handle).length).toBeGreaterThan(0);
+      expect(advisoryLines(valid.logs)).toHaveLength(0);
+      writeFileSync(pin, 'ORCH_HANDLE=coord\n');
+      const newEpisode = await run(makeStore());
+      expect(sendsText(newEpisode.calls, architect.handle)).toHaveLength(1);
+      expect(advisoryLines(newEpisode.logs)).toHaveLength(1);
+      writeFileSync(pin, 'OPK_RUN_ID=run_2915\n');
+      const unsafe = await run(makeStore(), [coord, { ...architect, title: 'zsh', agentIdentity: 'shell' }]);
+      expect(sendsText(unsafe.calls, architect.handle)).toHaveLength(0);
+      expect(sendsText(unsafe.calls, coord.handle)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toContain('reason=architect_advisory_unavailable ');
+    } finally {
+      fixtureRuns.delete('run_2915');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2915 AC4 appends one line per reason/day across project state and restart, not per event', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-log-'));
+    try {
+      const shared = join(root, 'defects.log');
+      writeFileSync(shared, 'prior retained entry\n');
+      let now = Date.parse('2026-12-01T23:59:59Z');
+      const projects = ['fleet-2915-a', 'fleet-2915-b'];
+      const settings = (projectId: string) => config({
+        projectId, coordinatorPinFile: join(root, projectId + '.env'),
+        architectHandle: architect.handle, defectLogPath: shared,
+      });
+      const store = (projectId: string) => new FileFleetWakeStateStore(projectId, { XDG_RUNTIME_DIR: root });
+      for (const project of projects) writeFileSync(settings(project).coordinatorPinFile!, 'ORCH_HANDLE=coord\n');
+      const run = (projectId: string, current: FleetWakeStateStore, fail = false,
+        roster: readonly FleetTerminal[] = [coord, architect, unit], screen = 'done') => {
+        const screens = { coord: 'idle', [architect.handle]: 'idle', one: screen };
+        const base = fakeOrca(screens, [], roster);
+        const executor: OrcaExecutor = (args) => fail && args[0] === 'terminal' && args[1] === 'send'
+          ? commandResult('', false) : base(args);
+        return tick({ config: settings(projectId), store: current, terminals: roster, screens, executor,
+          now: () => now, readCurrentAssignments: () => [], readPackReviewRuns: () => [] });
+      };
+      const reasonLines = (reason: string) => readFileSync(shared, 'utf8').split('\n')
+        .filter((line) => line.includes('reason=' + reason + ' '));
+      const a = projects[0]!;
+      const b = projects[1]!;
+      const firstStore = store(a);
+      await run(a, firstStore);
+      await run(a, firstStore);
+      await run(a, store(a));
+      await run(b, store(b));
+      expect(reasonLines('missing_opk_run_id')).toHaveLength(1);
+      expect(reasonLines('missing_opk_run_id')[0]).toContain('2026-12-01');
+      now += 2000;
+      await run(a, store(a));
+      await run(b, store(b));
+      expect(reasonLines('missing_opk_run_id')).toHaveLength(2);
+      expect(reasonLines('missing_opk_run_id')[1]).toContain('2026-12-02');
+      fixtureRuns.set('run_2915', coord.handle);
+      for (const project of projects) writeFileSync(settings(project).coordinatorPinFile!, 'OPK_RUN_ID=run_2915\nORCH_HANDLE=coord\n');
+      await run(a, store(a), true);
+      await run(b, store(b), true);
+      expect(reasonLines('native_send_failed')).toHaveLength(1);
+      const before = readFileSync(shared, 'utf8');
+      const quiet = await run(a, store(a), false, [coord, architect]);
+      expect(sendsText(quiet.calls, coord.handle)).toHaveLength(0);
+      expect(readFileSync(shared, 'utf8')).toBe(before);
+      expect(before.startsWith('prior retained entry\n')).toBe(true);
+    } finally {
+      fixtureRuns.delete('run_2915');
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
