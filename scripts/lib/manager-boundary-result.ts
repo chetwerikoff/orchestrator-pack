@@ -44,11 +44,15 @@ export interface ManagerNextAction {
   argv: string[];
 }
 
-// A contract defect requests a new manager execution invocation, never a resend or the same argv.
+// A new manager execution invocation, never a resend or the same argv. A contract defect carries it
+// bare; a recoverable never-sent or dead turn (#2921) also names the chat and the GitHub-reconciled baseline.
+export const MANAGER_FRESH_INVOCATION_CHATS = ['new', 'same-if-loadable-else-new'] as const;
 export interface ManagerFreshExecutionAction {
   kind: 'fresh-execution-invocation';
   producer: string;
   resend_allowed: false;
+  chat?: typeof MANAGER_FRESH_INVOCATION_CHATS[number];
+  baseline?: 'github-reconciled';
 }
 
 export type ZeroSendCauseClass = 'transient' | 'deterministic-input' | 'state-conflict';
@@ -76,7 +80,7 @@ export interface ManagerRecoverableResult {
   cause: string;
   blocker?: string;
   reason?: ManagerZeroSendReason;
-  nextAction: ManagerNextAction;
+  nextAction: ManagerNextAction | ManagerFreshExecutionAction;
 }
 
 export interface ManagerExternalPauseResult {
@@ -190,6 +194,20 @@ export function validateManagerNextAction(value: unknown): string[] {
   return errors;
 }
 
+function validateRecoverableFreshInvocation(value: unknown): string[] {
+  const action = value as Record<string, unknown>;
+  const errors: string[] = [];
+  if (!nonEmpty(action.producer)) errors.push('fresh invocation nextAction.producer must be non-empty');
+  if (action.resend_allowed !== false) errors.push('fresh invocation nextAction.resend_allowed must be false');
+  if (!MANAGER_FRESH_INVOCATION_CHATS.includes(action.chat as typeof MANAGER_FRESH_INVOCATION_CHATS[number])) {
+    errors.push('fresh invocation nextAction.chat must be new or same-if-loadable-else-new');
+  }
+  if (action.baseline !== 'github-reconciled') {
+    errors.push('fresh invocation nextAction.baseline must be github-reconciled');
+  }
+  return errors;
+}
+
 function validateReason(value: unknown): string[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return ['manager result.reason must be an object'];
   const reason = value as Record<string, unknown>;
@@ -272,7 +290,9 @@ export function validateManagerResult(value: unknown, options: { boundary?: bool
       }
     } else {
       if (nextAction === null) errors.push('recoverable manager result.nextAction must be non-null');
-      else errors.push(...validateManagerNextAction(nextAction));
+      else if ((nextAction as Record<string, unknown>)?.kind === 'fresh-execution-invocation') {
+        errors.push(...validateRecoverableFreshInvocation(nextAction));
+      } else errors.push(...validateManagerNextAction(nextAction));
     }
   }
   if (Object.prototype.hasOwnProperty.call(result, 'reason')) errors.push(...validateReason(result.reason));
@@ -317,7 +337,7 @@ export function managerRecoverableResult(input: {
   cause: string;
   blocker?: string;
   reason?: ManagerZeroSendReason;
-  nextAction: ManagerNextAction;
+  nextAction: ManagerNextAction | ManagerFreshExecutionAction;
 }): ManagerRecoverableResult {
   const result: ManagerRecoverableResult = {
     ok: false,

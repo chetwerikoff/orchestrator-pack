@@ -5,6 +5,7 @@ import {
   CONVERSATION_LOAD_ERROR_HEADING_SELECTOR,
   classifyProductWall,
   classifyConversationProductWall,
+  isConversationLengthLimitBanner,
   observeHeldPageConversation429,
   heldPage429Diagnostic,
   probeConversationLoadError,
@@ -851,4 +852,55 @@ describe('Issue #2651 exact-owned complete GET evidence on incumbent held Page',
     witness.dispose();
   });
 
+});
+
+// Issue #2921: alert text captured read-only from chat 6b103bb8 (tab F409D53F); the composer stays rendered.
+const CAPTURED_LENGTH_ALERT_TEXT = "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.\nStart new chat";
+
+describe('Issue #2921 conversation-length page', () => {
+  const surface = (text: string, selector = '[role="alert"]', composer = true) =>
+    ({ composer, text, parts: [{ selector, text }] });
+
+  it('classifies the captured banner as conversation_length_limit with the composer present', () => {
+    const leaveScope = enterExecutionRecoveryProductWallScope();
+    try {
+      expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT))).toEqual({
+        state: 'recovery_required', cause: 'conversation_length_limit',
+      });
+      expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT, '[role="alert"]', false))).toEqual({
+        state: 'recovery_required', cause: 'conversation_length_limit',
+      });
+      expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT.replace("'", '\u2019')))).toEqual({
+        state: 'recovery_required', cause: 'conversation_length_limit',
+      });
+    } finally {
+      leaveScope();
+    }
+  });
+
+  it('keys on the alert node and its Start new chat button, never on quoted text elsewhere', () => {
+    const leaveScope = enterExecutionRecoveryProductWallScope();
+    try {
+      const none = { wall_kind: 'none', matched_text: 'none', matched_selector: 'none' };
+      expect(classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT, '[role="dialog"]'))).toEqual(none);
+      expect(classifyProductWall(surface("You've reached the maximum length for this conversation."))).toEqual(none);
+      expect(classifyProductWall(surface('Start new chat'))).toEqual(none);
+    } finally {
+      leaveScope();
+    }
+    expect(isConversationLengthLimitBanner(CAPTURED_LENGTH_ALERT_TEXT)).toBe(true);
+    expect(isConversationLengthLimitBanner('Network error\nRetry')).toBe(false);
+  });
+
+  it('is not an execution product-error cause, so no same-chat continuation applies', () => {
+    const leaveScope = enterExecutionRecoveryProductWallScope();
+    try {
+      const wall = classifyProductWall(surface(CAPTURED_LENGTH_ALERT_TEXT));
+      expect(wall).toMatchObject({ cause: 'conversation_length_limit' });
+      expect(['message_delivery_timed_out', 'product_network_error', 'message_stream_error',
+        'stream_recovery_polling_timed_out', 'product_error_banner']).not.toContain((wall as { cause: string }).cause);
+    } finally {
+      leaveScope();
+    }
+  });
 });
