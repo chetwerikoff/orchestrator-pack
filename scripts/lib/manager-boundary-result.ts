@@ -4,6 +4,7 @@ export const MANAGER_NEXT_ACTION_KINDS = [
   'execute-observe-owned-turn',
   'execute-github-first-read-only',
   'execute-review-runner-read-only',
+  'execute-fresh-invocation',
 ] as const;
 
 export type ManagerNextActionKind = typeof MANAGER_NEXT_ACTION_KINDS[number];
@@ -42,6 +43,8 @@ export interface ManagerNextAction {
   kind: ManagerNextActionKind;
   binding: ManagerActionBinding;
   argv: string[];
+  /** argv is the GitHub read prerequisite, not the fresh Browser-GPT invocation. */
+  freshInvocation?: { count: 1; conversation: 'same-if-usable' | 'new-chat'; instruction: string };
 }
 
 // A contract defect requests a new manager execution invocation, never a resend or the same argv.
@@ -187,6 +190,11 @@ export function validateManagerNextAction(value: unknown): string[] {
   if (!Array.isArray(action.argv) || action.argv.length === 0 || action.argv.some((item) => !nonEmpty(item))) {
     errors.push('nextAction.argv must be a non-empty string vector');
   }
+  if (action.kind === 'execute-fresh-invocation') {
+    const fresh = action.freshInvocation as Record<string, unknown> | undefined;
+    if (!fresh || fresh.count !== 1 || !['same-if-usable', 'new-chat'].includes(String(fresh.conversation))
+      || !nonEmpty(fresh.instruction)) errors.push('nextAction.freshInvocation must name one fresh invocation');
+  } else if (action.freshInvocation !== undefined) errors.push('freshInvocation requires execute-fresh-invocation');
   return errors;
 }
 
@@ -283,12 +291,14 @@ export function managerNextAction(input: {
   kind: ManagerNextActionKind;
   binding: ManagerActionBinding;
   argv: readonly string[];
+  freshInvocation?: ManagerNextAction['freshInvocation'];
 }): ManagerNextAction {
   const action: ManagerNextAction = {
     schema: MANAGER_NEXT_ACTION_SCHEMA,
     kind: input.kind,
     binding: { ...input.binding },
     argv: [...input.argv],
+    ...(input.freshInvocation ? { freshInvocation: { ...input.freshInvocation } } : {}),
   };
   const errors = validateManagerNextAction(action);
   if (errors.length) throw new Error('invalid manager nextAction: ' + errors.join('; '));
@@ -389,6 +399,7 @@ export function evaluateManagerBoundary(input: {
   if (errors.length) return { result: contractDefect(input.producer, errors), exitCode: 5 };
   const result = readable as ManagerResult;
   if (!result.ok && result.nextAction !== null && 'argv' in result.nextAction
+    && result.nextAction.kind !== 'execute-fresh-invocation'
     && sameArgv(result.nextAction.argv, input.currentArgv)) {
     // Only the execute probe's identity-bound owned-generation classification
     // authorizes repeating its read-only inspect after the existing watcher wake.

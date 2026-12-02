@@ -7949,6 +7949,30 @@ describe('Issue #1990 late-banner execute-Issue recovery', () => {
     return { page, retryClicks, sendClicks, close, getSends: () => (sent ? 1 : 0) };
   }
 
+  it.each([false, true])('#2921 maximum length before/after dispatch (after=%s)', async (afterSend) => {
+    mocks.readStableInput.mockImplementationOnce(() => stableTurnInput('PROMPT-2921'));
+    const fake = recoveryPage(['generating', 'banner']);
+    const visible = () => !afterSend || fake.getSends() > 0;
+    const productLocator = () => ({
+      evaluateAll: async (fn: (nodes: any[], selector: string) => boolean, selector: string) => fn(
+        visible() ? [{ closest: () => null, getClientRects: () => [{}] }] : [], selector),
+    });
+    const oldText = fake.page.getByText.bind(fake.page);
+    const oldRole = fake.page.getByRole.bind(fake.page);
+    fake.page.getByText = (name: string, options: unknown) => name === 'You have reached the maximum length for this conversation'
+      ? productLocator() : oldText(name, options);
+    fake.page.getByRole = (role: string, options: { name?: string }) => role === 'button' && options?.name === 'Start new chat'
+      ? productLocator() : oldRole(role, options);
+    const outcome = await runExistingChat(fake.page, join(integrationStateDir, 'length-limit-' + afterSend + '.txt'));
+    expect(outcome.result).toMatchObject({ state: 'recovery_required', scope: 'conversation',
+      cause: 'conversation_length_limit', send_count: afterSend ? 1 : 0 });
+    if (afterSend) expect(outcome.result.send_attempted).toBe(true);
+    expect(outcome.result.next_action).toContain('one new chat');
+    expect(outcome.result.next_action).toContain('GitHub-reconciled baseline');
+    expect(fake.getSends()).toBe(afterSend ? 1 : 0);
+    expect(fake.retryClicks).not.toHaveBeenCalled();
+  });
+
   it('emits recovery_required on the first poll where the successor-turn banner is visible', async () => {
     const actual = await vi.importActual<typeof import('./ui-adapter.ts')>('./ui-adapter.ts');
     vi.mocked(uiAdapter.productStatusText).mockImplementation(actual.productStatusText);

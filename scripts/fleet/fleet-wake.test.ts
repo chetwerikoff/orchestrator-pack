@@ -8021,3 +8021,19 @@ describe('Issue #2915 fleet-wake configuration advisory and shared defect log', 
     }
   });
 });
+
+
+describe('#2921 maximum-length fleet guidance', () => {
+  it('uses new-chat guidance for the captured text in both wake paths', () => {
+    const banner = {
+      kind: 'error_banner' as const, url: 'https://chatgpt.com/c/synthetic-2921',
+      text: 'You have reached the maximum length for this conversation', retry: false,
+    };
+    for (const message of [managerBannerMessage(banner), fleetAlarmMessage('idle', [], [banner])]) {
+      expect(message).toContain('new chat');
+      expect(message).toContain('reconciled baseline');
+      expect(message).not.toContain('Доделай и сообщи статус');
+      expect(message).not.toContain('same chat');
+    }
+  });
+});

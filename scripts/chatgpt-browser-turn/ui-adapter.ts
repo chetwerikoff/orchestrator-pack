@@ -498,6 +498,34 @@ async function boundedRead<T>(operation: Promise<T>, timeoutMs: number): Promise
   }
 }
 
+// #2921: this is a conversation-level terminal surface, not an owned reply error.
+export const CONVERSATION_LENGTH_LIMIT_TEXT = 'You have reached the maximum length for this conversation';
+
+export function isConversationLengthLimitBanner(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, ' ');
+  return normalized === CONVERSATION_LENGTH_LIMIT_TEXT
+    || normalized === CONVERSATION_LENGTH_LIMIT_TEXT + ' Start new chat';
+}
+
+/** The exact visible product text AND its new-chat control, outside message content. */
+export async function probeConversationLengthLimit(page: any, remainingMs: number): Promise<boolean> {
+  const budget = Math.min(remainingMs, EXECUTION_RECOVERY_EVIDENCE_READ_CAP_MS);
+  if (budget <= 0) return false;
+  try {
+    const visibleOutsideMessage = (locator: any): Promise<boolean> => locator.evaluateAll(
+      (nodes: Element[], messageSelector: string) => nodes.some(node =>
+        !node.closest(messageSelector) && node.getClientRects().length > 0
+        && (typeof node.checkVisibility !== 'function' || node.checkVisibility({ visibilityProperty: true }))),
+      MESSAGE_NODE_SELECTOR,
+    );
+    const [banner, button] = await boundedRead(Promise.all([
+      visibleOutsideMessage(page.getByText(CONVERSATION_LENGTH_LIMIT_TEXT, { exact: true })),
+      visibleOutsideMessage(page.getByRole('button', { name: 'Start new chat', exact: true })),
+    ]), budget);
+    return banner && button;
+  } catch { return false; }
+}
+
 async function delay(page: any, milliseconds: number): Promise<void> {
   if (milliseconds <= 0) return;
   if (typeof page?.waitForTimeout === 'function') {

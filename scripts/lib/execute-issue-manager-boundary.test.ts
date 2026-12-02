@@ -101,9 +101,9 @@ describe('execute-Issue manager boundary', () => {
     ].sort());
   });
 
-  it('keeps execute next actions closed and read-only', () => {
+  it('keeps execute next actions closed, with an explicit fresh-invocation action', () => {
     expect(MANAGER_NEXT_ACTION_KINDS.filter((kind) => kind.startsWith('execute-'))).toEqual([
-      'execute-observe-owned-turn', 'execute-github-first-read-only', 'execute-review-runner-read-only',
+      'execute-observe-owned-turn', 'execute-github-first-read-only', 'execute-review-runner-read-only', 'execute-fresh-invocation',
     ]);
     expect(validateManagerResult({
       ok: false, cause: 'invalid', nextAction: {
@@ -1577,5 +1577,43 @@ describe('#2907 cut reply is neither completed nor reobserved', () => {
       expect(evaluated.result).toMatchObject({ ok: false, cause: 'external:content_authority_conflict' });
     }
     expect(classifyExecuteIssueManagerRecord({ ...harvested, reply_complete: true }, bound)).toMatchObject({ exitCode: 0 });
+  });
+});
+
+
+describe('#2921 captured terminal recovery (safe field projections)', () => {
+  it.each([
+    ['issue-2916-continue-09-terminal.json', 'driver_error', 'browser_operation_timeout:locator_count', 0, 'not-sent', 'read-only first: [redacted]', 'same-if-usable'],
+    ['issue-2916-continue-12-terminal.json', 'no_reply', 'dead_turn_page_evidence', 1, 'landed', null, 'new-chat'],
+    ['issue-2916-product-error-13-terminal.json', 'ui_contract_mismatch', 'owned_conversation_render_mismatch', 0, 'not-sent', null, 'same-if-usable'],
+  ] as const)('%s has one fresh invocation rather than a read-only dead end', (_capture, state, cause, send_count, delivery, next_action, conversation) => {
+    const terminal = {
+      schema: TERMINAL_SCHEMA, completion_mode: COMPLETION_MODE, lifecycle_outcome: 'incident',
+      turn_result_state: state, turn_result_cause: cause, send_count, delivery, next_action,
+    };
+    for (const record of [terminal, turn(state, { cause, send_count, delivery, next_action })]) {
+      const result = classifyExecuteIssueManagerRecord(record, context);
+      expect(result).toMatchObject({ exitCode: 3, result: { ok: false, cause: 'execute_fresh_invocation',
+        nextAction: { kind: 'execute-fresh-invocation', freshInvocation: { count: 1, conversation } } } });
+      expect(result.result).not.toHaveProperty('pause');
+      expect(JSON.stringify(result)).toContain('GitHub-reconciled baseline');
+      expect(JSON.stringify(result)).toContain('one fresh invocation now');
+    }
+  });
+
+  it('routes a length-limit refusal to a new chat, without calling possible delivery unsent', () => {
+    for (const delivery of ['not-sent', 'POSSIBLY_DELIVERED']) {
+      const result = classifyExecuteIssueManagerRecord(turn('recovery_required', {
+        cause: 'conversation_length_limit', scope: 'conversation', send_count: 0, delivery,
+        send_attempted: delivery !== 'not-sent',
+      }), context);
+      expect(result).toMatchObject({ exitCode: 3, result: {
+        nextAction: { kind: 'execute-fresh-invocation', freshInvocation: { count: 1, conversation: 'new-chat' } },
+      } });
+    }
+    const uncertain = classifyExecuteIssueManagerRecord(turn('driver_error', {
+      cause: 'browser_operation_timeout:locator_count', send_count: 0, send_attempted: true, delivery: 'POSSIBLY_DELIVERED',
+    }), context);
+    expect(uncertain.result.nextAction?.kind).not.toBe('execute-fresh-invocation');
   });
 });

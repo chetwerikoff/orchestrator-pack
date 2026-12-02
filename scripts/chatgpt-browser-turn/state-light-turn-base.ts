@@ -112,6 +112,7 @@ import {
   probeAccountLoadError,
   productStatusText,
   probeConversationLoadError,
+  probeConversationLengthLimit,
   projectConversationUrlMatchesProject,
   CONTINUE_GENERATING_BUTTON_NAME,
   locateContinueGeneratingControl,
@@ -3931,6 +3932,9 @@ async function waitForComposer(
   while (true) {
     let remainingMs = readinessDeadline - Date.now();
     if (remainingMs <= 0) break;
+    if (await probeConversationLengthLimit(page, remainingMs)) {
+      return { state: 'recovery_required', cause: 'conversation_length_limit' };
+    }
     try {
       const surface = await productStatusText(page, Math.min(MAX_LOCAL_READ_WAIT_MS, remainingMs));
       const wall = classifyStateLightProductWall(surface);
@@ -4681,6 +4685,31 @@ async function runTurnCore(
     if (!ok) journalWriteFailed = true;
   };
 
+  const newChatAfterDeadConversation = (): string => {
+    const target = boundGithubTarget();
+    const selected = target ? target.repo + ' ' + target.kind + ' #' + target.number : 'the live Task/Issue';
+    return 'Reconcile ' + selected + ' on GitHub, including the Issue-bound PR/branch, current head and prior effects. '
+      + 'The current Task+Dispatch owner must start one new chat (--new-chat) with that GitHub-reconciled baseline '
+      + 'and a fresh invocation identity under existing send authority; do not replay the original prompt or infer non-delivery.';
+  };
+  const returnConversationLengthLimit = (): TurnRunOutcome => {
+    incident('invocation_blocker', 'conversation_length_limit', 'new_chat_after_github_reconciliation');
+    const conversation = pageConversationUrl(page);
+    return {
+      page, browser, cleanupAction: 'preserve',
+      result: compactResult(
+        'recovery_required', 'conversation', 'conversation_length_limit',
+        invocationId, profileKey, sendCount, pollCount, navigation, incidents,
+        {
+          ...(conversation ? { conversation_id: conversation } : {}),
+          ...(sendAttempted ? { send_attempted: true } : {}),
+          next_action: newChatAfterDeadConversation(),
+        },
+        journalWriteFailed,
+      ),
+    };
+  };
+
   let preSendComposerState = 'not_probed';
   let observedProductErrorText = '';
   let held429Witness: HeldPage429Witness | undefined;
@@ -5214,6 +5243,9 @@ async function runTurnCore(
           observeProductWall,
         );
       }
+      if (readiness.state !== 'ready' && readiness.cause === 'conversation_length_limit') {
+        return returnConversationLengthLimit();
+      }
       return readiness;
     };
 
@@ -5379,6 +5411,9 @@ async function runTurnCore(
         // page until the existing invocation deadline, without granting Send
         // while its user history or generation state is still unproven.
         beforeBrowserAction();
+        if (await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now())) {
+          return returnConversationLengthLimit();
+        }
         if (Date.now() >= invocationDeadlineMs) {
           return returnOwnedConversationRenderMismatch(
             page, browser, invocationId, profileKey, sendCount, pollCount,
@@ -5674,8 +5709,10 @@ async function runTurnCore(
       // Baseline = the final refreshed pre-SEND head (or Issue digest), at the actual dispatch boundary.
       await recordGithubEffectBaseline();
       assertFreshOwner();
+      if (await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now())) return returnConversationLengthLimit();
       delivery = await sendAction();
-      if (delivery.sendCount === 0
+      let lengthLimitAfterDispatch = await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now());
+      if (!lengthLimitAfterDispatch && delivery.sendCount === 0
         && delivery.witness === 'unproven'
         && delivery.preDispatchTimeoutProven === true
         && Date.now() < preDispatchCutoffMs
@@ -5692,10 +5729,12 @@ async function runTurnCore(
           assertFreshOwner();
           if (Date.now() < preDispatchCutoffMs) {
             delivery = await sendAction();
+            lengthLimitAfterDispatch = await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now());
           }
         }
       }
       if (delivery.sendCount === 0) {
+        if (lengthLimitAfterDispatch) return returnConversationLengthLimit();
         if (browserOrPageDefinitelyLost(page, browser)) {
           deliveryProofPendingRecovery = true;
           return null;
@@ -5723,7 +5762,7 @@ async function runTurnCore(
         profileKey, invocationId, phase: 'sent_unbound', reason: 'send_observed_fresh_chat',
         sendCount, sendWitness: 'numeric_send_count',
       });
-      return null;
+      return lengthLimitAfterDispatch ? returnConversationLengthLimit() : null;
     };
 
     // #2854: one same-Page reload for an affirmatively zero-dispatch pre-Send C4 failure, then the
@@ -5961,9 +6000,11 @@ async function runTurnCore(
       const existingSendHeadFailure = sendCount === 0 && !sendAttempted ? await capturePrAuthorSendHead() : null;
       if (existingSendHeadFailure) return existingSendHeadFailure;
       await recordGithubEffectBaseline();
+      if (await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now())) return returnConversationLengthLimit();
       let delivery = await dispatchExisting(sendWaitMs);
+      let lengthLimitAfterDispatch = await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now());
       let repeated = false;
-      if (hasSendButton && delivery.sendCount === 0 && delivery.witness === 'unproven'
+      if (!lengthLimitAfterDispatch && hasSendButton && delivery.sendCount === 0 && delivery.witness === 'unproven'
         && delivery.preDispatchTimeoutProven === true
         && await existingRetryDomGuards({
           page, browser, composer, targetChatUrl: normalizeConversationUrl(config.chatUrl ?? ''),
@@ -5981,10 +6022,11 @@ async function runTurnCore(
           if (repeatWaitMs > 0) {
             repeated = true;
             delivery = await dispatchExisting(repeatWaitMs);
+            lengthLimitAfterDispatch = await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now());
           }
         }
       }
-      if (!repeated && hasSendButton && delivery.sendCount === 0
+      if (!lengthLimitAfterDispatch && !repeated && hasSendButton && delivery.sendCount === 0
         && delivery.witness === 'unproven' && originalExactChat
         && page === originalHeldPage && getOwnTargetInfo(browser)?.created === true
         && !cleanupAuthorityUnprovenPages.has(page)) {
@@ -6017,10 +6059,12 @@ async function runTurnCore(
           if (remaining > 0) {
             recoveryReclickArmed = true;
             delivery = await dispatchExisting(remaining);
+            lengthLimitAfterDispatch = await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now());
           }
         }
       }
       if (delivery.sendCount === 0) {
+        if (lengthLimitAfterDispatch) return returnConversationLengthLimit();
         if (browserOrPageDefinitelyLost(page, browser)) {
           deliveryProofPendingRecovery = true;
           if (!config.newChat) ownedConversationUrl = pageConversationUrl(page) ?? ownedConversationUrl;
@@ -6066,7 +6110,7 @@ async function runTurnCore(
           sendWitness: 'numeric_send_count',
         });
       }
-      return null;
+      return lengthLimitAfterDispatch ? returnConversationLengthLimit() : null;
     };
 
     // #2888: a pre-send contention failure (busy shared browser) is not a
@@ -6584,6 +6628,10 @@ async function runTurnCore(
             false,
             boundGithubTarget(),
           );
+        }
+
+        if (await probeConversationLengthLimit(page, invocationDeadlineMs - Date.now())) {
+          return returnConversationLengthLimit();
         }
 
         // Preserve late hydration without freezing reopen eligibility before it.
@@ -7602,6 +7650,9 @@ async function runTurnCore(
           );
         }
       }
+      if (await probeConversationLengthLimit(page, hardExhaustionDeadline - Date.now())) {
+        return returnConversationLengthLimit();
+      }
       let observation: Awaited<ReturnType<typeof readPostSendObservation>>;
       try {
         observation = await readPostSendObservation(
@@ -7699,6 +7750,9 @@ async function runTurnCore(
         transcriptIncomplete,
         snapshot: transcriptSnapshot,
       } = observation;
+      if (await probeConversationLengthLimit(page, hardExhaustionDeadline - Date.now())) {
+        return returnConversationLengthLimit();
+      }
       if (sendCount >= 1 && firstSentPollAt === undefined) firstSentPollAt = Date.now();
       if (!ownedGenerationSeen) {
         try {
@@ -8310,7 +8364,7 @@ async function runTurnCore(
       if (deadEvidenceEligible && pageTurnStatus === 'dead') {
         deadEvidenceReads += 1;
         if (deadEvidenceReads >= 2) {
-          incident('dead_turn_observed', 'dead_turn_page_evidence', 'retain_owned_page_no_resend');
+          incident('dead_turn_observed', 'dead_turn_page_evidence', 'new_chat_after_github_reconciliation');
           return {
             page,
             browser,
@@ -8325,7 +8379,8 @@ async function runTurnCore(
               pollCount,
               navigation,
               incidents,
-              { conversation_id: durableConversationUrl },
+              { conversation_id: durableConversationUrl, next_action: newChatAfterDeadConversation(),
+                ...(sendAttempted ? { send_attempted: true } : {}) },
               journalWriteFailed,
             ),
           };

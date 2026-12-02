@@ -852,3 +852,24 @@ describe('Issue #2651 exact-owned complete GET evidence on incumbent held Page',
   });
 
 });
+
+
+describe('#2921 maximum-length product surface', () => {
+  it('recognises the captured literal and visible Start new chat control, not a transcript quotation', async () => {
+    const { probeConversationLengthLimit, isConversationLengthLimitBanner } = await import('./ui-adapter.ts');
+    const text = 'You have reached the maximum length for this conversation';
+    expect(isConversationLengthLimitBanner(text)).toBe(true);
+    expect(isConversationLengthLimitBanner(text + '\nStart new chat')).toBe(true);
+    const locator = (present: boolean, inMessage = false) => ({
+      evaluateAll: async (fn: (nodes: any[], selector: string) => boolean, selector: string) => fn(
+        present ? [{ closest: () => inMessage ? {} : null, getClientRects: () => [{}] }] : [], selector),
+    });
+    const page = (button: boolean, quoted = false) => ({
+      getByText: (name: string) => locator(name === text, quoted),
+      getByRole: (role: string, options: { name: string }) => locator(button && role === 'button' && options.name === 'Start new chat'),
+    });
+    expect(await probeConversationLengthLimit(page(true), 1000)).toBe(true);
+    expect(await probeConversationLengthLimit(page(false), 1000)).toBe(false);
+    expect(await probeConversationLengthLimit(page(true, true), 1000)).toBe(false);
+  });
+});

@@ -400,6 +400,41 @@ function exactRetainedIssueIdentity(value: JsonRecord, context: ExecuteIssueMana
   return true;
 }
 
+/** #2921: distinguish a fresh turn from replay of a landed or possibly delivered prompt. */
+function freshInvocationMode(value: JsonRecord): 'same-if-usable' | 'new-chat' | null {
+  if (!TURN_STATES.includes(value.state as TurnState) || value.state === 'ok') return null;
+  if (value.cause === 'conversation_length_limit') return 'new-chat';
+  if (value.cause === 'dead_turn_page_evidence' && value.send_count === 1
+    && (value.delivery === 'landed' || value.delivery === undefined)) return 'new-chat';
+  if (value.send_count !== 0 || value.send_attempted === true
+    || value.owned_marker_confirmed === true || value.send_witness === 'owned_marker') return null;
+  if (value.delivery === 'not-sent') return 'same-if-usable';
+  // Raw turn-result/v1 has no delivery field. Only the actual zero-dispatch
+  // driver refusal family is equivalent to the terminal not-sent projection.
+  if (value.delivery === undefined && ['driver_error', 'ui_contract_mismatch', 'send_failed', 'conversation_busy'].includes(String(value.state))) {
+    return 'same-if-usable';
+  }
+  return null;
+}
+
+function freshTurnRecovery(
+  context: ExecuteIssueManagerBoundaryContext,
+  producer: string,
+  value: JsonRecord,
+  conversation: 'same-if-usable' | 'new-chat',
+): ManagerBoundaryEvaluation {
+  const instruction = 'Reconcile the live Issue-bound PR/branch, head and prior effects on GitHub. '
+    + 'The current Task+Dispatch owner must start one fresh invocation now with a fresh identity and the GitHub-reconciled baseline, '
+    + (conversation === 'new-chat' ? 'in one new chat (--new-chat). ' : 'in the same chat if it can take a turn, otherwise in a new chat (--new-chat). ')
+    + 'Use existing send authority; do not replay a landed or possibly delivered prompt.';
+  return recoverable(context, producer, 'execute_fresh_invocation', managerNextAction({
+    kind: 'execute-fresh-invocation',
+    binding: actionBinding(context),
+    argv: githubFirstAction(context).argv,
+    freshInvocation: { count: 1, conversation, instruction },
+  }), text(value.cause));
+}
+
 function classifyTurn(
   value: JsonRecord,
   context: ExecuteIssueManagerBoundaryContext,
@@ -409,6 +444,8 @@ function classifyTurn(
   if (!TURN_STATES.includes(state as TurnState)) {
     return defect(context, producer, 'unknown turn state ' + String(state));
   }
+  const mode = freshInvocationMode(value);
+  if (mode) return freshTurnRecovery(context, producer, value, mode);
   const turn = value as unknown as TurnResultV1;
   switch (turn.state) {
     case 'ok':
@@ -716,7 +753,8 @@ function classifyProbe(
 function structuredNextAction(value: unknown): ManagerNextAction | null {
   if (validateManagerNextAction(value).length > 0) return null;
   const action = value as ManagerNextAction;
-  return (MANAGER_NEXT_ACTION_KINDS as readonly string[]).includes(action.kind) ? action : null;
+  return action.kind !== 'execute-fresh-invocation'
+    && (MANAGER_NEXT_ACTION_KINDS as readonly string[]).includes(action.kind) ? action : null;
 }
 
 const WORKER_SMOKE_EXTERNAL_CAUSES: Readonly<Record<string, ManagerExternalPauseCause>> = {
@@ -1030,6 +1068,18 @@ export function classifyExecuteIssueManagerRecord(
   if (!/^[^/\s]+\/[^/\s]+$/u.test(text(context.repository))
     || !Number.isSafeInteger(context.issueNumber) || context.issueNumber <= 0) {
     return defect(context, 'execute-issue-manager-boundary', 'selected repository/Issue binding invalid');
+  }
+  // Only the incident envelope's actual turn and delivery evidence can enter
+  // the fresh-invocation route; arbitrary terminal/review-shaped records cannot.
+  if (value.schema === 'flow-manager-long-running-child-terminal/v1'
+    && value.completion_mode === 'browser-turn-result-v1' && value.lifecycle_outcome === 'incident'
+    && typeof value.turn_result_cause === 'string'
+    && ['not-sent', 'landed', 'POSSIBLY_DELIVERED'].includes(String(value.delivery))
+    && (context.invocationId === undefined || value.observed_invocation_id === undefined
+      || context.invocationId === value.observed_invocation_id)) {
+    const projected = { ...value, state: value.turn_result_state, cause: value.turn_result_cause };
+    const mode = freshInvocationMode(projected);
+    if (mode) return freshTurnRecovery(context, 'chatgpt-browser-turn-record/v1', projected, mode);
   }
   // Closed positive discrimination: an explicit foreign or unknown schema is
   // rejected before any smoke marker/producer or review-like shape is read.
