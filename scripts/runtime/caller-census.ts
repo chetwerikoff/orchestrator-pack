@@ -105,6 +105,13 @@ export const RUNTIME_CALLER_CENSUS: readonly RuntimeCallerCensusRow[] = [
     note: 'Observer-only runtime-neutral fleet census; no actuation or compatibility bridge.',
   },
   {
+    surface: 'scripts/pr2-foundation/fleet-escalation-delivery.ts',
+    operations: ['read', 'send'],
+    kind: 'runtime-port',
+    disposition: 'already-runtime-neutral',
+    note: 'Publishes through the selected RuntimeAdapter and checks the exact Cursor composer text before a best-effort submit-only dispatch.',
+  },
+  {
     surface: 'scripts/pr2-foundation/fleet-nudge-production.ts',
     operations: ['find', 'send'],
     kind: 'runtime-port',

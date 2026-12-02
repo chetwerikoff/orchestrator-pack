@@ -22,6 +22,7 @@ import {
   ORCHESTRATION_RUN_PANE_KEY_PATH,
   createAdapterSubmitDeps,
   createOrcaMessageSubmitDeps,
+  cursorComposerSubmissionFingerprint,
 } from '../cursor-unsent-composer-submit.ts';
 import { OrcaRuntimeAdapter } from '../orca-runtime/adapter.ts';
 import { readRunCoordinatorVia, readSelectedProjectFile } from '../orca-runtime/orchestrator-attach.ts';
@@ -3167,7 +3168,7 @@ function sendCoordinatorReceipt(
  * the exact native send but cannot observe the agent prompt. A present
  * prompt.processIncarnation must still name the verified pane's process.
  */
-function sendAdvisoryReceipt(
+export function sendAdvisoryReceipt(
   executor: OrcaExecutor,
   pane: FleetTerminal,
   message: string,
@@ -3179,7 +3180,7 @@ function sendAdvisoryReceipt(
     try { value = JSON.parse(response.stdout); }
     catch { return { status: 'unverified', reason: 'invalid_send_receipt' }; }
     const receipt = classifyPromptSendReceipt(value, pane.handle, pane.incarnationId);
-    if (receipt.status !== 'unverified' || receipt.reason !== 'submission_observation_unavailable') return receipt;
+    if (receipt.status === 'turn_started') return receipt;
     const envelope = value as { ok?: unknown; result?: { send?: { handle?: unknown; accepted?: unknown; prompt?: unknown } } };
     const send = envelope.ok === true ? envelope.result?.send : undefined;
     const prompt = send?.prompt && typeof send.prompt === 'object'
@@ -3188,11 +3189,62 @@ function sendAdvisoryReceipt(
     // Orca reports an unobservable provider explicitly; a prompt-less receipt is not that case.
     // The selected pane must carry its own process identity; a handle alone may be reused.
     const selected = pane.incarnationId?.trim();
-    return send?.handle === pane.handle && send.accepted === true && prompt?.observation === 'unsupported'
+    const accepted = send?.handle === pane.handle && send.accepted === true
       && Boolean(selected)
-      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId))
+      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId));
+    // Best-effort recovery cannot revoke the original native receipt or
+    // authorize replay. Terminal-list summaries may omit agentIdentity.
+    if (accepted) {
+      try {
+        const recovered = recoverCursorComposer(executor, pane, message);
+        if (recovered) return recovered;
+      } catch {
+        // Screen, census, show and Enter failures preserve receipt settlement.
+      }
+    }
+    if (receipt.reason !== 'submission_observation_unavailable') return receipt;
+    return accepted && prompt?.observation === 'unsupported'
       ? { status: 'accepted_unobserved' } : receipt;
   } catch { return { status: 'unverified', reason: 'native_send_threw' }; }
+}
+
+// One immediate observation; native terminal show is the field-bearing read
+// when either list summary omits agentIdentity (fleet-sweep's native contract).
+function recoverCursorComposer(
+  executor: OrcaExecutor,
+  pane: FleetTerminal,
+  message: string,
+): PromptSendReceipt | undefined {
+  const selectedFamily = pane.agentIdentity?.trim().toLowerCase();
+  if (selectedFamily && selectedFamily !== 'cursor') return undefined;
+  const preview = readFleetScreen(pane.handle, executor);
+  if (!cursorComposerSubmissionFingerprint(preview, message)) return undefined;
+  const matches = listFleetTerminals(executor).filter((row) => row.handle === pane.handle);
+  const current = matches[0];
+  if (matches.length !== 1 || !current || terminalsIdentity(current) !== terminalsIdentity(pane)
+    || current.status?.toLowerCase() === 'exited') return undefined;
+  const currentFamily = current.agentIdentity?.trim().toLowerCase();
+  if (currentFamily && currentFamily !== 'cursor') return undefined;
+  if (!selectedFamily || !currentFamily) {
+    const response = executor(['terminal', 'show', '--terminal', pane.handle, '--json']);
+    if (!response.ok) return undefined;
+    const envelope = JSON.parse(response.stdout) as {
+      ok?: unknown; result?: { terminal?: Record<string, unknown> };
+    };
+    const shown = envelope.ok === true ? envelope.result?.terminal : undefined;
+    if (!shown || shown.handle !== pane.handle || shown.incarnationId !== pane.incarnationId
+      || typeof shown.worktreePath !== 'string' || !samePath(shown.worktreePath, pane.worktreePath)
+      || (typeof shown.status === 'string' && shown.status.toLowerCase() === 'exited')
+      || (current.branch && typeof shown.branch === 'string' && shown.branch !== current.branch)
+      || typeof shown.agentIdentity !== 'string' || shown.agentIdentity.trim().toLowerCase() !== 'cursor') {
+      return undefined;
+    }
+  }
+  // Native Enter-only submission: no pasted text, wait or retry.
+  const submit = executor(['terminal', 'send', '--terminal', pane.handle, '--enter', '--json']);
+  if (!submit.ok) return undefined;
+  const recovered = classifyPromptSendReceipt(JSON.parse(submit.stdout), pane.handle, pane.incarnationId);
+  return recovered.status === 'turn_started' ? recovered : undefined;
 }
 
 // Bounded pre-effect native census. This is not an atomic generation guard on
