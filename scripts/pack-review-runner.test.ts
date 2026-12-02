@@ -86,6 +86,9 @@ import { buildReviewPrompt as buildSelectedNativePrompt } from '../plugins/codex
 // Inject an actual read-back I/O failure only for the selected refusal
 // occurrence after its real filesystem write. All other reads remain real.
 const refusalReadbackFault = vi.hoisted(() => ({ root: '', reads: 0 }));
+// Target the actual authority document read at a specific production operation,
+// rather than substituting a fabricated authority or refusal result.
+const authorityReadFault = vi.hoisted(() => ({ path: '', caller: '', reads: 0 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const readFile = ((...args: Parameters<typeof actual.readFileSync>) => {
@@ -93,6 +96,11 @@ vi.mock('node:fs', async (importOriginal) => {
         && args[0].startsWith(refusalReadbackFault.root) && args[0].endsWith('.refusal')) {
       refusalReadbackFault.reads++;
       throw new Error('synthetic refusal readback I/O failure');
+    }
+    if (authorityReadFault.path && args[0] === authorityReadFault.path
+        && new Error().stack?.includes(authorityReadFault.caller)) {
+      authorityReadFault.reads++;
+      throw new Error('synthetic authority document I/O failure');
     }
     return actual.readFileSync(...args);
   }) as typeof actual.readFileSync;
@@ -2462,6 +2470,79 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
     expect(JSON.stringify(outcome)).not.toContain(blockedStore);
     expect(listPackReviewRuns(f)).toHaveLength(1);
   });
+
+  it.each(['scoped', 'pr-led', 'readback-failure'] as const)(
+    'Issue #2916: %s amendment immutable terminal census I/O failure preserves the original cycle', async (entry) => {
+      const A = '<!-- source-revision: r01 -->\n```complexity-tier\ntier: T2\n```\n## Acceptance criteria\n- original behavior\n';
+      const B = A.replace('original behavior', 'amended behavior');
+      const f = fixture('codex', A, true);
+      const request = { ...f.request(B), fixtureCurrentPrHeadSha: f.reviewed };
+      const options = { projectId: f.projectId, storeRoot: f.storeRoot, repoSlug: f.repository };
+      const before = readPackReviewAuthority(f.prNumber, f);
+      const original = getPackReviewRun(f.run.id, f);
+      const terminals = join(f.storeRoot, 'immutable', 'terminal');
+      const saved = terminals + '-saved';
+      const invocations = join(f.root, 'amendment-census-invocations.jsonl');
+      process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
+      f.setStatus('success');
+      renameSync(terminals, saved);
+      writeFileSync(terminals, 'synthetic terminal census obstruction');
+      const readbackFails = entry === 'readback-failure';
+      refusalReadbackFault.root = readbackFails ? f.storeRoot : '';
+      refusalReadbackFault.reads = 0;
+      try {
+        const outcome = entry === 'pr-led' ? await startPackReview({
+          ...request, headSha: f.reviewed, immediate: undefined,
+          claimMode: 'preacquired', surface: 'pack-gpt-review',
+          fixturePostReviewHeadSha: f.reviewed, fixturePostReviewPrBody: request.fixturePrBody,
+          fixtureReviewStdout: cleanPayload(), fixtureGithubReviewId: 29160083,
+          fixtureRequiredCiPolicy: { contexts: ['CI'], checks: [] },
+          fixtureRequiredCiChecks: [{ name: 'CI', state: 'SUCCESS' }],
+          fixtureRequiredCiHeadAfterGate: f.reviewed,
+        }) : (await reconcileStalePackReviewRuns(request)).results.find((row) => row.refusalMeasurement);
+        expect(outcome, JSON.stringify(outcome)).toMatchObject({
+          prNumber: f.prNumber, headSha: f.reviewed, settled: false,
+          reason: 'final_cap_run_store_access_failed',
+          nextAction: expect.stringContaining('existing pack-review run store'),
+          refusalMeasurement: readbackFails ? {
+            state: 'unconfirmed', measurementFailure: 'store_readback_failed',
+            projectId: f.projectId, canonicalRepository: f.repository, prNumber: f.prNumber,
+            headSha: f.reviewed, reason: 'final_cap_run_store_access_failed',
+          } : { state: 'recorded' },
+        });
+        expect(refusalReadbackFault.reads).toBe(readbackFails ? 1 : 0);
+        expect(readPackReviewAuthority(f.prNumber, f)).toEqual(before);
+        expect(getPackReviewRun(f.run.id, f)).toEqual(original);
+        expect(f.statusWrites).toEqual([]);
+        expect(existsSync(invocations)).toBe(false);
+        expect(JSON.stringify(outcome)).not.toContain(terminals);
+      } finally {
+        refusalReadbackFault.root = '';
+        rmSync(terminals);
+        renameSync(saved, terminals);
+      }
+      const reopened = listPackReviewFinalCapRefusals(f);
+      expect(reopened).toHaveLength(1);
+      expect(reopened[0]).toMatchObject({ projectId: f.projectId, canonicalRepository: f.repository,
+        prNumber: f.prNumber, headSha: f.reviewed, reason: 'final_cap_run_store_access_failed' });
+      // The correction is restoration of the original immutable store, then
+      // observation/admission of B. No new reviewer is needed to prove admission.
+      const restored = await reconcileStalePackReviewRuns(request);
+      expect(restored.results, JSON.stringify(restored)).toContainEqual(expect.objectContaining({
+        reason: 'body_amendment_admitted', amendmentAdmission: true, requiredStatusState: 'pending',
+      }));
+      expect(readPackReviewAuthority(f.prNumber, f)?.cycle).toMatchObject({
+        state: 'open', consumedRoundOrdinals: [], amendmentOrigin: { originalCycleId: before?.cycle?.cycleId },
+      });
+      expect(f.statusWrites).toEqual(['pending']);
+      expect(f.getStatus()).toBe('pending');
+      expect(listPackReviewRuns(f)).toHaveLength(1);
+      expect(getPackReviewRun(f.run.id, f)).toEqual(original);
+      expect(listPackReviewFinalCapRefusals(f)).toEqual(reopened);
+      expect(await maybeAdmitPackReviewBodyAmendment(request, options)).toBeNull();
+      expect(existsSync(invocations)).toBe(false);
+    },
+  );
 
   it('Issue #2743: admitted amendment on A restores pending on descendant B before review start', async () => {
     const B0 = '<!-- source-revision: r01 -->\n```complexity-tier\ntier: T2\n```\n## Acceptance criteria\n- original behavior\n';
@@ -5176,6 +5257,53 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(listPackReviewRuns(f.options)).toHaveLength(runsBefore);
     expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
   });
+
+  it.each(['initializePackReviewAuthority', 'reconcilePackReviewTier'] as const)(
+    'Issue #2916: PR-led %s authority I/O failure restores the original store and reaches order C', async (caller) => {
+      const f = finalCapDeltaBoundCase('linear', 'clean');
+      const originalIds = listPackReviewRuns(f.options).map((run) => run.id).sort();
+      const sends = vi.fn(async () => { throw new Error('replacement source forbidden'); });
+      const post = vi.fn(async () => { throw new Error('replacement COMMENT forbidden'); });
+      const input = {
+        ...f.input, headSha: f.g.h3, fixtureCurrentPrHeadSha: f.g.h3, fixtureRepoSlug: repository,
+        claimMode: 'acquire' as const, fixtureReviewStdout: cleanPayload(),
+        fixturePostReviewHeadSha: f.g.h3, fixturePostReviewPrBody: f.input.fixturePrBody,
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post },
+      };
+      authorityReadFault.path = join(f.options.storeRoot, 'authority', 'pr-' + prNumber + '.json');
+      authorityReadFault.caller = caller;
+      authorityReadFault.reads = 0;
+      try {
+        const refused = await startPackReview(input);
+        expect(refused, JSON.stringify(refused)).toMatchObject({
+          ok: false, created: false, prNumber, headSha: f.g.h3,
+          reason: 'final_cap_run_store_access_failed',
+          refusalMeasurement: { state: 'recorded' },
+          nextAction: expect.stringContaining('existing pack-review run store'),
+        });
+        expect(authorityReadFault.reads).toBe(1);
+        expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+        expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(originalIds);
+        expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      } finally { authorityReadFault.path = ''; authorityReadFault.caller = ''; }
+      const occurrences = listPackReviewFinalCapRefusals(f.options);
+      expect(occurrences).toHaveLength(1);
+      expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId, canonicalRepository: repository,
+        prNumber, headSha: f.g.h3, reason: 'final_cap_run_store_access_failed' });
+      const restored = await startPackReview(input);
+      expect(restored, JSON.stringify(restored)).toMatchObject({
+        reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+        nextAction: expect.stringContaining('architect diff check'),
+      });
+      expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(originalIds);
+      expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+      expect(sends).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+    },
+  );
 
   it('Issue #2916: missing original findings refusal is measured on the live head and restoration reaches order C', async () => {
     const f = finalCapDeltaBoundCase('linear', 'clean');
