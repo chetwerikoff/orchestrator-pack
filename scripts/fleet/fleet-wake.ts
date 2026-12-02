@@ -22,6 +22,7 @@ import {
   ORCHESTRATION_RUN_PANE_KEY_PATH,
   createAdapterSubmitDeps,
   createOrcaMessageSubmitDeps,
+  cursorComposerSubmissionFingerprint,
 } from '../cursor-unsent-composer-submit.ts';
 import { OrcaRuntimeAdapter } from '../orca-runtime/adapter.ts';
 import { readRunCoordinatorVia, readSelectedProjectFile } from '../orca-runtime/orchestrator-attach.ts';
@@ -3167,7 +3168,7 @@ function sendCoordinatorReceipt(
  * the exact native send but cannot observe the agent prompt. A present
  * prompt.processIncarnation must still name the verified pane's process.
  */
-function sendAdvisoryReceipt(
+export function sendAdvisoryReceipt(
   executor: OrcaExecutor,
   pane: FleetTerminal,
   message: string,
@@ -3179,7 +3180,6 @@ function sendAdvisoryReceipt(
     try { value = JSON.parse(response.stdout); }
     catch { return { status: 'unverified', reason: 'invalid_send_receipt' }; }
     const receipt = classifyPromptSendReceipt(value, pane.handle, pane.incarnationId);
-    if (receipt.status !== 'unverified' || receipt.reason !== 'submission_observation_unavailable') return receipt;
     const envelope = value as { ok?: unknown; result?: { send?: { handle?: unknown; accepted?: unknown; prompt?: unknown } } };
     const send = envelope.ok === true ? envelope.result?.send : undefined;
     const prompt = send?.prompt && typeof send.prompt === 'object'
@@ -3188,9 +3188,38 @@ function sendAdvisoryReceipt(
     // Orca reports an unobservable provider explicitly; a prompt-less receipt is not that case.
     // The selected pane must carry its own process identity; a handle alone may be reused.
     const selected = pane.incarnationId?.trim();
-    return send?.handle === pane.handle && send.accepted === true && prompt?.observation === 'unsupported'
+    const accepted = send?.handle === pane.handle && send.accepted === true
       && Boolean(selected)
-      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId))
+      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId));
+    // One immediate post-send observation, with this call's actual text. Do
+    // not replay the text or apply Cursor composer recovery to another agent.
+    if (accepted && pane.agentIdentity?.trim().toLowerCase() === 'cursor') {
+      const preview = readFleetScreen(pane.handle, executor);
+      if (cursorComposerSubmissionFingerprint(preview, message)) {
+        const current = listFleetTerminals(executor).filter((row) => row.handle === pane.handle);
+        if (current.length !== 1 || terminalsIdentity(current[0]!) !== terminalsIdentity(pane)
+          || current[0]!.status?.toLowerCase() === 'exited'
+          || current[0]!.agentIdentity?.trim().toLowerCase() !== 'cursor') {
+          return { status: 'unverified', reason: 'recipient_incarnation_unverified' };
+        }
+        // Native Enter-only submission (no pasted text, wait or retry).
+        const submit = executor(['terminal', 'send', '--terminal', pane.handle, '--enter', '--json']);
+        if (!submit.ok) return { status: 'unverified', reason: 'native_composer_submit_failed' };
+        const submitted = JSON.parse(submit.stdout) as {
+          ok?: unknown; result?: { send?: { handle?: unknown; accepted?: unknown } };
+        };
+        if (submitted.ok !== true || submitted.result?.send?.handle !== pane.handle
+          || submitted.result.send.accepted !== true) {
+          return { status: 'unverified', reason: 'composer_submit_acceptance_unverified' };
+        }
+        const recovered = classifyPromptSendReceipt(submitted, pane.handle, pane.incarnationId);
+        if (recovered.status === 'turn_started') return recovered;
+        // Enter acceptance is not a new turn-start witness. Preserve the
+        // original receipt's existing advisory/coordinator settlement rules.
+      }
+    }
+    if (receipt.status !== 'unverified' || receipt.reason !== 'submission_observation_unavailable') return receipt;
+    return accepted && prompt?.observation === 'unsupported'
       ? { status: 'accepted_unobserved' } : receipt;
   } catch { return { status: 'unverified', reason: 'native_send_threw' }; }
 }

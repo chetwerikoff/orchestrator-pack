@@ -21,6 +21,7 @@ import {
   ownFinalPark,
   parseNamedParkedProducer,
   runFleetAlarmTick,
+  sendAdvisoryReceipt,
   resolveCoordinatorPane,
   runFleetWakeLoop,
   runFleetDiagnosticTick,
@@ -6703,6 +6704,67 @@ describe('Issue #2840 named park producer ownership', () => {
     const bad = await run(fixture, screens,
       { listTerminalEnvelopes: () => [fixture.envelope('inv-bound-fields', overrides)] });
     expect(sendsTo(bad.calls, 'one')).toHaveLength(0);
+  });
+});
+
+describe('Issue #2918 fleet-wake Cursor post-send composer check', () => {
+  const cursor: FleetTerminal = {
+    handle: 'cursor-2918', title: 'Cursor fixture', worktreePath: '/tmp/fixture',
+    agentIdentity: 'cursor', incarnationId: 'cursor-2918-generation', status: 'running',
+  };
+  const json = JSON.stringify({ schema: 'fleet-escalation-content/v1', reason: 'synthetic escalation' });
+  const run = (message: string, draft: string, pane: FleetTerminal = cursor) => {
+    const calls: string[][] = [];
+    const screen = [
+      'prior output',
+      '→ ' + draft.slice(0, 36),
+      draft.slice(36),
+      'Cursor Grok High · 20% Run Everything',
+      '~/fixture · main',
+      '→ Switch to another CLI with the CLI switch command',
+    ].join('\n');
+    const base = fakeOrca({ [pane.handle]: screen }, calls, [pane]);
+    const executor: OrcaExecutor = (args) => {
+      if (args[0] !== 'terminal' || args[1] !== 'send') return base(args);
+      calls.push([...args]);
+      return commandResult(JSON.stringify({
+        ok: true, result: { send: {
+          handle: pane.handle, accepted: true,
+          ...(args.includes('--text') ? {
+            prompt: { observation: 'unsupported', processIncarnation: pane.incarnationId },
+          } : {}),
+        } },
+      }));
+    };
+    const receipt = sendAdvisoryReceipt(executor, pane, message);
+    return { receipt, calls, sends: sendsTo(calls, pane.handle) };
+  };
+
+  it.each(['fleet alarm: synthetic', 'Unit audit: synthetic', json])(
+    'checks the exact sent text and submits a stuck Cursor composer once: %s',
+    (message) => {
+      const result = run(message, message);
+      expect(result.sends).toEqual([
+        promptSendArgv(cursor.handle, message),
+        ['terminal', 'send', '--terminal', cursor.handle, '--enter', '--json'],
+      ]);
+      expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'read')).toHaveLength(1);
+      expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    },
+  );
+
+  it.each(['operator draft', '{"schema":"fleet-escalation-content/v1","reason":"different"}', 'Add a follow-up'])(
+    'never presses Enter for nonmatching composer content: %s',
+    (draft) => {
+      expect(run(json, draft).sends).toEqual([promptSendArgv(cursor.handle, json)]);
+    },
+  );
+
+  it('does not apply the Cursor composer check to an OpenCode pane', () => {
+    const pane = { ...cursor, agentIdentity: 'opencode' };
+    const result = run(json, json, pane);
+    expect(result.sends).toEqual([promptSendArgv(pane.handle, json)]);
+    expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'read')).toHaveLength(0);
   });
 });
 

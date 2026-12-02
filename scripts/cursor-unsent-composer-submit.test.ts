@@ -289,6 +289,62 @@ Cursor Grok 4.6 High · 40.6% · 22 files edited Run Everything
   });
 });
 
+describe('Issue #2918 caller-owned Cursor composer text', () => {
+  const sent = JSON.stringify({ schema: 'fleet-escalation-content/v1', reason: 'synthetic fleet wake' });
+  const notice = '→ Switch to another CLI with the CLI switch command';
+  const screen = (text: string): string[] => [
+    'previous transcript',
+    '→ ' + text.slice(0, 37),
+    text.slice(37),
+    ...CURSOR_FOOTER,
+    notice,
+  ];
+
+  it('recognizes a cropped composer above a trailing Cursor CLI-switch notice', () => {
+    expect(classifyCursorComposer(screen(sent).join('\n'))).toBe('non_empty');
+    expect(classifyCursorComposer(['→ Add a follow-up', ...CURSOR_FOOTER, notice].join('\n'))).toBe('empty');
+  });
+
+  it('submits the caller-sent wrapped JSON once, without resending its text', () => {
+    const id = 'term_2918';
+    const submitted: RuntimeWorkerIdentity[] = [];
+    let visible = true;
+    const deps = depsFor({ [id]: screen(sent) }, {
+      read: () => ({
+        ok: true as const,
+        lines: visible ? screen(sent) : ['→ Add a follow-up', ...CURSOR_FOOTER, notice],
+        source: 'screen' as const,
+      }),
+      submit: (identity) => {
+        submitted.push(identity);
+        visible = false;
+        return { status: 'dispatched' as const };
+      },
+    });
+    const state = createUnsentComposerWatchState();
+    const input = { terminals: [id], sentText: sent };
+    expect(submitUnsentCursorComposerOnce(input, deps, state).terminals[0])
+      .toMatchObject({ reason: 'enter_sent', enter: true });
+    expect(submitUnsentCursorComposerOnce(input, deps, state).terminals[0])
+      .toMatchObject({ reason: 'composer_empty', enter: false });
+    expect(submitted).toEqual([worker(id).identity]);
+  });
+
+  it.each(['operator draft', '{"schema":"fleet-escalation-content/v1","reason":"different"}', '{'])(
+    'leaves a nonmatching draft untouched: %s',
+    (draft) => {
+      const submitted: RuntimeWorkerIdentity[] = [];
+      const id = 'term_2918_draft';
+      const result = submitUnsentCursorComposerOnce(
+        { terminals: [id], sentText: sent },
+        depsFor({ [id]: screen(draft) }, { submitted }),
+      );
+      expect(result.terminals[0]).toMatchObject({ reason: 'composer_not_orchestration_pointer', enter: false });
+      expect(submitted).toHaveLength(0);
+    },
+  );
+});
+
 describe('AC17 unboxed composer prompt marker', () => {
   const pointer = 'You have 1 orchestration message. Run `orca orchestration check --run run_8ba07bc0c7b6`.';
   const command = 'orca orchestration check --run run_8ba07bc0c7b6';

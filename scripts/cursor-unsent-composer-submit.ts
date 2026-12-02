@@ -1,5 +1,6 @@
 #!/usr/bin/env -S node --experimental-strip-types
 import './toolchain/native-entrypoint-preflight.ts';
+import { createHash } from 'node:crypto';
 import { closeSync, constants, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -33,6 +34,7 @@ const ORCHESTRATION_CHECK_COMMAND = /orca orchestration check(?: --run \S+| --te
 const LONE_ARROW = /^→$/u;
 const UNBOXED_PROMPT_MARKER = /^→(?:\s|$)/u;
 const UNBOXED_TASK_COUNT = /^\d+ tasks?$/iu;
+const CURSOR_TRAILING_NOTICE = /^(?:→\s*)?(?:(?:Tip|Notice):|.*\b(?:switch|switching|switched)\b.*\bCLI\b|.*\bCLI\b.*\b(?:switch|switching|switched)\b)/iu;
 const BOX_TOP = /^\s*▄{8,}\s*$/u;
 const BOX_BOTTOM = /^\s*▀{8,}\s*$/u;
 const DEFAULT_INTERVAL_MS = 2_000;
@@ -107,72 +109,57 @@ function composerContentLines(
     : content.filter((line, index) => index === 0 || !ORCHESTRATION_NOTICE.test(line));
 }
 
+function isCursorFooterNotice(line: string): boolean {
+  return CURSOR_TRAILING_NOTICE.test(line) || ORCHESTRATION_NOTICE.test(line)
+    || UNBOXED_BOX_CHROME.test(line) || UNBOXED_CTRL_C.test(line);
+}
+
+// Find the current status/cwd pair before looking for the prompt arrow. Cursor
+// can render a CLI-switch notice below that pair, including its own arrow.
+function unboxedFooterStart(lines: readonly string[]): number {
+  for (let index = lines.length - 2; index >= 0; index -= 1) {
+    if (!UNBOXED_STATUS_FOOTER.test(lines[index] ?? '')) continue;
+    let cwd = index + 1;
+    while (cwd < lines.length && isCursorFooterNotice(lines[cwd] ?? '')) cwd += 1;
+    if (!UNBOXED_CWD_FOOTER.test(lines[cwd] ?? '')
+      || !lines.slice(cwd + 1).every(isCursorFooterNotice)) continue;
+    let start = index;
+    if (UNBOXED_TASK_COUNT.test(lines[start - 1] ?? '')) start -= 1;
+    // In a cropped box the bottom border is still a structural boundary.
+    let border = start - 1;
+    while (border >= 0 && isCursorFooterNotice(lines[border] ?? '')
+      && !BOX_BOTTOM.test(lines[border] ?? '')) border -= 1;
+    if (BOX_BOTTOM.test(lines[border] ?? '')) start = border;
+    return start;
+  }
+  return -1;
+}
+
 function unboxedRegionLines(preview: string): string[] {
   const lines = trimNonEmpty(preview.split(/\r?\n/));
+  const footer = unboxedFooterStart(lines);
+  const end = footer < 0 ? lines.length : footer;
   let markerIndex = -1;
-  for (let index = 0; index < lines.length; index += 1) {
+  for (let index = 0; index < end; index += 1) {
     if (UNBOXED_PROMPT_MARKER.test(lines[index] ?? '')) markerIndex = index;
   }
-  if (markerIndex < 0) return lines;
-  return lines
-    .slice(markerIndex)
-    .map((line) => line.replace(/^→\s*/u, '').trim())
-    .filter(Boolean);
+  return markerIndex < 0 ? lines : lines.slice(markerIndex);
 }
 
 function unboxedComposerLines(preview: string, includeTrailingNotices = false): string[] {
-  const lines = composerContentLines(unboxedRegionLines(preview), includeTrailingNotices);
-  let end = lines.length;
-  while (
-    end > 0
-    && (UNBOXED_BOX_CHROME.test(lines[end - 1] ?? '') || UNBOXED_CTRL_C.test(lines[end - 1] ?? ''))
-  ) {
-    end -= 1;
-  }
-  const trimmed = lines.slice(0, end);
-  if (
-    trimmed.length >= 3
-    && UNBOXED_STATUS_FOOTER.test(trimmed.at(-2) ?? '')
-    && UNBOXED_CWD_FOOTER.test(trimmed.at(-1) ?? '')
-    && UNBOXED_TASK_COUNT.test(trimmed.at(-3) ?? '')
-  ) {
-    trimmed.splice(-3, 1);
-  }
-  if (
-    trimmed.length >= 2
-    && UNBOXED_STATUS_FOOTER.test(trimmed.at(-2) ?? '')
-    && UNBOXED_CWD_FOOTER.test(trimmed.at(-1) ?? '')
-  ) {
-    return trimmed.slice(0, -2);
-  }
-  return [];
+  const lines = unboxedRegionLines(preview);
+  const footer = unboxedFooterStart(lines);
+  return footer < 0 ? [] : composerContentLines(lines.slice(0, footer), includeTrailingNotices);
 }
 
 function isRecognizedComposerPreview(preview: string): boolean {
   if (composerInterior(preview)) return true;
   const lines = unboxedRegionLines(preview);
-  let end = lines.length;
-  while (
-    end > 0
-    && (UNBOXED_BOX_CHROME.test(lines[end - 1] ?? '') || UNBOXED_CTRL_C.test(lines[end - 1] ?? ''))
-  ) {
-    end -= 1;
-  }
-  const trimmed = lines.slice(0, end);
-  if (
-    trimmed.length >= 3
-    && UNBOXED_STATUS_FOOTER.test(trimmed.at(-2) ?? '')
-    && UNBOXED_CWD_FOOTER.test(trimmed.at(-1) ?? '')
-    && UNBOXED_TASK_COUNT.test(trimmed.at(-3) ?? '')
-  ) {
-    trimmed.splice(-3, 1);
-  }
-  if (
-    trimmed.length >= 2
-    && UNBOXED_STATUS_FOOTER.test(trimmed.at(-2) ?? '')
-    && UNBOXED_CWD_FOOTER.test(trimmed.at(-1) ?? '')
-  ) return true;
-  return trimmed.length === 1 && EMPTY_COMPOSER.test(trimmed[0] ?? '');
+  if (unboxedFooterStart(lines) >= 0) return true;
+  const content = lines.map((line) => line.replace(/^→\s*/u, '').trim()).filter(Boolean);
+  while (content.length && (UNBOXED_BOX_CHROME.test(content.at(-1) ?? '')
+    || UNBOXED_CTRL_C.test(content.at(-1) ?? ''))) content.pop();
+  return content.length === 1 && EMPTY_COMPOSER.test(content[0] ?? '');
 }
 
 function classifyContent(
@@ -238,6 +225,36 @@ function exactOrchestrationPointer(preview: string): ExactOrchestrationPointer |
 
 export function exactOrchestrationPointerFingerprint(preview: string): string | undefined {
   return exactOrchestrationPointer(preview)?.command;
+}
+
+/**
+ * Caller-owned text is matched only against the composer region, never the
+ * transcript. A rendered line break may be a soft wrap within a word or at a
+ * space. Preserve all other characters and require the whole sent prefix.
+ */
+export function cursorComposerSubmissionFingerprint(
+  preview: string,
+  sentText?: string,
+): string | undefined {
+  const pointer = exactOrchestrationPointerFingerprint(preview);
+  if (pointer) return pointer;
+  if (!sentText?.trim() || classifyCursorComposer(preview) !== 'non_empty') return undefined;
+  const interior = composerInterior(preview);
+  const region = unboxedRegionLines(preview);
+  // Without a box or a prompt marker the screen can start in old output.
+  if (!interior && !UNBOXED_PROMPT_MARKER.test(region[0] ?? '')
+    && !region.some((line) => BOX_BOTTOM.test(line))) return undefined;
+  const lines = interior ? composerContentLines(interior) : unboxedComposerLines(preview);
+  const expected = sentText.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean).join(' ');
+  let offset = 0;
+  for (const line of lines) {
+    if (offset > 0 && expected[offset] === ' ') offset += 1;
+    const remaining = expected.slice(offset);
+    if (line.startsWith(remaining)) return 'sent-text:' + createHash('sha256').update(expected).digest('hex');
+    if (!remaining.startsWith(line)) return undefined;
+    offset += line.length;
+  }
+  return undefined;
 }
 
 export function workerKey(identity: RuntimeWorkerIdentity): string {
@@ -420,6 +437,7 @@ export interface UnsentComposerSubmitDeps {
 
 export interface UnsentComposerSubmitInput {
   readonly terminals?: readonly string[];
+  readonly sentText?: string;
   readonly dryRun?: boolean;
   readonly watch?: boolean;
   readonly intervalMs?: number;
@@ -787,7 +805,11 @@ function settleComposerObservation(
   }
   const preview = shown.lines.join('\n');
   const kind = classifyCursorComposer(preview);
-  const fingerprint = exactOrchestrationPointerFingerprint(preview);
+  const sentText = family.family === 'non-opencode'
+    && (family.agentIdentity?.toLowerCase() === 'cursor' || /(?:^|[\/\s])(?:cursor-agent|cursor)(?:\s|$)/iu.test(family.command))
+    ? input.sentText : undefined;
+  const fingerprint = cursorComposerSubmissionFingerprint(preview, sentText);
+  const callerText = fingerprint?.startsWith('sent-text:') === true;
   if (kind === 'empty' && !fingerprint) {
     clearObservation(state, key);
     if (!state.ambiguousSubmittedFingerprints.has(key)) state.submittedFingerprint.delete(key);
@@ -865,15 +887,15 @@ function settleComposerObservation(
   // Transport acceptance is not submission evidence. For delivery, the exact
   // pointer must disappear from the observable composer after Enter; a busy
   // liveness result alone is not a submission witness.
-  const afterShown = deps.liveness || requireConsumption
+  const afterShown = deps.liveness || requireConsumption || callerText
     ? deps.read(identity)
     : { ok: true as const, lines: [], source: 'screen' as const };
   const afterLiveness = deps.liveness ? currentLiveness(deps, identity) : 'busy';
   const afterFingerprint = afterShown.ok
-    ? exactOrchestrationPointerFingerprint(afterShown.lines.join('\n'))
+    ? cursorComposerSubmissionFingerprint(afterShown.lines.join('\n'), sentText)
     : undefined;
   const consumed = afterShown.ok && afterFingerprint !== fingerprint;
-  const started = requireConsumption
+  const started = requireConsumption || callerText
     ? consumed
     : afterShown.ok && afterLiveness === 'busy';
   if (!started) {
@@ -2365,6 +2387,7 @@ function parseArgs(argv: readonly string[]): UnsentComposerSubmitInput & {
   let reconcile = false;
   let messageId = '';
   let intervalMs = DEFAULT_INTERVAL_MS;
+  let sentText: string | undefined;
   let maxRecipientGroups: number | undefined;
   let maxMessages: number | undefined;
   for (let index = 0; index < argv.length; index += 1) {
@@ -2372,6 +2395,13 @@ function parseArgs(argv: readonly string[]): UnsentComposerSubmitInput & {
     if (token === '--terminal') {
       const value = argv[++index]?.trim() ?? '';
       if (value) terminals.push(value);
+      continue;
+    }
+    if (token === '--sent-text-file') {
+      const path = argv[++index];
+      if (!path) throw new Error('--sent-text-file requires a path');
+      sentText = readFileSync(path, 'utf8');
+      if (!sentText.trim()) throw new Error('--sent-text-file must contain the sent text');
       continue;
     }
     if (token === '--dry-run') {
@@ -2412,7 +2442,10 @@ function parseArgs(argv: readonly string[]): UnsentComposerSubmitInput & {
     }
     throw new Error(`unknown argument: ${token}`);
   }
-  return { terminals, dryRun, once, delivery, reconcile, messageId, intervalMs, maxRecipientGroups, maxMessages };
+  if (sentText !== undefined && (!once || terminals.length !== 1 || delivery || reconcile)) {
+    throw new Error('--sent-text-file requires --once and one --terminal');
+  }
+  return { terminals, dryRun, once, delivery, reconcile, messageId, intervalMs, maxRecipientGroups, maxMessages, sentText };
 }
 
 function shouldLogWatchTick(result: UnsentComposerSubmitResult): boolean {
