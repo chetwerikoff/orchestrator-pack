@@ -7047,7 +7047,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       && r.prNumber === opts.prNumber);
   const incomplete = cycleDeltas.find((r) => !hasPersistedPackReviewVerdict(r)
     || r.deliveryOutcomes.githubComment?.state !== 'succeeded');
-  if (incomplete) {
+  const journaledIncumbent = incomplete?.targetSha === opts.targetSha
+    && hasPersistedPackReviewVerdict(incomplete) ? incomplete : undefined;
+  if (incomplete && !journaledIncumbent) {
     return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required',
       runId: incomplete.id, fromSha: incomplete.finalCapDelta!.fromSha };
   }
@@ -7057,7 +7059,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       && hasPersistedPackReviewVerdict(r)
       && r.deliveryOutcomes.githubComment?.state === 'succeeded')
     .sort((a, b) => Date.parse(a.completedAtUtc ?? '') - Date.parse(b.completedAtUtc ?? ''));
-  if (previous.length !== cycleDeltas.length) {
+  if (previous.length !== cycleDeltas.length - (journaledIncumbent ? 1 : 0)) {
     return refused('final_cap_delta_review_chain_unverified');
   }
   let frontier = original.targetSha;
@@ -7121,7 +7123,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     && await finalCapPrPatchId(input.sourceRepoRoot, settledHead, selectedBaseRef) !== undefined
     && await finalCapPrPatchId(input.sourceRepoRoot, settledHead, selectedBaseRef)
       === await finalCapPrPatchId(input.sourceRepoRoot, opts.targetSha, selectedBaseRef);
-  if (pureMerge && equalPatch) {
+  if (pureMerge && equalPatch && !journaledIncumbent && (!cycleDeltas.length || lastComplete)) {
     // The Issue scope-only correction proved from the live linked Issue body
     // is independently sufficient to resolve the ORIGINAL H1 blockers. It does
     // not dispose of findings from any subsequent completed delta reviewer.
@@ -7136,7 +7138,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   }
   // Any completed delta spends the cycle-wide budget. Only exact reuse or
   // proven equivalent carry above may avoid the existing architect check.
-  if (cycleDeltas.length) {
+  if (cycleDeltas.length && !journaledIncumbent) {
     return { state: 'findings', reason: 'final_cap_delta_findings_bound_reached', fromSha: frontier };
   }
   const contextDigest = sha256Bytes(stableJson({
@@ -7145,13 +7147,21 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     selectedBaseRef, fromSha: frontier, toSha: opts.targetSha,
     reviewer, sourceSlotIds, issueDigest: opts.issueDigest, unresolved,
   }));
-  const delta: PackReviewFinalCapDelta = {
+  const delta: PackReviewFinalCapDelta = journaledIncumbent?.finalCapDelta ?? {
     originalRunId: original.id, originalCycleId: opts.originalCycleId,
     repository: opts.repoSlug.toLowerCase(), prNumber: opts.prNumber,
     selectedBaseRef, fromSha: frontier, toSha: opts.targetSha,
     reviewer, sourceSlotIds, issueDigest: opts.issueDigest,
     contextDigest, priorFindings: unresolved,
   };
+  if (delta.originalRunId !== original.id || delta.originalCycleId !== opts.originalCycleId
+      || delta.repository !== opts.repoSlug.toLowerCase() || delta.prNumber !== opts.prNumber
+      || delta.selectedBaseRef !== selectedBaseRef || delta.fromSha !== frontier
+      || delta.toSha !== opts.targetSha || delta.reviewer !== reviewer
+      || !isDeepStrictEqual(delta.sourceSlotIds, sourceSlotIds)
+      || !isDeepStrictEqual(delta.priorFindings, unresolved)) {
+    return refused('final_cap_delta_review_chain_unverified');
+  }
   // Scoped reconciliation uses the same claim as PR-led start. The claim
   // is acquired only for an unused delta; exact verdict reuse needs no claim.
   let scopedLease: ClaimLease | undefined;
@@ -7162,6 +7172,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       projectId: opts.projectId, storeRoot: opts.storeRoot,
       prNumber: opts.prNumber, headSha: opts.targetSha,
       surface: 'pack-review-runner-reconcile', startReason: 'final-cap-delta',
+      resumeRunId: journaledIncumbent?.id,
     });
     if (!scopedLease.acquired) {
       return { state: 'observing', reason: 'final_cap_delta_incumbent_observation_required' };
@@ -7179,7 +7190,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     return refused('final_cap_delta_head_drift_before_review');
   }
   const gptRound: PackReviewGptRoundRecord | undefined = reviewer === 'gpt' && original.reviewRound
-    ? { ...original.reviewRound, boundIssueSnapshotDigest: opts.issueDigest,
+    ? { ...original.reviewRound, boundIssueSnapshotDigest: delta.issueDigest,
         sourceSlots: original.reviewRound.sourceSlots.map((slot) => ({
           slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const,
         })),
@@ -7199,7 +7210,7 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       allowRunnerFinalCapDeltaStart: true, finalCapDelta: delta,
       reviewCycleId: opts.originalCycleId,
       resolvedReviewer: reviewer, resolvedReviewerSource: original.resolvedReviewerSource,
-      boundIssueSnapshotDigest: opts.issueDigest,
+      boundIssueSnapshotDigest: delta.issueDigest,
       ...(gptRound ? { reviewRound: gptRound,
         accountingVersion: gptRound.accountingVersion } : {}),
     });
@@ -7218,9 +7229,10 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
       // Existing GitHub COMMENT reconciliation owns the one-message election;
       // a possibly-delivered mutation requires its original census, not a
       // second arbitrary POST.
-      if (!input.deltaClaimOwned?.()
-          || await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha)
-            !== opts.targetSha) return refused('final_cap_delta_resume_claim_or_head_unverified');
+      if (!input.deltaClaimOwned?.()) return { state: 'observing',
+        reason: 'final_cap_delta_incumbent_observation_required', runId: persisted.id };
+      if (await readCheckedReviewPrHead(input, opts.repoSlug, opts.prNumber, opts.targetSha)
+          !== opts.targetSha) return refused('final_cap_delta_head_drift_before_review');
       const journaled = packReviewJournaledPayload(persisted);
       if (!journaled) return refused('final_cap_delta_journal_unavailable');
       const transport = createGithubReviewTransport({
