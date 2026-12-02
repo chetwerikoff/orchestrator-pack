@@ -2929,8 +2929,10 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
         resolveActorLogin: async () => 'chetwerikoff',
         listReviews: async () => [{ id: 8000000099, state: 'COMMENTED', userLogin: 'chetwerikoff',
           commitId: f.reviewed, body: `## Pack review — no findings\nRun: \`${f.run.id}\`\nHead: \`${f.reviewed}\``,
-          submittedAt: '2026-10-19T00:00:00.000Z' }],
+          submittedAt: '2026-10-19T00:00:00.000Z',
+          url: `https://github.com/${f.repository}/pull/${f.prNumber}#pullrequestreview-8000000099` }],
         postReview: async () => { throw new Error('must not send a replacement review'); },
+        dismissReview: async () => { throw new Error('must not dismiss original review'); },
       },
       fixturePostReviewHeadSha: f.reviewed, fixturePostReviewPrBody: `Closes #${f.issueNumber}`,
     });
