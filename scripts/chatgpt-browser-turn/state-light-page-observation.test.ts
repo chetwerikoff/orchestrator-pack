@@ -967,8 +967,14 @@ describe('DOM observation boundary', () => {
       const p = append(renderer, 'P', text, { class: 'TextBase-hXhSqg' });
       for (const word of text.split(/(?<= )/u)) append(p, 'SPAN', word);
     };
-    const codeBlock = (label: string, run: boolean, body: (surface: any) => void) => {
-      const wrapper = append(append(renderer, 'DIV'), 'DIV', '', { class: 'CodeBlock-zu1QM3' });
+    // `widget` models the code_block widget wrapper (#2926): data-client-defined-widget
+    // on the outer DIV, the exact code text in data-chatgpt-copy-code on the CodeBlock DIV.
+    const codeBlock = (label: string, run: boolean, body: (surface: any) => void, widget?: { copy?: string }) => {
+      const wrapper = append(
+        append(renderer, 'DIV', '', widget ? { 'data-client-defined-widget': 'code_block' } : {}),
+        'DIV', '',
+        { class: 'CodeBlock-zu1QM3', ...(widget?.copy ? { 'data-chatgpt-copy-code': widget.copy } : {}) },
+      );
       const root = append(wrapper, 'DIV', '', { 'data-code-block': 'true', 'data-markdown-copy': 'code-block' });
       const bar = append(root, 'DIV', label + (run ? 'Run' : ''), {
         'data-markdown-copy': 'exclude', contenteditable: 'false', class: 'ActionBar-KWWAct',
@@ -986,8 +992,81 @@ describe('DOM observation boundary', () => {
       body(relative);
       append(relative, 'BUTTON', '', { 'aria-hidden': 'true', 'aria-label': 'Scroll to bottom' });
     };
-    return { fixture, assistant, markdown, append, prose, codeBlock };
+    return { fixture, assistant, markdown, append, prose, codeBlock, renderer };
   };
+
+  // #2926: the new DIL renderer wraps bold text in STRONG with display:contents and
+  // the code block in a code_block widget whose wrapper carries the exact code text.
+  const widgetReply = (copy: string | undefined, options: { unknownElement?: boolean; endLine?: boolean } = {}) => {
+    const built = liveReplyFixture();
+    const { assistant, append, prose, codeBlock, renderer } = built;
+    const json = '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}';
+    const heading = append(renderer, 'P', 'Verdict: incompatible contracts', { class: 'TextBase-hXhSqg' });
+    append(heading, 'STRONG', 'incompatible contracts', { class: 'BHzYtQdb' }, true, true);
+    prose('The resulting configuration would be:');
+    codeBlock('JSON', false, (relative) => {
+      const pre = append(append(append(relative, 'DIV'), 'DIV'), 'PRE');
+      append(pre, 'CODE', copy === undefined ? json : 'PARTIAL-HIGHLIGHTED-TEXT');
+    }, { copy });
+    prose('Remaining: owner decision.');
+    if (options.unknownElement) {
+      append(renderer, 'DIV', 'UNKNOWN WIDGET TEXT', { 'data-d-component': 'unknown-widget' });
+    }
+    const endLine = ownedPromptEndLine(marker);
+    prose(endLine);
+    const fence = String.fromCharCode(96).repeat(3);
+    const expected = 'Verdict: incompatible contracts\n\nThe resulting configuration would be:\n\n'
+      + fence + 'json\n' + json + '\n' + fence + '\n\nRemaining: owner decision.\n\n' + endLine;
+    assistant.innerText = expected + (options.unknownElement ? '\n\nUNKNOWN WIDGET TEXT' : '');
+    if (options.endLine === false) assistant.innerText = assistant.innerText.replace(endLine, 'no end line');
+    assistant.textContent = assistant.innerText;
+    return { ...built, expected, json };
+  };
+
+  it('harvests the code block widget with display:contents bold text as one fenced block (#2926)', async () => {
+    const { fixture, expected, json } = widgetReply(
+      '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}',
+    );
+    const observed = await readPageObservation(fixture.page, marker, 0);
+    expect(observed.transcriptIncomplete).toBe(false);
+    expect(observed.snapshot?.complete).toBe(true);
+    expect(observed.snapshot?.carriers.at(-1)?.text).toBe(expected);
+    expect(observed.snapshot?.carriers.at(-1)?.text).toContain(json);
+    expect(expected).not.toMatch(/Copy code|word wrap|Scroll to bottom/u);
+    const previous = { complete: true, carriers: [] } as const;
+    const ownKey = observed.snapshot!.carriers.find((row) => row.role === 'user')!.key!;
+    const candidate = keyedHarvestCandidate(observed.snapshot!, previous, ownKey);
+    expect(candidate).toMatchObject({ state: 'ready' });
+    if (candidate.state !== 'ready') throw new Error('widget_reply_not_ready');
+    await expect(revalidateKeyedHarvest(fixture.page, previous, ownKey, {
+      ...candidate, snapshotSignature: atomicSnapshotSignature(observed.snapshot!),
+    })).resolves.toMatchObject({ state: 'ready' });
+  });
+
+  it('takes the widget code text from data-chatgpt-copy-code, else from the pre/code text (#2926)', async () => {
+    const withAttribute = widgetReply(
+      '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}',
+    );
+    const copied = await readPageObservation(withAttribute.fixture.page, marker, 0);
+    expect(copied.snapshot?.carriers.at(-1)?.text).toBe(withAttribute.expected);
+    expect(copied.snapshot?.carriers.at(-1)?.text).not.toContain('PARTIAL-HIGHLIGHTED-TEXT');
+    const withoutAttribute = widgetReply(undefined);
+    const fallback = await readPageObservation(withoutAttribute.fixture.page, marker, 0);
+    expect(fallback.transcriptIncomplete).toBe(false);
+    expect(fallback.snapshot?.carriers.at(-1)?.text).toBe(withoutAttribute.expected);
+  });
+
+  it('flags an unreadable reply element that still shows the owned end line (#2926)', async () => {
+    const unknown = widgetReply(undefined, { unknownElement: true });
+    const flagged = await readPageObservation(unknown.fixture.page, marker, 0);
+    expect(flagged.transcriptIncomplete).toBe(true);
+    expect(flagged.snapshot?.complete).toBe(false);
+    expect(flagged.unreadableOwnedEnd).toBe(true);
+    const unfinished = widgetReply(undefined, { unknownElement: true, endLine: false });
+    const unflagged = await readPageObservation(unfinished.fixture.page, marker, 0);
+    expect(unflagged.transcriptIncomplete).toBe(true);
+    expect(unflagged.unreadableOwnedEnd).toBeUndefined();
+  });
 
   it('replays the live canary reply: PRE>CODE sql block + CodeMirror python block, labelled action bars (#2694 follow-up)', async () => {
     // Structure from a live capture of a synthetic canary reply (2026-10-23T21:33Z,
@@ -3399,7 +3478,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect(CONVERSATION_LENGTH_ALERT_TEXT).toContain("You've reached the maximum length for this conversation");
   });
 
-  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean; incompleteTranscriptAfterReads?: number; bannerAfterStatusReads?: number }) {
+  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean; incompleteTranscriptAfterReads?: number; bannerAfterStatusReads?: number; unreadableEnd?: boolean; advanceClock?: boolean }) {
     const { randomUUID } = await import('node:crypto');
     const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -3413,6 +3492,8 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     };
     let sent = false;
     let statusReadsAfterSend = 0;
+    // The fake page never sleeps: a fake Date moved by each wait models elapsed poll time.
+    if (options.advanceClock) vi.useFakeTimers({ toFake: ['Date'] });
     vi.doMock('./browser-session.ts', () => fixture.createBrowserSessionModuleMock(runtimeMocks));
     vi.doMock('./coordination.ts', () => fixture.createCoordinationModuleMock());
     vi.doMock('./input.ts', () => ({ readStableInput: vi.fn(() => fixture.stableTurnInput('synthetic prompt')) }));
@@ -3470,7 +3551,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
         goto: vi.fn(async () => undefined),
         url: vi.fn(() => conversationUrl),
         isClosed: vi.fn(() => false),
-        waitForTimeout: vi.fn(async () => undefined),
+        waitForTimeout: vi.fn(async (ms: number) => { if (options.advanceClock) vi.setSystemTime(Date.now() + ms); }),
         close: vi.fn(async () => undefined),
         getByText: vi.fn(() => fixture.scalarLocator()),
         getByRole: vi.fn(() => fixture.scalarLocator()),
@@ -3490,6 +3571,7 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
                 rows: messages.map((message, domIndex) => ({
                   role: message.role, text: renderedAssistantText(message), key: `length-limit-2921-${domIndex}`,
                   domIndex, complete: !(incompleteNow && domIndex === messages.length - 1),
+                  ...(incompleteNow && options.unreadableEnd && message.role === 'assistant' ? { unreadableOwnedEnd: true } : {}),
                   completionReady: Boolean('finalActionInTurnContainer' in message && message.finalActionInTurnContainer),
                   continuationVisible: false,
                 })),
@@ -3519,11 +3601,12 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
         [
           '--profile', join(root, 'fake-profile'), '--cdp', 'http://127.0.0.1:9222', '--input', input,
           '--output', join(root, invocationId + '.txt'), '--chat-url', conversationUrl,
-          '--invocation-id', invocationId, '--timeout-ms', '5000', '--poll-ms', '1',
+          '--invocation-id', invocationId, '--timeout-ms', options.advanceClock ? '600000' : '5000', '--poll-ms', '1',
         ],
       );
       return { ...outcome, sendButton };
     } finally {
+      if (options.advanceClock) vi.useRealTimers();
       metadataFetch.mockRestore();
       vi.doUnmock('./browser-session.ts');
       vi.doUnmock('./coordination.ts');
@@ -3577,6 +3660,28 @@ describe('Issue #2921 conversation-length page runs as its own cause', () => {
     expect(result.cause).not.toBe('observation_uncertain');
     expect((result as any).next_action).toContain('open one new chat');
     expect((result as any).next_action).not.toContain('nothing was sent');
+  });
+
+  it('after Send: a finished reply the serializer cannot read ends as reply_dom_unsupported within 2 minutes (#2926)', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: false, replyAfterSend: true,
+      incompleteTranscriptAfterReads: 2, unreadableEnd: true, advanceClock: true,
+    });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'reply_dom_unsupported', send_count: 1 });
+    expect(result.cause).not.toBe('observation_uncertain');
+    expect(result.poll_count).toBeLessThan(400);
+    expect((result as any).conversation_id).toMatch(/^https:\/\/chatgpt\.com\/c\//u);
+    const nextAction = String((result as any).next_action);
+    expect(nextAction).toContain((result as any).conversation_id);
+    expect(nextAction).toContain('read the reply from this chat');
+    expect(nextAction).toContain('do not resend');
+  });
+
+  it('after Send: an unreadable reply without the owned end line is not reply_dom_unsupported (#2926)', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: false, replyAfterSend: true, incompleteTranscriptAfterReads: 2,
+    });
+    expect(result.cause).not.toBe('reply_dom_unsupported');
   });
 
   it('names an attempted Send without a positive witness as possibly delivered', async () => {
