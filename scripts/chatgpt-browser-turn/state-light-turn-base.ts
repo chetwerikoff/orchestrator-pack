@@ -48,6 +48,7 @@ import { readStableInput } from './input.ts';
 import {
   extractOwnedPromptMarkerToken,
   isOwnedPromptMarker,
+  ownedPromptEndLine,
   generateOwnedPromptMarker,
   ownedPromptMarkerMatches,
   classifyOwnedReplyEnd,
@@ -187,6 +188,18 @@ function conversationLengthLimitNextAction(sendCount: number, sendAttempted = fa
       : 'nothing was sent (send_count 0)';
   return 'conversation_length_limit: ' + delivery + '; this chat reached its maximum length and can take no further turn. '
     + NEW_CHAT_WITH_BASELINE_STEP;
+}
+
+export const REPLY_DOM_UNSUPPORTED_CAUSE = 'reply_dom_unsupported';
+/** How long a finished-but-unreadable reply may persist before the turn ends (hard cap 2 minutes). */
+export const REPLY_DOM_UNSUPPORTED_GRACE_MS = 30_000;
+
+/** The reply is finished in the chat but its DOM is not readable: the reader is the operator's eyes, not a resend. */
+function replyDomUnsupportedNextAction(conversationUrl: string | undefined): string {
+  return 'reply_dom_unsupported: the prompt landed and the reply is finished (the owned end line is visible, no generation runs) '
+    + 'but its page structure cannot be read. Next step: read the reply from this chat'
+    + (conversationUrl ? ' (' + conversationUrl + ')' : '')
+    + '; do not resend, press Retry or open a new chat for this turn.';
 }
 
 /** A landed turn whose page shows no reply and no generation: the chat is dead, not waiting. */
@@ -508,6 +521,8 @@ export interface PageObservationResult {
   readonly messages: PageMessage[];
   readonly ownedWindowCompletionReady: boolean;
   readonly transcriptIncomplete: boolean;
+  /** An assistant row the serializer could not read still shows the owned end line. */
+  readonly unreadableOwnedEnd?: boolean;
   readonly snapshot?: AtomicTranscriptSnapshot;
   readonly pageTurnEvidence?: BrowserGptPageTurnEvidence;
 }
@@ -1017,7 +1032,12 @@ export async function revalidateKeyedHarvest(
             && node.getAttribute('data-markdown-copy') === 'exclude'
             && node.parentElement?.getAttribute('data-code-block') === 'true';
           const contentsDescendant = (node: Element): boolean => Array.from(node.children).some((child) =>
-            !isPureCodeActionBar(child) && !isCodeBlockActionBar(child) && (view.getComputedStyle(child)?.display === 'contents' || contentsDescendant(child)));
+            !isPureCodeActionBar(child) && !isCodeBlockActionBar(child)
+                // Live ChatGPT renders bold text as STRONG with display:contents: an inline
+                // text wrapper adds no block of its own, so innerText stays the whole answer.
+                && ((view.getComputedStyle(child)?.display === 'contents'
+                  && !/^(?:STRONG|EM|B|I|U|S|DEL|INS|MARK|SMALL|SUB|SUP|SPAN|A|CODE|KBD|ABBR|CITE|Q)$/u.test(child.tagName))
+                  || contentsDescendant(child)));
           if (view.getComputedStyle(root!)?.display === 'contents' || contentsDescendant(root!)) return unsupported();
           // root.children omits direct Text nodes; do not certify a lossy rich reply.
           if (Array.from(root.childNodes).some((node) => node.nodeType === 3 && Boolean(node.textContent?.trim()))) {
@@ -1215,7 +1235,15 @@ export async function revalidateKeyedHarvest(
 
               language = labels[0];
             }
-            const codeText = virtualizedCode.get(codeEl) ?? (codeEl as HTMLElement).innerText;
+            // The code block widget carries its exact text in data-chatgpt-copy-code on a
+              // wrapper of the code body; highlighted-span innerText is the fallback.
+              let copiedCode = '';
+              for (let current: Element | null = pre; current; current = current.parentElement) {
+                const attribute = current.getAttribute('data-chatgpt-copy-code');
+                if (attribute) { copiedCode = attribute; break; }
+                if (current === child) break;
+              }
+              const codeText = virtualizedCode.get(codeEl) ?? (copiedCode || (codeEl as HTMLElement).innerText);
             if (typeof codeText !== 'string') return unsupported();
             const backtickRuns = codeText.match(/\x60+/gu) ?? [];
             const fence = String.fromCharCode(96).repeat(Math.max(3, ...backtickRuns.map((run) => run.length + 1)));
@@ -2309,6 +2337,7 @@ export async function readPageObservation(
 
   let carriers: AtomicTranscriptCarrier[] = [];
   let transcriptIncomplete = false;
+  let unreadableOwnedEnd = false;
   let pageTurnEvidence: BrowserGptPageTurnEvidence | undefined;
   const evaluateAll = nodes?.evaluateAll;
   if (typeof evaluateAll === 'function') {
@@ -2327,6 +2356,7 @@ export async function readPageObservation(
           unitKeyAttribute: string;
           assistantMessageStyle: string;
           ownedMarker?: string;
+          ownedEndLine?: string;
           historicalBaseline: boolean;
           generationSelector: string;
           continuationSelector: string;
@@ -2497,7 +2527,12 @@ export async function readPageObservation(
               && node.getAttribute('data-markdown-copy') === 'exclude'
               && node.parentElement?.getAttribute('data-code-block') === 'true';
             const contentsDescendant = (node: Element): boolean => Array.from(node.children).some((child) =>
-              !isPureCodeActionBar(child) && !isCodeBlockActionBar(child) && (view.getComputedStyle(child)?.display === 'contents' || contentsDescendant(child)));
+              !isPureCodeActionBar(child) && !isCodeBlockActionBar(child)
+                // Live ChatGPT renders bold text as STRONG with display:contents: an inline
+                // text wrapper adds no block of its own, so innerText stays the whole answer.
+                && ((view.getComputedStyle(child)?.display === 'contents'
+                  && !/^(?:STRONG|EM|B|I|U|S|DEL|INS|MARK|SMALL|SUB|SUP|SPAN|A|CODE|KBD|ABBR|CITE|Q)$/u.test(child.tagName))
+                  || contentsDescendant(child)));
             if (view.getComputedStyle(root!)?.display === 'contents' || contentsDescendant(root!)) return unsupported();
             // root.children omits direct Text nodes; do not certify a lossy rich reply.
             if (Array.from(root.childNodes).some((node) => node.nodeType === 3 && Boolean(node.textContent?.trim()))) {
@@ -2695,7 +2730,15 @@ export async function readPageObservation(
 
                 language = labels[0];
               }
-              const codeText = virtualizedCode.get(codeEl) ?? (codeEl as HTMLElement).innerText;
+              // The code block widget carries its exact text in data-chatgpt-copy-code on a
+              // wrapper of the code body; highlighted-span innerText is the fallback.
+              let copiedCode = '';
+              for (let current: Element | null = pre; current; current = current.parentElement) {
+                const attribute = current.getAttribute('data-chatgpt-copy-code');
+                if (attribute) { copiedCode = attribute; break; }
+                if (current === child) break;
+              }
+              const codeText = virtualizedCode.get(codeEl) ?? (copiedCode || (codeEl as HTMLElement).innerText);
               if (typeof codeText !== 'string') return unsupported();
               const backtickRuns = codeText.match(/\x60+/gu) ?? [];
               const fence = String.fromCharCode(96).repeat(Math.max(3, ...backtickRuns.map((run) => run.length + 1)));
@@ -2723,7 +2766,7 @@ export async function readPageObservation(
           const ownedUserIndex = ownedUserIndices.length === 1 ? ownedUserIndices[0]! : -1;
           const nextUserIndex = ownedUserIndex < 0 ? -1
             : elements.findIndex((node, index) => index > ownedUserIndex && isUser(node));
-          const rows: Array<{ role: string; text: string; key?: string; domIndex: number; complete: boolean; completionReady: boolean; continuationVisible: boolean }> = [];
+          const rows: Array<{ role: string; text: string; key?: string; domIndex: number; complete: boolean; completionReady: boolean; continuationVisible: boolean; unreadableOwnedEnd?: boolean }> = [];
           let observedAssistantNodes = 0;
           let observedMessageNodes = 0;
           for (let domIndex = 0; domIndex < elements.length; domIndex++) {
@@ -2740,6 +2783,7 @@ export async function readPageObservation(
               }
               let text = (element as HTMLElement).innerText;
               let rowComplete = true;
+              let unreadableOwnedEnd = false;
               if (role === 'assistant') {
                 const hasLaterAssistant = elements.slice(domIndex + 1).some((later) =>
                   later.querySelector(`[${args.roleAttribute}]`)?.getAttribute(args.roleAttribute)
@@ -2750,6 +2794,13 @@ export async function readPageObservation(
                 const serialized = serializeAssistant(element, selected);
                 text = serialized.text;
                 rowComplete = serialized.complete;
+                // An unreadable reply that still shows the pack-owned end line is finished
+                // (the owned prompt landed): the host ends it instead of polling on.
+                if (!rowComplete && args.ownedEndLine) {
+                  const rendered = (element as HTMLElement).innerText;
+                  unreadableOwnedEnd = typeof rendered === 'string'
+                    && rendered.split(/\r?\n/u).some((line) => line.trim() === args.ownedEndLine);
+                }
               }
               let completionReady = false;
               let continuationVisible = false;
@@ -2776,7 +2827,10 @@ export async function readPageObservation(
               } catch {
                 completionReady = false;
               }
-              rows.push({ role, text, key: canonicalKey(element), domIndex, complete: rowComplete, completionReady, continuationVisible });
+              rows.push({
+                role, text, key: canonicalKey(element), domIndex, complete: rowComplete, completionReady, continuationVisible,
+                ...(unreadableOwnedEnd ? { unreadableOwnedEnd } : {}),
+              });
             } catch {
               rows.push({ role: '', text: '', domIndex, complete: false, completionReady: false, continuationVisible: false });
             }
@@ -2807,6 +2861,7 @@ export async function readPageObservation(
           unitKeyAttribute: MESSAGE_UNIT_KEY_ATTR,
           assistantMessageStyle: ASSISTANT_MESSAGE_STYLE,
           ownedMarker: expectedMarker,
+          ...(expectedMarker && isOwnedPromptMarker(expectedMarker) ? { ownedEndLine: ownedPromptEndLine(expectedMarker) } : {}),
           historicalBaseline,
           generationSelector: BROWSER_GPT_PAGE_TURN_GENERATION_SELECTOR,
           continuationSelector: CONTINUE_GENERATING_SELECTOR,
@@ -2817,13 +2872,14 @@ export async function readPageObservation(
         snapshotWaitMs,
         'atomic_transcript_snapshot_timeout',
       ) as {
-        rows: Array<{ role: string; text: string; key?: string; domIndex: number; complete: boolean; completionReady: boolean; continuationVisible: boolean }>;
+        rows: Array<{ role: string; text: string; key?: string; domIndex: number; complete: boolean; completionReady: boolean; continuationVisible: boolean; unreadableOwnedEnd?: boolean }>;
         pageTurnEvidence?: BrowserGptPageTurnEvidence;
       };
       pageTurnEvidence = observed.pageTurnEvidence;
       for (const row of observed.rows) {
         if (!row.complete || (row.role !== 'user' && row.role !== 'assistant') || typeof row.text !== 'string') {
           transcriptIncomplete = true;
+          if (row.role === 'assistant' && row.unreadableOwnedEnd === true) unreadableOwnedEnd = true;
           continue;
         }
         const role = row.role as PageMessage['role'];
@@ -2931,6 +2987,7 @@ export async function readPageObservation(
     messages,
     ownedWindowCompletionReady,
     transcriptIncomplete,
+    ...(unreadableOwnedEnd ? { unreadableOwnedEnd } : {}),
     snapshot: { complete, carriers },
     ...(pageTurnEvidence ? { pageTurnEvidence } : {}),
   };
@@ -3008,12 +3065,14 @@ async function readPostSendObservation(
   readonly pageTurnEvidence?: BrowserGptPageTurnEvidence;
   readonly ownedWindowCompletionReady: boolean;
   readonly transcriptIncomplete: boolean;
+  readonly unreadableOwnedEnd?: boolean;
   readonly snapshot: AtomicTranscriptSnapshot;
 }> {
   const {
     messages,
     ownedWindowCompletionReady,
     transcriptIncomplete,
+    unreadableOwnedEnd,
     snapshot,
     pageTurnEvidence,
   } = await readPageObservation(
@@ -3040,6 +3099,7 @@ async function readPostSendObservation(
     ...(pageTurnEvidence ? { pageTurnEvidence } : {}),
     ownedWindowCompletionReady,
     transcriptIncomplete,
+    ...(unreadableOwnedEnd ? { unreadableOwnedEnd } : {}),
     snapshot: snapshot!,
   };
 }
@@ -6867,6 +6927,8 @@ async function runTurnCore(
     let ownedCarrierKey: string | undefined;
     let lastMarkerlessSnapshotSignature = '';
     let completionReadySeen = false;
+    // First read of an unreadable reply that shows the owned end line (reply_dom_unsupported).
+    let unreadableReplySince: number | undefined;
     // #2873: the latest finished, nonempty assistant reply observed after the
     // visible owned marker. A later read error, incomplete transcript, proof
     // gap or elapsed deadline does not erase it; new generation does.
@@ -7752,6 +7814,7 @@ async function runTurnCore(
         pageTurnEvidence,
         ownedWindowCompletionReady,
         transcriptIncomplete,
+        unreadableOwnedEnd,
         snapshot: transcriptSnapshot,
       } = observation;
       if (sendCount >= 1 && firstSentPollAt === undefined) firstSentPollAt = Date.now();
@@ -7861,9 +7924,48 @@ async function runTurnCore(
         };
       };
 
+      // A finished reply (owned end line visible, no generation) whose DOM the
+      // serializer cannot read never becomes readable by polling: end the turn
+      // once the condition has held for a short grace, with the chat to read.
+      const unsupportedReplyResult = () => {
+        if (!transcriptIncomplete || unreadableOwnedEnd !== true
+          || pageTurnEvidence?.generationInProgress !== false
+          || pageTurnEvidence.continueGeneratingVisible === true) {
+          unreadableReplySince = undefined;
+          return undefined;
+        }
+        const now = Date.now();
+        unreadableReplySince ??= now;
+        if (now - unreadableReplySince < REPLY_DOM_UNSUPPORTED_GRACE_MS) return undefined;
+        incident('invocation_blocker', REPLY_DOM_UNSUPPORTED_CAUSE, 'retain_owned_page_no_resend');
+        const conversationUrl = pageConversationUrl(page);
+        return {
+          page,
+          browser,
+          cleanupAction: 'preserve' as const,
+          result: compactResult(
+            'recovery_required',
+            'invocation',
+            REPLY_DOM_UNSUPPORTED_CAUSE,
+            invocationId,
+            profileKey,
+            // The owned end line in an assistant reply proves the prompt landed.
+            Math.max(sendCount, 1),
+            pollCount, navigation, incidents,
+            {
+              next_action: replyDomUnsupportedNextAction(conversationUrl),
+              ...(conversationUrl ? { conversation_id: conversationUrl } : {}),
+            },
+            journalWriteFailed,
+          ),
+        };
+      };
+
+      const unsupportedReply = unsupportedReplyResult();
       if (transcriptIncomplete) {
         const incompleteLengthWall = lengthWallResult();
         if (incompleteLengthWall) return incompleteLengthWall;
+        if (unsupportedReply) return unsupportedReply;
         streamRecoveryBannerReads = 0;
         streamRecoveryBannerCause = undefined;
         streamRecoveryBannerRoute = undefined;
@@ -10432,7 +10534,7 @@ export const __testFinalizeTurn = finalizeTurn;
 export const __testPreSendLastTurnCompleted = lastTurnCompleted;
 export const __testBrowserOrPageDefinitelyLost = browserOrPageDefinitelyLost;
 export const __testWaitForExistingGeneration = waitForExistingGeneration;
-export const __testNextActions = { conversationLengthLimitNextAction, deadTurnNextAction };
+export const __testNextActions = { conversationLengthLimitNextAction, deadTurnNextAction, replyDomUnsupportedNextAction };
 export const __testConversationPageSelection = {
   selectConversationPage,
   // Only a test affordance: mark an already-supplied Page as pre-existing so
