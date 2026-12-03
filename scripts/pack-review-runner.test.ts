@@ -89,7 +89,7 @@ import { buildReviewPrompt as buildSelectedNativePrompt } from '../plugins/codex
 const refusalReadbackFault = vi.hoisted(() => ({ root: '', reads: 0 }));
 // Target the actual authority document read at a specific production operation,
 // rather than substituting a fabricated authority or refusal result.
-const authorityReadFault = vi.hoisted(() => ({ path: '', caller: '', operation: '', reads: 0 }));
+const authorityReadFault = vi.hoisted(() => ({ path: '', caller: '', operation: '', skip: 0, reads: 0 }));
 const journalReadFault = vi.hoisted(() => ({ path: '', skip: 0, hits: 0, failures: 0 }));
 const concurrentAuthority = vi.hoisted(() => ({ path: '', replacement: undefined as string | undefined, hits: 0 }));
 vi.mock('node:fs', async (importOriginal) => {
@@ -111,7 +111,9 @@ vi.mock('node:fs', async (importOriginal) => {
         && new Error().stack?.includes(authorityReadFault.caller)
         && (!authorityReadFault.operation || new Error().stack?.includes(authorityReadFault.operation))) {
       authorityReadFault.reads++;
-      throw new Error('synthetic authority document I/O failure');
+      if (authorityReadFault.reads > authorityReadFault.skip) {
+        throw new Error('synthetic authority document I/O failure');
+      }
     }
     return actual.readFileSync(...args);
   }) as typeof actual.readFileSync;
@@ -4824,6 +4826,56 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     return { checkout, h1, h2, h3 };
   }
 
+  function failedFinalCapDelta(
+    f: ReturnType<typeof fixture>,
+    g: ReturnType<typeof finalCapDeltaBoundGraph>,
+    sourceAttempted = false,
+  ) {
+    const original = authenticateFinalCapOriginal(f);
+    const authority = observePackReviewHead({
+      prNumber, expectedTransitionSeq: f.authority.transitionSeq, headSha: g.h2, options: f.options,
+    });
+    const issueDigest = computeBoundIssueSnapshotHash(revisedBody);
+    const sourceSlotIds = original.reviewRound!.sourceSlots.map((slot) => slot.slotId);
+    const delta = {
+      originalRunId: original.id, originalCycleId: authority.cycle!.cycleId,
+      repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+      fromSha: g.h1, toSha: g.h2, reviewer: 'gpt' as const, sourceSlotIds,
+      issueDigest, priorFindings: original.findings,
+      contextDigest: createHash('sha256').update(stableJson({
+        originalRunId: original.id, cycleId: authority.cycle!.cycleId,
+        repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+        fromSha: g.h1, toSha: g.h2, reviewer: 'gpt', sourceSlotIds,
+        issueDigest, unresolved: original.findings,
+      })).digest('hex'),
+    };
+    const failed = createPackReviewRun({
+      ...f.options, prNumber, headSha: g.h2, sourceRepoRoot: g.checkout,
+      trustedPackRoot: process.cwd(), canonicalRepository: repository,
+      resolvedReviewer: 'gpt', reviewCycleId: authority.cycle!.cycleId,
+      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      surface: 'pack-review-runner', startReason: 'final-cap-delta',
+      automaticBudgetDisposition: 'non_consuming_explicit', allowRunnerFinalCapDeltaStart: true,
+      boundIssueSnapshotDigest: issueDigest, finalCapDelta: delta,
+      reviewRound: { ...original.reviewRound!, boundIssueSnapshotDigest: issueDigest,
+        settledSourceCount: undefined,
+        sourceSlots: original.reviewRound!.sourceSlots.map((slot) => sourceAttempted
+          ? { slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'invocation_started' as const,
+            invocationId: `28350000-0000-4000-8000-${String(slot.ordinal).padStart(12, '0')}`,
+            attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T01:00:00.000Z' }
+          : { slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const }) },
+    });
+    expect(failed.created).toBe(true);
+    if (sourceAttempted) updatePackReviewRun(failed.run.id, {
+      executedReviewer: 'gpt', reviewerExecutionRunId: failed.run.id,
+      reviewerInvokedForThisRun: true,
+    }, f.options);
+    setPackReviewRunTerminal(failed.run.id, 'failed', {
+      failureReason: sourceAttempted ? 'final_cap_delta_incomplete' : 'final_cap_delta_pre_invocation_failed',
+    }, f.options);
+    return { original, authority, delta: getPackReviewRun(failed.run.id, f.options)! };
+  }
+
   function finalCapDeltaBoundCase(kind: 'linear' | 'pure-merge', firstDelta: 'clean' | 'findings') {
     const g = finalCapDeltaBoundGraph(kind);
     const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
@@ -5223,7 +5275,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
   );
 
   it.each(['scoped', 'pr-led'] as const)(
-    'Issue #2916: a terminal pre-invocation delta failure reaches order C through %s without resend',
+    'Issue #2916: a terminal pre-invocation delta failure permits the first actual batch through %s',
     async (entry) => {
       const g = finalCapDeltaBoundGraph('linear');
       const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
@@ -5261,24 +5313,70 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(failed.created).toBe(true);
       setPackReviewRunTerminal(failed.run.id, 'failed', { failureReason: 'final_cap_delta_incomplete' }, f.options);
 
-      const sends = vi.fn(async () => { throw new Error('reviewer resend forbidden'); });
+      const sends: PackGptSourceIdentity[] = [];
+      const comments = f.transports.sourceProofs.map((row) => row.comment);
+      const reviews: GithubReviewSummary[] = [f.transports.review];
+      const reviewTransport: GithubReviewTransport = {
+        ...f.input.fixtureGithubReviewTransport!,
+        listReviews: async () => [...reviews],
+        postReview: async ({ body, commitId }) => {
+          const id = 29162000 + reviews.length;
+          const url = `https://github.com/${repository}/pull/${prNumber}#pullrequestreview-${id}`;
+          reviews.push({ id, url, body, commitId, userLogin: 'chetwerikoff',
+            state: 'COMMENTED', submittedAt: new Date().toISOString() });
+          return { id, url };
+        },
+      };
+      const invocations = join(f.options.storeRoot, 'pre-invocation-recovery.jsonl');
+      process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
       const input = { ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReviewCompareStatus: 'ahead',
         fixtureIssueBody: revisedBody, fixtureIssueTitle: '[T3] Frozen Issue 228',
         fixturePrBody: `Closes #${issueNumber}`, fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
-        fixtureBeforeGptSourceCommentCensus: sends };
+        fixtureReviewStdout: cleanPayload(),
+        fixtureGithubReviewTransport: reviewTransport,
+        fixtureGptSourceCommentTransport: {
+          resolveActorLogin: async () => 'chetwerikoff',
+          listComments: async () => [...comments],
+          getComment: async (id: number | string) => {
+            const comment = comments.find((row) => String(row.id) === String(id));
+            if (!comment) throw new Error('synthetic delta source missing');
+            return comment;
+          },
+        },
+        fixtureBeforeGptSourceCommentCensus: async ({ identity }: { identity: PackGptSourceIdentity }) => {
+          sends.push(identity);
+          const id = 29161000 + sends.length;
+          const timestamp = new Date().toISOString();
+          comments.push({ id, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+            actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
+            url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
+            issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+        },
+        deltaClaimOwned: vi.fn(() => true),
+      };
+      const oldDeltaSnapshot = getPackReviewRun(failed.run.id, f.options)!;
       const result = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
         : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
           claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
       expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
-        reason: 'final_cap_delta_findings_bound_reached',
-        nextAction: expect.stringContaining('architect diff check'),
+        reason: 'final_cap_descendant_settled',
       }));
-      expect(sends).not.toHaveBeenCalled();
-      expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
+      expect(result.some((row) => row.settled === true || row.publicationVerified === true)).toBe(true);
+      expect(sends).toHaveLength(original.reviewRound!.cardinality);
+      expect(readFileSync(invocations, 'utf8').trim().split('\n')).toHaveLength(original.reviewRound!.cardinality);
+      const deltas = listPackReviewRuns(f.options).filter((run) => run.finalCapDelta);
+      expect(deltas).toHaveLength(2);
+      expect(deltas.find((run) => run.id === failed.run.id)).toEqual(oldDeltaSnapshot);
+      const completed = deltas.find((run) => run.id !== failed.run.id)!;
+      expect(completed).toMatchObject({ reviewVerdict: 'clean', automaticBudgetDisposition: 'non_consuming_explicit',
+        reviewRound: { cardinality: original.reviewRound!.cardinality,
+          settledSourceCount: original.reviewRound!.cardinality },
+        deliveryOutcomes: { githubComment: { state: 'succeeded' } } });
+      expect(new Set(sends.map((identity) => identity.runId))).toEqual(new Set([completed.id]));
       expect(getPackReviewRun(failed.run.id, f.options)).toMatchObject({
         status: 'failed', reviewerInvokedForThisRun: undefined, reviewVerdict: undefined,
       });
-      expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+      expect(f.statuses.some((status) => status.state === 'success')).toBe(true);
 
       updatePackReviewRun(failed.run.id, {
         executedReviewer: 'gpt', reviewerExecutionRunId: failed.run.id,
@@ -5290,7 +5388,104 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(uncertain, JSON.stringify(uncertain)).toContainEqual(expect.objectContaining({
         reason: 'final_cap_delta_incumbent_observation_required',
       }));
+      expect(sends).toHaveLength(original.reviewRound!.cardinality);
+    },
+  );
+
+  it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: proven pre-invocation delta failure does not block an amended cycle through %s',
+    async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const { delta } = failedFinalCapDelta(f, g);
+      const amendedBody = revisedBody.replace(
+        'Synthetic behavior criteria remain unchanged across the disposition.',
+        'Synthetic behavior criteria now require a distinct corrected behavior.',
+      );
+      const sends = vi.fn(async () => { throw new Error('no source send before amended-cycle admission'); });
+      const input = {
+        ...f.input, immediate: true, prNumber, fixtureCurrentPrHeadSha: g.h2,
+        fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: amendedBody,
+        fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+        fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureRequiredCiPolicy: { contexts: ['CI'], checks: [] },
+        fixtureRequiredCiChecks: [{ name: 'CI', state: 'FAILURE' }],
+      };
+      const result = entry === 'scoped'
+        ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(result, JSON.stringify(result)).not.toContainEqual(expect.objectContaining({
+        reason: 'amendment_incumbent_observation_required',
+      }));
+      const authority = readPackReviewAuthority(prNumber, f.options);
+      expect(authority?.cycle?.cycleId).not.toBe(delta.reviewCycleId);
+      expect(authority?.cycle?.amendmentOrigin?.behaviorCriteria).toBeDefined();
+      expect(f.statuses.some((status) => status.state === 'pending')).toBe(true);
       expect(sends).not.toHaveBeenCalled();
+      expect(getPackReviewRun(delta.id, f.options)).toMatchObject({
+        status: 'failed', reviewerInvokedForThisRun: undefined, reviewVerdict: undefined,
+        finalCapDelta: delta.finalCapDelta,
+        reviewRound: delta.reviewRound,
+      });
+      expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
+    },
+  );
+
+  it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: terminal delta with exact missing source census reaches order C through %s',
+    async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const { delta } = failedFinalCapDelta(f, g, true);
+      const sends = vi.fn(async () => { throw new Error('failed delta must not resend sources'); });
+      const originalTransport = f.input.fixtureGptSourceCommentTransport!;
+      const deltaIdentity = {
+        repository, prNumber, headSha: g.h2, runId: delta.id,
+        slotId: 'source-01', invocationId: delta.reviewRound!.sourceSlots[0]!.invocationId!,
+      };
+      const deltaComment: PackGptSourceGithubComment = {
+        id: 28350001, body: formatPackGptSourceCommentEnvelope(deltaIdentity, 'NO_FINDINGS'),
+        actorLogin: 'chetwerikoff', createdAt: '2026-10-14T02:00:00.000Z',
+        updatedAt: '2026-10-14T02:00:00.000Z',
+        url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-28350001`,
+        issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}`,
+      };
+      const input = {
+        ...f.input, immediate: true, prNumber, fixtureCurrentPrHeadSha: g.h2,
+        fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: revisedBody,
+        fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+        fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGptSourceCommentTransport: {
+          resolveActorLogin: () => originalTransport.resolveActorLogin(),
+          listComments: async () => [...await originalTransport.listComments(), deltaComment],
+          getComment: async (id: number | string) => String(id) === String(deltaComment.id)
+            ? deltaComment : originalTransport.getComment(id),
+        },
+      };
+      const result = entry === 'scoped'
+        ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_findings_bound_reached',
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(sends).not.toHaveBeenCalled();
+      expect(getPackReviewRun(delta.id, f.options)).toMatchObject({
+        status: 'failed', reviewerInvokedForThisRun: true, reviewVerdict: undefined,
+        reviewRound: { sourceSlots: [
+          { slotId: 'source-01', lifecycle: 'terminal', terminalClass: 'complete_clean' },
+          { slotId: 'source-02', lifecycle: 'invocation_started' },
+          { slotId: 'source-03', lifecycle: 'invocation_started' },
+        ] },
+      });
+      expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
+      expect(f.statuses.some((status) =>
+        status.context === 'orchestrator-pack/pack-review' && status.state === 'failure')).toBe(true);
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
     },
   );
 
@@ -5445,6 +5640,106 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
     },
   );
+
+  it('Issue #2916: scoped stage-supersession authority read failure is measured and restores the same stage', async () => {
+    const f = fixture();
+    authenticateFinalCapOriginal(f);
+    const first = await reconcileStalePackReviewRuns(f.input);
+    expect(first.results).toContainEqual(expect.objectContaining({
+      reason: 'final_cap_same_head_issue_resolution_settled', settled: true,
+    }));
+    const original = getPackReviewRun(f.run.id, f.options)!;
+    expect(original.journalOutcome?.state).toBe('persisted');
+    const beforeRuns = listPackReviewRuns(f.options).map((run) => run.id).sort();
+    updatePackReviewRun(f.run.id, {
+      deliveryOutcomes: {
+        ...original.deliveryOutcomes,
+        githubComment: {
+          state: 'failed', recordedAtUtc: new Date().toISOString(),
+          reason: 'synthetic historical delivery recovery',
+          idempotencyKey: original.deliveryOutcomes.githubComment?.idempotencyKey ?? `github-comment:${f.run.id}`,
+        },
+      },
+    }, f.options);
+    const sends = vi.fn(async () => { throw new Error('stage read failure must not send a reviewer batch'); });
+    const post = vi.fn(async () => { throw new Error('stage read failure must not post a COMMENT'); });
+    const input = { ...f.input, fixtureBeforeGptSourceCommentCensus: sends,
+      fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post } };
+    authorityReadFault.path = join(f.options.storeRoot, 'authority', `pr-${prNumber}.json`);
+    authorityReadFault.caller = 'reconcileStalePackReviewRuns';
+    authorityReadFault.operation = 'readPackReviewAuthority';
+    authorityReadFault.skip = 0;
+    authorityReadFault.reads = 0;
+    try {
+      const blocked = await reconcileStalePackReviewRuns(input);
+      expect(blocked.results, JSON.stringify(blocked)).toContainEqual(expect.objectContaining({
+        prNumber, headSha: reviewedHead, reason: 'final_cap_run_store_access_failed',
+        refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
+        nextAction: expect.stringContaining('original authority document'),
+      }));
+      expect(authorityReadFault.reads).toBe(1);
+    } finally {
+      authorityReadFault.path = ''; authorityReadFault.caller = '';
+      authorityReadFault.operation = ''; authorityReadFault.skip = 0;
+    }
+    expect(listPackReviewFinalCapRefusals(f.options)).toContainEqual(expect.objectContaining({
+      projectId: f.options.projectId, canonicalRepository: repository, prNumber,
+      headSha: reviewedHead, reason: 'final_cap_run_store_access_failed',
+    }));
+    const restored = await reconcileStalePackReviewRuns(input);
+    expect(restored.results.some((row) => row.reason === 'final_cap_same_head_issue_resolution_settled')).toBe(true);
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(beforeRuns);
+    expect(sends).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(true);
+  });
+
+  it('Issue #2916: PR-led final-cap resume census authority read failure is measured before claim or send', async () => {
+    const f = finalCapDeltaBoundCase('linear', 'clean');
+    const beforeRuns = listPackReviewRuns(f.options).map((run) => run.id).sort();
+    const sends = vi.fn(async () => { throw new Error('resume census failure must not send sources'); });
+    const post = vi.fn(async () => { throw new Error('resume census failure must not post COMMENT'); });
+    const input = { ...f.input, headSha: f.g.h3, fixtureCurrentPrHeadSha: f.g.h3,
+      fixtureRepoSlug: repository, claimMode: 'acquire' as const, surface: 'pack-gpt-review',
+      fixtureReviewStdout: cleanPayload(), fixturePostReviewHeadSha: f.g.h3,
+      fixturePostReviewPrBody: f.input.fixturePrBody,
+      fixtureBeforeGptSourceCommentCensus: sends,
+      fixtureGithubReviewTransport: { ...f.input.fixtureGithubReviewTransport, postReview: post } };
+    authorityReadFault.path = join(f.options.storeRoot, 'authority', `pr-${prNumber}.json`);
+    authorityReadFault.caller = 'startPackReviewBody';
+    authorityReadFault.operation = 'readPackReviewAuthority';
+    authorityReadFault.skip = 4;
+    authorityReadFault.reads = 0;
+    try {
+      const blocked = await startPackReview(input);
+      expect(blocked, JSON.stringify(blocked)).toMatchObject({
+        ok: false, prNumber, headSha: f.g.h3, reason: 'final_cap_run_store_access_failed',
+        refusalMeasurement: expect.objectContaining({ state: 'recorded' }),
+        nextAction: expect.stringContaining('existing pack-review run store'),
+      });
+      expect(authorityReadFault.reads).toBe(5);
+    } finally {
+      authorityReadFault.path = ''; authorityReadFault.caller = '';
+      authorityReadFault.operation = ''; authorityReadFault.skip = 0;
+    }
+    const occurrences = listPackReviewFinalCapRefusals(f.options);
+    expect(occurrences).toHaveLength(1);
+    expect(occurrences[0]).toMatchObject({ projectId: f.options.projectId,
+      canonicalRepository: repository, prNumber, headSha: f.g.h3,
+      reason: 'final_cap_run_store_access_failed' });
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(beforeRuns);
+    const restored = await startPackReview(input);
+    expect(restored, JSON.stringify(restored)).toMatchObject({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    });
+    expect(listPackReviewRuns(f.options).map((run) => run.id).sort()).toEqual(beforeRuns);
+    expect(listPackReviewFinalCapRefusals(f.options)).toEqual(occurrences);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    expect(sends).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    expect(f.statuses.some((status) => status.state === 'success')).toBe(false);
+  });
 
   it.each([
     { entry: 'scoped', operation: 'readPackReviewAuthority', readback: false },

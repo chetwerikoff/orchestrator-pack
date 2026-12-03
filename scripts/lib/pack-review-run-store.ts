@@ -2049,6 +2049,20 @@ export function hasPersistedPackReviewVerdict(record: PackReviewRunRecord): bool
     && record.findings.length === Number(record.findingCount);
 }
 
+/** A terminal delta allocation is reusable only when durable evidence proves
+ * that no reviewer invocation or source attempt ever began. */
+export function packReviewFinalCapDeltaProvesNoInvocation(record: PackReviewRunRecord): boolean {
+  if (!record.finalCapDelta || record.status !== 'failed' || hasPersistedPackReviewVerdict(record)
+      || record.reviewerInvokedForThisRun !== undefined || record.reviewerExecutionRunId !== undefined
+      || record.nativeAttempt !== undefined) return false;
+  const round = record.reviewRound;
+  return !round || (round.settledSourceCount === undefined
+    && round.sourceSlots.every((slot) => slot.lifecycle === 'planned'
+      && slot.invocationId === undefined && slot.attemptOrdinal === undefined
+      && slot.admissionStartedAtUtc === undefined && slot.terminalClass === undefined
+      && slot.terminalResult === undefined && slot.attemptHistory === undefined));
+}
+
 function writeRecordUnlocked(storeRoot: string, record: PackReviewRunRecord, createOnly = false): void {
   const path = recordPath(storeRoot, record.id);
   if (createOnly && existsSync(path)) throw new Error(`pack review run already exists: ${record.id}`);
@@ -2309,7 +2323,8 @@ export function createPackReviewRun(input: CreatePackReviewRunInput): {
       const incumbents = boundRecords.filter((record) =>
         record.projectId === projectId && record.prNumber === input.prNumber
         && record.canonicalRepository === canonicalRepository
-        && record.finalCapDelta?.originalCycleId === requested.originalCycleId);
+        && record.finalCapDelta?.originalCycleId === requested.originalCycleId
+        && !packReviewFinalCapDeltaProvesNoInvocation(record));
       if (incumbents.length) {
         const incumbent = incumbents.find((record) =>
           isDeepStrictEqual(record.finalCapDelta, requested)) ?? incumbents[0]!;
