@@ -967,8 +967,14 @@ describe('DOM observation boundary', () => {
       const p = append(renderer, 'P', text, { class: 'TextBase-hXhSqg' });
       for (const word of text.split(/(?<= )/u)) append(p, 'SPAN', word);
     };
-    const codeBlock = (label: string, run: boolean, body: (surface: any) => void) => {
-      const wrapper = append(append(renderer, 'DIV'), 'DIV', '', { class: 'CodeBlock-zu1QM3' });
+    // `widget` models the code_block widget wrapper (#2926): data-client-defined-widget
+    // on the outer DIV, the exact code text in data-chatgpt-copy-code on the CodeBlock DIV.
+    const codeBlock = (label: string, run: boolean, body: (surface: any) => void, widget?: { copy?: string }) => {
+      const wrapper = append(
+        append(renderer, 'DIV', '', widget ? { 'data-client-defined-widget': 'code_block' } : {}),
+        'DIV', '',
+        { class: 'CodeBlock-zu1QM3', ...(widget?.copy ? { 'data-chatgpt-copy-code': widget.copy } : {}) },
+      );
       const root = append(wrapper, 'DIV', '', { 'data-code-block': 'true', 'data-markdown-copy': 'code-block' });
       const bar = append(root, 'DIV', label + (run ? 'Run' : ''), {
         'data-markdown-copy': 'exclude', contenteditable: 'false', class: 'ActionBar-KWWAct',
@@ -986,8 +992,81 @@ describe('DOM observation boundary', () => {
       body(relative);
       append(relative, 'BUTTON', '', { 'aria-hidden': 'true', 'aria-label': 'Scroll to bottom' });
     };
-    return { fixture, assistant, markdown, append, prose, codeBlock };
+    return { fixture, assistant, markdown, append, prose, codeBlock, renderer };
   };
+
+  // #2926: the new DIL renderer wraps bold text in STRONG with display:contents and
+  // the code block in a code_block widget whose wrapper carries the exact code text.
+  const widgetReply = (copy: string | undefined, options: { unknownElement?: boolean; endLine?: boolean } = {}) => {
+    const built = liveReplyFixture();
+    const { assistant, append, prose, codeBlock, renderer } = built;
+    const json = '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}';
+    const heading = append(renderer, 'P', 'Verdict: incompatible contracts', { class: 'TextBase-hXhSqg' });
+    append(heading, 'STRONG', 'incompatible contracts', { class: 'BHzYtQdb' }, true, true);
+    prose('The resulting configuration would be:');
+    codeBlock('JSON', false, (relative) => {
+      const pre = append(append(append(relative, 'DIV'), 'DIV'), 'PRE');
+      append(pre, 'CODE', copy === undefined ? json : 'PARTIAL-HIGHLIGHTED-TEXT');
+    }, { copy });
+    prose('Remaining: owner decision.');
+    if (options.unknownElement) {
+      append(renderer, 'DIV', 'UNKNOWN WIDGET TEXT', { 'data-d-component': 'unknown-widget' });
+    }
+    const endLine = ownedPromptEndLine(marker);
+    prose(endLine);
+    const fence = String.fromCharCode(96).repeat(3);
+    const expected = 'Verdict: incompatible contracts\n\nThe resulting configuration would be:\n\n'
+      + fence + 'json\n' + json + '\n' + fence + '\n\nRemaining: owner decision.\n\n' + endLine;
+    assistant.innerText = expected + (options.unknownElement ? '\n\nUNKNOWN WIDGET TEXT' : '');
+    if (options.endLine === false) assistant.innerText = assistant.innerText.replace(endLine, 'no end line');
+    assistant.textContent = assistant.innerText;
+    return { ...built, expected, json };
+  };
+
+  it('harvests the code block widget with display:contents bold text as one fenced block (#2926)', async () => {
+    const { fixture, expected, json } = widgetReply(
+      '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}',
+    );
+    const observed = await readPageObservation(fixture.page, marker, 0);
+    expect(observed.transcriptIncomplete).toBe(false);
+    expect(observed.snapshot?.complete).toBe(true);
+    expect(observed.snapshot?.carriers.at(-1)?.text).toBe(expected);
+    expect(observed.snapshot?.carriers.at(-1)?.text).toContain(json);
+    expect(expected).not.toMatch(/Copy code|word wrap|Scroll to bottom/u);
+    const previous = { complete: true, carriers: [] } as const;
+    const ownKey = observed.snapshot!.carriers.find((row) => row.role === 'user')!.key!;
+    const candidate = keyedHarvestCandidate(observed.snapshot!, previous, ownKey);
+    expect(candidate).toMatchObject({ state: 'ready' });
+    if (candidate.state !== 'ready') throw new Error('widget_reply_not_ready');
+    await expect(revalidateKeyedHarvest(fixture.page, previous, ownKey, {
+      ...candidate, snapshotSignature: atomicSnapshotSignature(observed.snapshot!),
+    })).resolves.toMatchObject({ state: 'ready' });
+  });
+
+  it('takes the widget code text from data-chatgpt-copy-code, else from the pre/code text (#2926)', async () => {
+    const withAttribute = widgetReply(
+      '{\n  "issue_number": 2924,\n  "declared_paths": [\n    "scripts/fleet/fleet-wake.ts"\n  ]\n}',
+    );
+    const copied = await readPageObservation(withAttribute.fixture.page, marker, 0);
+    expect(copied.snapshot?.carriers.at(-1)?.text).toBe(withAttribute.expected);
+    expect(copied.snapshot?.carriers.at(-1)?.text).not.toContain('PARTIAL-HIGHLIGHTED-TEXT');
+    const withoutAttribute = widgetReply(undefined);
+    const fallback = await readPageObservation(withoutAttribute.fixture.page, marker, 0);
+    expect(fallback.transcriptIncomplete).toBe(false);
+    expect(fallback.snapshot?.carriers.at(-1)?.text).toBe(withoutAttribute.expected);
+  });
+
+  it('flags an unreadable reply element that still shows the owned end line (#2926)', async () => {
+    const unknown = widgetReply(undefined, { unknownElement: true });
+    const flagged = await readPageObservation(unknown.fixture.page, marker, 0);
+    expect(flagged.transcriptIncomplete).toBe(true);
+    expect(flagged.snapshot?.complete).toBe(false);
+    expect(flagged.unreadableOwnedEnd).toBe(true);
+    const unfinished = widgetReply(undefined, { unknownElement: true, endLine: false });
+    const unflagged = await readPageObservation(unfinished.fixture.page, marker, 0);
+    expect(unflagged.transcriptIncomplete).toBe(true);
+    expect(unflagged.unreadableOwnedEnd).toBeUndefined();
+  });
 
   it('replays the live canary reply: PRE>CODE sql block + CodeMirror python block, labelled action bars (#2694 follow-up)', async () => {
     // Structure from a live capture of a synthetic canary reply (2026-10-23T21:33Z,
@@ -3375,5 +3454,259 @@ describe('#2907 observation: primary binding stores reply completeness with the 
     await finalize(inv, 'same bytes', false);
     expect((await finalize(inv, 'same bytes', false)).state).toBe('committed_ok');
     expect((await finalize(inv, 'same bytes')).state).toBe('committed_ok');
+  });
+});
+
+
+// Issue #2921: ChatGPT's conversation-length page. Captured read-only from tab F409D53F,
+// chat 6b103bb8 (orchestrator-session rca/captures/chatgpt-max-length-6b103bb8.json,
+// 2026-12-02): a `[role="alert"]` banner with the sentence and a Start new chat button,
+// while the composer stays rendered under it.
+const CONVERSATION_LENGTH_ALERT_TEXT = "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.\nStart new chat";
+const CONVERSATION_LENGTH_ALERT_HTML = "<aside class=\"relative isolate flex w-full overflow-hidden bg-surface border text-pretty text-sm rounded-md px-4 py-3 border-text-danger/20 text-danger @container items-start gap-4\" role=\"alert\"><div aria-hidden=\"true\" class=\"absolute inset-0 -z-10 bg-background-danger-surface/20\"></div><div class=\"flex h-full w-full gap-3 items-start @min-[560px]:items-center\"><div class=\"flex min-w-0 grow flex-col @min-[560px]:flex-row @min-[560px]:items-center @min-[560px]:justify-between @min-[560px]:gap-8\"><div class=\"flex min-w-0 flex-col flex-1\"><div class=\"flex min-w-0 flex-1 flex-col\"><div class=\"min-w-0 flex-1\">You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.</div></div></div><div class=\"flex gap-2 shrink-0 mt-2 min-w-fit @min-[560px]:mt-0\"><button type=\"button\" class=\"no-drag cursor-interaction items-center select-none disabled:cursor-default aria-disabled:cursor-default focus:outline-hidden disabled:opacity-40 aria-disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0 whitespace-nowrap flex border gap-1 rounded-full [[data-settings-panel]_&amp;]:rounded-button-toolbar border-default bg-background-neutral-soft-alpha not-disabled:not-aria-disabled:hover:bg-secondary-ghost-hover data-[state=open]:bg-secondary-ghost-hover border px-2 py-0.5 text-sm leading-[18px] [[data-settings-panel]_&amp;]:button-toolbar [[data-settings-panel]_&amp;]:py-0 [[data-settings-panel]_&amp;]:text-sm [[data-settings-panel]_&amp;]:leading-[18px] shrink-0\">Start new chat</button></div></div></div></aside>";
+
+describe('Issue #2921 conversation-length page runs as its own cause', () => {
+  const lengthSurface = {
+    composer: true,
+    text: CONVERSATION_LENGTH_ALERT_TEXT,
+    parts: [{ selector: '[role="alert"]', text: CONVERSATION_LENGTH_ALERT_TEXT }],
+  };
+
+  it('keeps the captured banner markup the classifier keys on', () => {
+    expect(CONVERSATION_LENGTH_ALERT_HTML).toContain('role="alert"');
+    expect(CONVERSATION_LENGTH_ALERT_HTML).toContain('Start new chat</button>');
+    expect(CONVERSATION_LENGTH_ALERT_TEXT).toContain("You've reached the maximum length for this conversation");
+  });
+
+  async function runExistingChat(options: { bannerBeforeSend: boolean; bannerAfterSend: boolean; replyAfterSend?: boolean; lateMarkerReads?: number; keepComposerText?: boolean; incompleteTranscriptAfterReads?: number; bannerAfterStatusReads?: number; unreadableEnd?: boolean; advanceClock?: boolean }) {
+    const { randomUUID } = await import('node:crypto');
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const fixture = await import('./state-light-turn.test-fixtures.ts');
+    const runtimeMocks = {
+      browserQueue: [] as any[],
+      cleanupOutcome: 'confirmed' as const,
+      releaseBrowser: vi.fn(async () => undefined),
+      verifyProfile: vi.fn(async () => ({ state: 'verified' as const })),
+    };
+    let sent = false;
+    let statusReadsAfterSend = 0;
+    // The fake page never sleeps: a fake Date moved by each wait models elapsed poll time.
+    if (options.advanceClock) vi.useFakeTimers({ toFake: ['Date'] });
+    vi.doMock('./browser-session.ts', () => fixture.createBrowserSessionModuleMock(runtimeMocks));
+    vi.doMock('./coordination.ts', () => fixture.createCoordinationModuleMock());
+    vi.doMock('./input.ts', () => ({ readStableInput: vi.fn(() => fixture.stableTurnInput('synthetic prompt')) }));
+    vi.doMock('./ui-adapter.ts', async (original) => {
+      const actual = await original<typeof import('./ui-adapter.ts')>();
+      return fixture.buildUiAdapterTestMock(actual, runtimeMocks, {
+        classifyProductWall: actual.classifyProductWall,
+        productStatusText: async () => (sent
+          ? options.bannerAfterSend && ++statusReadsAfterSend > (options.bannerAfterStatusReads ?? 0)
+          : options.bannerBeforeSend)
+          ? lengthSurface : { composer: true, text: '', parts: [] },
+      } as any);
+    });
+    vi.resetModules();
+    const selectors = await import('./product-page-selectors.ts');
+    const { runStateLightTurn } = await import('./state-light-turn.ts');
+    const root = mkdtempSync(join(tmpdir(), 'opk-2921-length-'));
+    const originalStateDir = process.env.CHATGPT_BROWSER_TURN_STATE_DIR;
+    const originalHome = process.env.HOME;
+    process.env.CHATGPT_BROWSER_TURN_STATE_DIR = join(root, 'state');
+    process.env.HOME = join(root, 'home');
+    const metadataFetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+    try {
+      const invocationId = randomUUID();
+      const conversationUrl = `https://chatgpt.com/c/${randomUUID()}`;
+      const input = join(root, 'input.txt');
+      writeFileSync(input, 'synthetic prompt', 'utf8');
+      let composerText = '';
+      const composer = fixture.scalarLocator({
+        count: vi.fn(async () => 1),
+        fill: vi.fn(async (value: string) => { composerText = value; }),
+        innerText: vi.fn(async () => composerText),
+        textContent: vi.fn(async () => composerText),
+      });
+      const sendButton = fixture.scalarLocator({
+        count: vi.fn(async () => 1),
+        click: vi.fn(async () => { sent = true; }),
+      });
+      const historicalUser = { role: 'user' as const, text: 'historical user' };
+      const historicalAnswer = {
+        role: 'assistant' as const, text: 'historical answer', finalAction: true, finalActionInTurnContainer: true,
+      };
+      let readsAfterSend = 0;
+      let sentRowReads = 0;
+      const finalMessages = () => [
+        historicalUser, historicalAnswer,
+        ...(sent && (options.lateMarkerReads === undefined || ++readsAfterSend > options.lateMarkerReads)
+          ? [{ role: 'user' as const, text: composerText }] : []),
+        ...(sent && options.replyAfterSend
+          ? [{ role: 'assistant' as const, text: 'synthetic reply', finalAction: true, finalActionInTurnContainer: true }]
+          : []),
+      ];
+      const page: any = {
+        __fakeBrowserGptPage: true,
+        goto: vi.fn(async () => undefined),
+        url: vi.fn(() => conversationUrl),
+        isClosed: vi.fn(() => false),
+        waitForTimeout: vi.fn(async (ms: number) => { if (options.advanceClock) vi.setSystemTime(Date.now() + ms); }),
+        close: vi.fn(async () => undefined),
+        getByText: vi.fn(() => fixture.scalarLocator()),
+        getByRole: vi.fn(() => fixture.scalarLocator()),
+        locator: vi.fn((selector: string) => {
+          if (selector === selectors.COMPOSER_SELECTOR) return composer;
+          if (selector === selectors.SEND_BUTTON_SELECTOR) return sendButton;
+          if (selector === selectors.USER_MESSAGE_SELECTOR) return fixture.collectionLocator(
+            finalMessages().filter((message) => message.role === 'user'),
+          );
+          if (selector === selectors.MESSAGE_NODE_SELECTOR) {
+            const messages = finalMessages();
+            return Object.assign(fixture.collectionLocator(messages), {
+              evaluateAll: vi.fn(async () => {
+                const incompleteNow = sent && options.incompleteTranscriptAfterReads !== undefined
+                  && ++sentRowReads > options.incompleteTranscriptAfterReads;
+                return {
+                rows: messages.map((message, domIndex) => ({
+                  role: message.role, text: renderedAssistantText(message), key: `length-limit-2921-${domIndex}`,
+                  domIndex, complete: !(incompleteNow && domIndex === messages.length - 1),
+                  ...(incompleteNow && options.unreadableEnd && message.role === 'assistant' ? { unreadableOwnedEnd: true } : {}),
+                  completionReady: Boolean('finalActionInTurnContainer' in message && message.finalActionInTurnContainer),
+                  continuationVisible: false,
+                })),
+                pageTurnEvidence: {
+                  generationInProgress: false,
+                  observedAssistantNodes: messages.filter((message) => message.role === 'assistant').length,
+                  continueGeneratingVisible: false,
+                },
+                };
+              }),
+            });
+          }
+          if (selector === selectors.ASSISTANT_MESSAGE_SELECTOR) return fixture.collectionLocator(
+            finalMessages().filter((message) => message.role === 'assistant'),
+          );
+          if (selector === selectors.ASSISTANT_TURN_ANCESTOR_XPATH || selector.startsWith('xpath=ancestor-or-self::section')) {
+            const last = finalMessages().at(-1);
+            return last?.role === 'assistant' && last.finalActionInTurnContainer
+              ? fixture.messageLocator(last) : fixture.scalarLocator();
+          }
+          return fixture.scalarLocator();
+        }),
+      };
+      fixture.enqueueBrowserForTurn(runtimeMocks, page);
+      const outcome = await fixture.runStateLightTurnWithStdoutCapture(
+        (argv) => runStateLightTurn(argv, { recordChatBinding: true }),
+        [
+          '--profile', join(root, 'fake-profile'), '--cdp', 'http://127.0.0.1:9222', '--input', input,
+          '--output', join(root, invocationId + '.txt'), '--chat-url', conversationUrl,
+          '--invocation-id', invocationId, '--timeout-ms', options.advanceClock ? '600000' : '5000', '--poll-ms', '1',
+        ],
+      );
+      return { ...outcome, sendButton };
+    } finally {
+      if (options.advanceClock) vi.useRealTimers();
+      metadataFetch.mockRestore();
+      vi.doUnmock('./browser-session.ts');
+      vi.doUnmock('./coordination.ts');
+      vi.doUnmock('./input.ts');
+      vi.doUnmock('./ui-adapter.ts');
+      vi.resetModules();
+      if (originalStateDir === undefined) delete process.env.CHATGPT_BROWSER_TURN_STATE_DIR;
+      else process.env.CHATGPT_BROWSER_TURN_STATE_DIR = originalStateDir;
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it('before Send: not-sent conversation_length_limit with a new-chat next step, composer still rendered', async () => {
+    const { result, sendButton } = await runExistingChat({ bannerBeforeSend: true, bannerAfterSend: true });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'conversation_length_limit', send_count: 0 });
+    expect(result.cause).not.toBe('ui_contract_mismatch');
+    expect(result.cause).not.toBe('owned_conversation_render_mismatch');
+    expect((result as any).next_action).toContain('open one new chat');
+    expect((result as any).next_action).toContain('GitHub-reconciled baseline');
+    expect((result as any).next_action).toContain('nothing was sent');
+    expect(sendButton.click).not.toHaveBeenCalled();
+  });
+
+  it('after Send: landed turn cut by the banner is conversation_length_limit, never dead_turn_page_evidence', async () => {
+    const { result } = await runExistingChat({ bannerBeforeSend: false, bannerAfterSend: true });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'conversation_length_limit', send_count: 1 });
+    expect(result.cause).not.toBe('dead_turn_page_evidence');
+    expect((result as any).next_action).toContain('open one new chat');
+    expect((result as any).next_action).toContain('GitHub-reconciled baseline');
+    expect((result as any).next_action).toContain('the prompt was sent');
+  });
+
+  it('after an attempted Send with a late owned marker: reports the landed Send, never "nothing was sent"', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: true, lateMarkerReads: 6,
+    });
+    expect(result).toMatchObject({ cause: 'conversation_length_limit' });
+    const nextAction = String((result as any).next_action);
+    expect(nextAction).not.toContain('nothing was sent');
+    expect(nextAction).toContain('the prompt was sent');
+    expect(result).toMatchObject({ send_count: 1 });
+  });
+
+  it('after Send with a persistently incomplete transcript: the length wall still ends as conversation_length_limit', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: true, incompleteTranscriptAfterReads: 2, bannerAfterStatusReads: 8,
+    });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'conversation_length_limit' });
+    expect(result.cause).not.toBe('observation_uncertain');
+    expect((result as any).next_action).toContain('open one new chat');
+    expect((result as any).next_action).not.toContain('nothing was sent');
+  });
+
+  it('after Send: a finished reply the serializer cannot read ends as reply_dom_unsupported within 2 minutes (#2926)', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: false, replyAfterSend: true,
+      incompleteTranscriptAfterReads: 2, unreadableEnd: true, advanceClock: true,
+    });
+    expect(result).toMatchObject({ state: 'recovery_required', cause: 'reply_dom_unsupported', send_count: 1 });
+    expect(result.cause).not.toBe('observation_uncertain');
+    expect(result.poll_count).toBeLessThan(400);
+    expect((result as any).conversation_id).toMatch(/^https:\/\/chatgpt\.com\/c\//u);
+    const nextAction = String((result as any).next_action);
+    expect(nextAction).toContain((result as any).conversation_id);
+    expect(nextAction).toContain('read the reply from this chat');
+    expect(nextAction).toContain('do not resend');
+  });
+
+  it('after Send: an unreadable reply without the owned end line is not reply_dom_unsupported (#2926)', async () => {
+    const { result } = await runExistingChat({
+      bannerBeforeSend: false, bannerAfterSend: false, replyAfterSend: true, incompleteTranscriptAfterReads: 2,
+    });
+    expect(result.cause).not.toBe('reply_dom_unsupported');
+  });
+
+  it('names an attempted Send without a positive witness as possibly delivered', async () => {
+    const { __testNextActions } = await import('./state-light-turn-base.ts');
+    const action = __testNextActions.conversationLengthLimitNextAction(0, true);
+    expect(action).toContain('POSSIBLY_DELIVERED');
+    expect(action).not.toContain('nothing was sent');
+    expect(action).toContain('open one new chat');
+    expect(__testNextActions.conversationLengthLimitNextAction(0)).toContain('nothing was sent');
+    expect(__testNextActions.conversationLengthLimitNextAction(1)).toContain('the prompt was sent');
+  });
+
+  it('after Send: a finished owned reply beside the banner stays a completed reply', async () => {
+    const { result } = await runExistingChat({ bannerBeforeSend: false, bannerAfterSend: true, replyAfterSend: true });
+    expect(result.cause).not.toBe('conversation_length_limit');
+    expect(result).toMatchObject({ send_count: 1 });
+  });
+
+  it('names one new chat for a landed dead turn and for a maximum-length chat', async () => {
+    const { __testNextActions } = await import('./state-light-turn-base.ts');
+    for (const action of [__testNextActions.deadTurnNextAction(), __testNextActions.conversationLengthLimitNextAction(0)]) {
+      expect(action).toContain('open one new chat');
+      expect(action).toContain('GitHub-reconciled baseline');
+      expect(action).toContain('never resend');
+    }
+    expect(__testNextActions.deadTurnNextAction()).toContain('dead_turn_page_evidence');
   });
 });

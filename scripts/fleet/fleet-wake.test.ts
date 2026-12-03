@@ -21,6 +21,7 @@ import {
   ownFinalPark,
   parseNamedParkedProducer,
   runFleetAlarmTick,
+  sendAdvisoryReceipt,
   resolveCoordinatorPane,
   runFleetWakeLoop,
   runFleetDiagnosticTick,
@@ -6706,6 +6707,140 @@ describe('Issue #2840 named park producer ownership', () => {
   });
 });
 
+describe('Issue #2918 fleet-wake Cursor post-send composer check', () => {
+  const cursor: FleetTerminal = {
+    handle: 'cursor-2918', title: 'Cursor fixture', worktreePath: '/tmp/fixture',
+    agentIdentity: 'cursor', incarnationId: 'cursor-2918-generation', status: 'running',
+  };
+  const json = JSON.stringify({ schema: 'fleet-escalation-content/v1', reason: 'synthetic escalation' });
+  const run = (message: string, draft: string, pane: FleetTerminal = cursor, options: {
+    shown?: FleetTerminal; unavailableScreen?: boolean; confirmed?: boolean; failedEnter?: boolean;
+  } = {}) => {
+    const calls: string[][] = [];
+    const screen = [
+      'prior output',
+      '→ ' + draft.slice(0, 36),
+      draft.slice(36),
+      'Cursor Grok High · 20% Run Everything',
+      '~/fixture · main',
+      '→ Switch to another CLI with the CLI switch command',
+    ].join('\n');
+    const base = fakeOrca(options.unavailableScreen ? {} : { [pane.handle]: screen }, calls, [pane]);
+    const executor: OrcaExecutor = (args) => {
+      if (args[0] === 'terminal' && args[1] === 'show') {
+        calls.push([...args]);
+        return options.shown
+          ? commandResult(JSON.stringify({ ok: true, result: { terminal: options.shown } }))
+          : commandResult('', false);
+      }
+      if (args[0] !== 'terminal' || args[1] !== 'send') return base(args);
+      calls.push([...args]);
+      if (!args.includes('--text') && options.failedEnter) return commandResult('', false);
+      if (args.includes('--text') && options.confirmed) return commandResult(JSON.stringify({
+        ok: true, result: {
+          send: { handle: pane.handle, accepted: true, prompt: {
+            observation: 'supported', provider: 'cursor', processIncarnation: pane.incarnationId,
+            requestId: 'fixture-request', stages: ['input_accepted', 'turn_started'],
+          } },
+          mutation: { requestId: 'fixture-request' },
+        },
+      }));
+      return commandResult(JSON.stringify({
+        ok: true, result: { send: {
+          handle: pane.handle, accepted: true,
+          ...(args.includes('--text') ? {
+            prompt: { observation: 'unsupported', processIncarnation: pane.incarnationId },
+          } : {}),
+        } },
+      }));
+    };
+    const receipt = sendAdvisoryReceipt(executor, pane, message);
+    return { receipt, calls, sends: sendsTo(calls, pane.handle) };
+  };
+
+  it.each(['fleet alarm: synthetic', 'Unit audit: synthetic', json])(
+    'checks the exact sent text and submits a stuck Cursor composer once: %s',
+    (message) => {
+      const result = run(message, message);
+      expect(result.sends).toEqual([
+        promptSendArgv(cursor.handle, message),
+        ['terminal', 'send', '--terminal', cursor.handle, '--enter', '--json'],
+      ]);
+      expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'read')).toHaveLength(1);
+      expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    },
+  );
+
+  it.each(['operator draft', '{"schema":"fleet-escalation-content/v1","reason":"different"}', 'Add a follow-up'])(
+    'never presses Enter for nonmatching composer content: %s',
+    (draft) => {
+      expect(run(json, draft).sends).toEqual([promptSendArgv(cursor.handle, json)]);
+    },
+  );
+
+  it.each([' — operator draft', '\noperator instruction'])(
+    'does not submit caller text with an extra draft suffix: %j',
+    (suffix) => {
+      const message = 'fleet alarm: synthetic';
+      expect(run(message, message + suffix).sends).toEqual([promptSendArgv(cursor.handle, message)]);
+    },
+  );
+
+  it('recovers a Cursor send with missing list agentIdentity using bound terminal show', () => {
+    const pane = { ...cursor, agentIdentity: undefined };
+    const result = run(json, json, pane, { shown: cursor });
+    expect(result.sends).toEqual([
+      promptSendArgv(pane.handle, json),
+      ['terminal', 'send', '--terminal', pane.handle, '--enter', '--json'],
+    ]);
+    expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'show'))
+      .toEqual([['terminal', 'show', '--terminal', pane.handle, '--json']]);
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+  });
+
+  it.each([
+    ['unavailable show', undefined],
+    ['replacement incarnation', { ...cursor, incarnationId: 'replacement' }],
+    ['wrong worktree', { ...cursor, worktreePath: '/tmp/other' }],
+    ['wrong handle', { ...cursor, handle: 'other' }],
+    ['unknown family', { ...cursor, agentIdentity: undefined }],
+    ['contradictory family', { ...cursor, agentIdentity: 'opencode' }],
+  ] as const)('does not submit when missing list agentIdentity has %s', (_name, shown) => {
+    const pane = { ...cursor, agentIdentity: undefined };
+    const result = run(json, json, pane, { shown });
+    expect(result.sends).toEqual([promptSendArgv(pane.handle, json)]);
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+  });
+
+  it('preserves authenticated turn_started without a recovery read or Enter when screen is unavailable', () => {
+    const result = run(json, json, cursor, { confirmed: true, unavailableScreen: true });
+    expect(result.receipt).toEqual({ status: 'turn_started' });
+    expect(result.calls).toEqual([promptSendArgv(cursor.handle, json)]);
+  });
+
+  it('preserves accepted_unobserved if optional composer screen read fails', () => {
+    const result = run(json, json, cursor, { unavailableScreen: true });
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    expect(result.sends).toEqual([promptSendArgv(cursor.handle, json)]);
+  });
+
+  it('preserves accepted_unobserved if optional composer Enter fails', () => {
+    const result = run(json, json, cursor, { failedEnter: true });
+    expect(result.receipt).toEqual({ status: 'accepted_unobserved' });
+    expect(result.sends).toEqual([
+      promptSendArgv(cursor.handle, json),
+      ['terminal', 'send', '--terminal', cursor.handle, '--enter', '--json'],
+    ]);
+  });
+
+  it('does not apply the Cursor composer check to an OpenCode pane', () => {
+    const pane = { ...cursor, agentIdentity: 'opencode' };
+    const result = run(json, json, pane);
+    expect(result.sends).toEqual([promptSendArgv(pane.handle, json)]);
+    expect(result.calls.filter((row) => row[0] === 'terminal' && row[1] === 'read')).toHaveLength(0);
+  });
+});
+
 describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC journal', () => {
   const repository = 'test/project';
   const coordinator: FleetTerminal = { ...terminals[0]!, incarnationId: 'coord-2849', status: 'running' };
@@ -7182,6 +7317,72 @@ describe('Issue #2896 state-change alarm dedup, independent of the coordinator',
     expect(sendsTo((await run(store, [coordinatorB, reborn])).calls, 'coord-b')).toHaveLength(1);
     expect(sends((await run(store, [coordinatorA, reborn])).calls)).toHaveLength(0);
   });
+
+  it.each(['turn_started', 'accepted_unobserved', 'unverified'] as const)(
+    '#2924: a CI wake ends only its recipient STOPPED episode when delivery is accepted (%s)',
+    async (delivery) => {
+      const store = new MemoryWakeStore();
+      const owner: FleetTerminal = { ...stopped, branch: 'refs/heads/fix/fixture' };
+      const other: FleetTerminal = { ...terminals[2]!, incarnationId: 'other-incarnation' };
+      const roster = [coordinatorA, owner, other];
+      const frames = { ...screens, two: 'done' };
+      const head = 'a'.repeat(40);
+      let finished = false;
+      const base = fakeOrca(frames, [], roster);
+      const executor: OrcaExecutor = (args) => {
+        if (args[0] !== 'terminal' || args[1] !== 'send'
+          || args[args.indexOf('--terminal') + 1] !== owner.handle) return base(args);
+        if (delivery === 'unverified') return commandResult('', false);
+        if (delivery === 'turn_started') return base(args);
+        return commandResult(JSON.stringify({
+          ok: true, result: {
+            send: { handle: owner.handle, accepted: true, prompt: {
+              requestId: 'fixture-wake', processIncarnation: owner.incarnationId,
+              provider: 'unsupported', observation: 'unsupported', stages: ['input_accepted'],
+            } },
+            mutation: { requestId: 'fixture-wake', replayed: false },
+          },
+        }));
+      };
+      const step = () => tick({
+        store, terminals: roster, screens: frames, executor,
+        config: config({ selectedRepository: 'test/project' }),
+        readCurrentAssignments: () => [],
+        listOpenPulls: () => [{ number: 42, ref: 'fix/fixture', sha: head }],
+        checkRunsFinishedAt: () => finished ? 17 : undefined,
+        readNamedPull: () => ({ number: 42, headSha: head, state: 'open', merged: false }),
+        resolveSelectedReviewProject: () => ({
+          projectId: 'orchestrator-pack', repository: 'test/project', primaryRoot: primary,
+        }),
+        readPackReviewRuns: () => [],
+      });
+
+      const first = await step();
+      expect(first.result).toMatchObject({ state: 'sent', count: 2 });
+      expect(sendsTo(first.calls, 'coord-a')).toHaveLength(1);
+      expect(sendsTo(first.calls, owner.handle)).toHaveLength(0);
+
+      finished = true;
+      const wake = await step();
+      expect(sendsTo(wake.calls, owner.handle)).toHaveLength(1);
+      expect(sendsTo(wake.calls, owner.handle)[0]?.join(' ')).toContain('CI on ' + head);
+      // This tick's STOPPED sample predates the send. No intervening busy sample.
+      expect(sendsTo(wake.calls, 'coord-a')).toHaveLength(0);
+      const next = await step();
+      expect(sendsTo(next.calls, owner.handle)).toHaveLength(0);
+      if (delivery === 'unverified') {
+        expect(sendsTo(next.calls, 'coord-a')).toHaveLength(0);
+      } else {
+        expect(next.result).toMatchObject({ state: 'sent', count: 1 });
+        expect(sendsTo(next.calls, 'coord-a')).toHaveLength(1);
+        const alarm = sendsTo(next.calls, 'coord-a')[0]?.join(' ');
+        expect(alarm).toContain('STOPPED one');
+        expect(alarm).not.toContain('STOPPED two');
+      }
+      const unchanged = await step();
+      expect(sends(unchanged.calls)).toHaveLength(0);
+    },
+  );
 
   it('alarms again only on a changed pane state and never on elapsed time', async () => {
     const store = new MemoryWakeStore();
@@ -7884,5 +8085,38 @@ describe('Issue #2915 fleet-wake configuration advisory and shared defect log', 
       fixtureRuns.delete('run_2915');
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Issue #2921 conversation-length banner', () => {
+  // Alert text captured read-only from chat 6b103bb8 (first line of the role=alert node).
+  const banner = {
+    kind: 'error_banner' as const,
+    url: 'https://chatgpt.com/g/g-p-6a1920e1c1608191bef6089396d947b4-orchestrator-pack/c/6b103bb8-b04c-83ec-8e4e-7e85354c9bdc',
+    text: "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.\nStart new chat".split('\n')[0]!,
+    retry: false,
+  };
+
+  it('gives the new-chat instruction and never the same-chat continuation phrase', () => {
+    for (const variant of [banner, { ...banner, review: true }, { ...banner, review: false }]) {
+      const message = managerBannerMessage(variant);
+      expect(message).toContain('continue the task in a new chat');
+      expect(message).toContain('Restart the review in a new chat');
+      expect(message).toContain('Never press Try again or Retry');
+      expect(message).not.toContain('Доделай и сообщи статус');
+      expect(message).not.toContain('Заверши ревью');
+      expect(message).toBe(managerBannerMessage({ ...banner, kind: 'unloadable' as const }).replace(
+        /cannot take a turn \(.*?\)\./u, `cannot take a turn ("${banner.text}").`));
+    }
+    const alarm = fleetAlarmMessage('idle', [], [banner]);
+    expect(alarm).toContain('cannot take a turn');
+    expect(alarm).toContain('in a new chat with the reconciled baseline');
+    expect(alarm).not.toContain('Доделай и сообщи статус');
+    expect(alarm).not.toContain('independent role and delivery reconciliation');
+  });
+
+  it('keeps an ordinary red banner on the same-chat route', () => {
+    const ordinary = { ...banner, text: 'Network error' };
+    expect(managerBannerMessage(ordinary)).toContain('Доделай и сообщи статус');
   });
 });

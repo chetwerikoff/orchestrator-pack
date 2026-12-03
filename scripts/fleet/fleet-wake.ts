@@ -22,6 +22,7 @@ import {
   ORCHESTRATION_RUN_PANE_KEY_PATH,
   createAdapterSubmitDeps,
   createOrcaMessageSubmitDeps,
+  cursorComposerSubmissionFingerprint,
 } from '../cursor-unsent-composer-submit.ts';
 import { OrcaRuntimeAdapter } from '../orca-runtime/adapter.ts';
 import { readRunCoordinatorVia, readSelectedProjectFile } from '../orca-runtime/orchestrator-attach.ts';
@@ -61,6 +62,7 @@ import {
   type ProjectChat,
 } from './chat-error-banners.ts';
 import { readChatBinding } from '../chatgpt-browser-turn/chat-bindings.ts';
+import { CONVERSATION_LENGTH_LIMIT_TEXT_RE } from '../chatgpt-browser-turn/ui-adapter.ts';
 import { listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath, type WorkerAssignmentRecord } from '../lib/worker-assignment-store.ts';
 import {
   TERMINAL_SCHEMA, isWakeableTerminalEnvelopePath, readHandoffReceipt, readPredecessorReceiptLocator, resolveDurableArtifactRoot,
@@ -613,9 +615,14 @@ export function supersededChats(
 export const EXECUTION_CONTINUATION_TEXT = 'Доделай и сообщи статус';
 export const REVIEW_CONTINUATION_TEXT = 'Заверши ревью: выдай итоговый вердикт строго в формате из первого сообщения (NO_FINDINGS или JSON с findings). Ничего не исправляй и не меняй код.';
 
+/** A chat at its maximum length takes no further turn: same instruction as an unloadable chat. */
+function needsNewChat(banner: ChatErrorBanner): boolean {
+  return banner.kind === 'unloadable' || CONVERSATION_LENGTH_LIMIT_TEXT_RE.test(banner.text.trim());
+}
+
 export function managerBannerMessage(banner: ChatErrorBanner): string {
-  if (banner.kind === 'unloadable') {
-    return `ChatGPT chat ${banner.url} cannot be loaded ("${banner.text}", no composer). The DOM review hint does not prove workflow role. Independently verify the actual owner, role and GitHub-first Browser-GPT send/no-resend authority. Only for confirmed execution, continue the task in a new chat with the reconciled baseline; only for confirmed PR review, Restart the review in a new chat through the review tool; for a confirmed author turn whose Issue already exists, open one fresh-project-chat author turn on that Issue with fm-prompt-universal-existing-issue.md, never a second Issue. Never press Try again or Retry.`
+  if (needsNewChat(banner)) {
+    return `ChatGPT chat ${banner.url} cannot take a turn ("${banner.text}"). The DOM review hint does not prove workflow role. Independently verify the actual owner, role and GitHub-first Browser-GPT send/no-resend authority. Only for confirmed execution, continue the task in a new chat with the reconciled baseline; only for confirmed PR review, Restart the review in a new chat through the review tool; for a confirmed author turn whose Issue already exists, open one fresh-project-chat author turn on that Issue with fm-prompt-universal-existing-issue.md, never a second Issue. Never press Try again or Retry.`
   }
   const reason = banner.kind === 'stalled' ? banner.text
     : `red banner "${banner.text}"${banner.retry ? ' (Retry shown)' : ''}`;
@@ -643,10 +650,10 @@ export function fleetAlarmMessage(
   const paneText = stopped.length > 0
     ? ` ${stopped.length} pane(s) need a step: ${panes} Run your full fleet sweep now (mail, then fleet-sweep) and give every STOPPED/POLLING pane its step this turn. A question a unit typed in its own pane is addressed to you: answer it.`
     : '';
-  const unloadable = banners.filter((banner) => banner.kind === 'unloadable');
-  const continuable = banners.filter((banner) => banner.kind !== 'unloadable');
+  const unloadable = banners.filter(needsNewChat);
+  const continuable = banners.filter((banner) => !needsNewChat(banner));
   const unloadableText = unloadable.length > 0
-    ? ` ${unloadable.length} ChatGPT chat(s) cannot be loaded (no composer): ${unloadable.map((banner) => banner.url).join('; ')}. Independently identify owner/role and verify GitHub-first send authority. Only confirmed execution may continue the task in a new chat with the reconciled baseline; only confirmed PR review may restart review in a new chat through its review tool; a confirmed author turn whose Issue already exists may open one fresh-project-chat author turn on that Issue with fm-prompt-universal-existing-issue.md, never a second Issue. Never press Try again or Retry.`
+    ? ` ${unloadable.length} ChatGPT chat(s) cannot take a turn (cannot be loaded or at maximum length): ${unloadable.map((banner) => banner.url).join('; ')}. Independently identify owner/role and verify GitHub-first send authority. Only confirmed execution may continue the task in a new chat with the reconciled baseline; only confirmed PR review may restart review in a new chat through its review tool; a confirmed author turn whose Issue already exists may open one fresh-project-chat author turn on that Issue with fm-prompt-universal-existing-issue.md, never a second Issue. Never press Try again or Retry.`
     : '';
   const bannerText = continuable.length > 0
     ? ` ${continuable.length} ChatGPT chat(s) require independent role and delivery reconciliation: ${continuable.map((banner) => `${banner.url} "${banner.text}"${banner.retry ? ' (Retry shown)' : ''}`).join('; ')}. The DOM review flag is untrusted. Only after confirming execution and GitHub-first Browser-GPT send/no-resend authority may its owner use "${EXECUTION_CONTINUATION_TEXT}" in the same chat (runbook: up to two repeats, fresh chat on the third continuation failure); only after confirming PR review and its own recovery authority may its reviewer use "${REVIEW_CONTINUATION_TEXT}" for verdict only, never code fixes. Never press Retry.`
@@ -1393,7 +1400,7 @@ async function wakeAssignedIssueManagers(
       } catch { return false; }
     };
     const message = `Wake: Issue #${issue} published GitHub facts changed (${keys.length}) - re-check exact Issue, current PR/head and reviews; do not infer completion`;
-    await sendMarkedUnitMessage(store, key, bound.pane, message, executor, sleepMs, log, counts, freshOwner);
+    await sendMarkedUnitMessage(store, key, bound.pane, 'unit', message, executor, sleepMs, log, counts, freshOwner);
   }
 }
 
@@ -2160,7 +2167,7 @@ async function wakeOriginalTerminalFailures(
           && freshSendSafePane(owner.pane, current, options, executor, store);
       } catch { return false; }
     };
-    await sendMarkedUnitMessage(store, key, owner.pane, message, executor, sleepMs, log, counts, currentOwner,
+    await sendMarkedUnitMessage(store, key, owner.pane, 'unit', message, executor, sleepMs, log, counts, currentOwner,
       undefined, { suppressIfMarked: [shared], reserve: [shared] });
   }
 }
@@ -2475,7 +2482,7 @@ async function alarmParkUncertainty(
   }
   const message = 'UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + pane.handle
     + ' ' + reason + ' — ' + safeParkExcerpt(excerpt);
-  await sendMarkedUnitMessage(store, key, coordinator, message, executor, sleepMs, log, counts,
+  await sendMarkedUnitMessage(store, key, coordinator, 'coordinator', message, executor, sleepMs, log, counts,
     () => stillParkedOwner() && coordinatorStillSelected(coordinator!, options.config, executor)
       && freshSendSafePane(coordinator!, listFleetTerminals(executor), options, executor));
 }
@@ -2485,6 +2492,8 @@ interface PaneWakeCounts {
   confirmed: number;
   /** Only this tick: exact producer fact already attempted for a pane. */
   attemptedProducerFacts: Set<string>;
+  /** Previously notified STOPPED recipients rearmed by an accepted send this tick. */
+  rearmedStoppedEpisodes: Set<string>;
   defect?: (reason: string, context: string) => void;
 }
 
@@ -2505,7 +2514,7 @@ function sharedTerminalMark(handle: string, path: string): string {
 }
 
 async function sendMarkedUnitMessage(
-  store: FleetWakeStateStore, key: string, pane: FleetTerminal, message: string,
+  store: FleetWakeStateStore, key: string, pane: FleetTerminal, recipient: 'unit' | 'coordinator', message: string,
   executor: OrcaExecutor, sleepMs: (milliseconds: number) => void | Promise<void>,
   log: (line: string) => void,
   counts?: PaneWakeCounts,
@@ -2556,6 +2565,11 @@ async function sendMarkedUnitMessage(
       + '; retry after 5 min if the exact pane and park remain selected');
     counts?.defect?.(receipt.reason, 'unit_wake');
     return false;
+  }
+  if (recipient === 'unit' && counts) {
+    // The accepted native send ends the previous STOPPED episode even when
+    // prompt observation is unsupported or the later event-mark upgrade fails.
+    rearmDeliveredStoppedEpisode(store, pane, counts.rearmedStoppedEpisodes, log);
   }
   try { for (const mark of allMarks) store.markParkedWakeEvent(mark, 'sent'); }
   catch { log('unit wake delivered but final mark unverified: ' + key); return false; }
@@ -2699,7 +2713,7 @@ async function wakeNamedParkedProducers(
           try { return parkedOwner(true) && freshSendSafePane(pane, listFleetTerminals(executor), options, executor, store); }
           catch { return false; }
         };
-        if (await sendMarkedUnitMessage(store, advisoryKey, pane, decision.advisory.text,
+        if (await sendMarkedUnitMessage(store, advisoryKey, pane, 'unit', decision.advisory.text,
           executor, sleepMs, log, counts, advisorySelected, decision.advisory.eventId)) {
           if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
           store.clearPaneWait?.(pane.handle);
@@ -2719,7 +2733,7 @@ async function wakeNamedParkedProducers(
     if (decision.kind === 'correct') {
       // One actionable correction per observed park episode, to the verified parking manager only.
       const key = 'correct:' + pane.handle + ':' + decision.eventId + ':episode:' + (epoch?.started ?? epoch?.since ?? now);
-      if (await sendMarkedUnitMessage(store, key, pane, decision.text, executor, sleepMs, log, counts,
+      if (await sendMarkedUnitMessage(store, key, pane, 'unit', decision.text, executor, sleepMs, log, counts,
         stillBoundManager(decision.manager, decision.recheck))) continue;
     }
     if (decision.kind === 'wake' && producer) {
@@ -2742,7 +2756,7 @@ async function wakeNamedParkedProducers(
           ? { reserve: sharedMarks, ...(producer.kind === 'gpt' ? { suppressIfMarked: sharedMarks } : {}) }
           : undefined;
         const selected = decision.manager ? stillBoundManager(decision.manager, decision.recheck) : stillParkedOwner;
-        if (await sendMarkedUnitMessage(store, eventKey, pane, wakeText,
+        if (await sendMarkedUnitMessage(store, eventKey, pane, 'unit', wakeText,
           executor, sleepMs, log, counts, selected, match.eventId, shared)) {
           if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
           store.clearPaneWait?.(pane.handle);
@@ -2765,7 +2779,7 @@ async function wakeNamedParkedProducers(
       if (slot >= 1 && !store.hasParkedWakeEvent(key)) {
         const message = safeUnitReminderText(pane.wait.slice('PARKED on '.length))
           ?? 'Reminder: parked 30 min - re-check the named producer yourself before continuing';
-        await sendMarkedUnitMessage(store, key, pane, message,
+        await sendMarkedUnitMessage(store, key, pane, 'unit', message,
           executor, sleepMs, log, counts, reminderGate);
       }
     }
@@ -2973,7 +2987,7 @@ async function alarmGoneIssueOwners(
     const message = redCi
       ? `STOPPED: Issue #${assignment.issueNumber} assigned manager is positively gone with a terminally failed Dispatch and its open PR #${redCi.pull} has required check ${safeUnitAtom(redCi.check) ?? 'unnamed'} failing on head ${redCi.head.slice(0, 12)} - recovery needed, reconcile without replacement guess`
       : `Wake: Issue #${assignment.issueNumber} assigned manager is positively gone with a terminally failed Dispatch - recovery needed, reconcile without replacement guess`;
-    await sendMarkedUnitMessage(store, key, coordinator, message, executor, sleepMs, log, counts,
+    await sendMarkedUnitMessage(store, key, coordinator, 'coordinator', message, executor, sleepMs, log, counts,
       () => coordinatorStillSelected(coordinator, options.config, executor)
         && freshSendSafePane(coordinator, listFleetTerminals(executor), options, executor)
         && (!redCi || (options.readNamedPull ?? readNativePull)(repository, redCi.pull)?.headSha === redCi.head));
@@ -3131,7 +3145,8 @@ async function wakePanesOnEvents(
           && ciStillCurrent();
       } catch { return false; }
     };
-    const delivered = await sendMarkedUnitMessage(store, key, pane, message, executor, sleepMs, log, counts, current,
+    const delivered = await sendMarkedUnitMessage(store, key, pane,
+      coordinator?.handle === pane.handle ? 'coordinator' : 'unit', message, executor, sleepMs, log, counts, current,
       undefined, shared);
     if (delivered && (!coordinator || pane.handle !== coordinator.handle)) store.clearPaneWait?.(pane.handle);
   }
@@ -3167,7 +3182,7 @@ function sendCoordinatorReceipt(
  * the exact native send but cannot observe the agent prompt. A present
  * prompt.processIncarnation must still name the verified pane's process.
  */
-function sendAdvisoryReceipt(
+export function sendAdvisoryReceipt(
   executor: OrcaExecutor,
   pane: FleetTerminal,
   message: string,
@@ -3179,7 +3194,7 @@ function sendAdvisoryReceipt(
     try { value = JSON.parse(response.stdout); }
     catch { return { status: 'unverified', reason: 'invalid_send_receipt' }; }
     const receipt = classifyPromptSendReceipt(value, pane.handle, pane.incarnationId);
-    if (receipt.status !== 'unverified' || receipt.reason !== 'submission_observation_unavailable') return receipt;
+    if (receipt.status === 'turn_started') return receipt;
     const envelope = value as { ok?: unknown; result?: { send?: { handle?: unknown; accepted?: unknown; prompt?: unknown } } };
     const send = envelope.ok === true ? envelope.result?.send : undefined;
     const prompt = send?.prompt && typeof send.prompt === 'object'
@@ -3188,11 +3203,62 @@ function sendAdvisoryReceipt(
     // Orca reports an unobservable provider explicitly; a prompt-less receipt is not that case.
     // The selected pane must carry its own process identity; a handle alone may be reused.
     const selected = pane.incarnationId?.trim();
-    return send?.handle === pane.handle && send.accepted === true && prompt?.observation === 'unsupported'
+    const accepted = send?.handle === pane.handle && send.accepted === true
       && Boolean(selected)
-      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId))
+      && (incarnation === undefined || (typeof incarnation === 'string' && incarnation === pane.incarnationId));
+    // Best-effort recovery cannot revoke the original native receipt or
+    // authorize replay. Terminal-list summaries may omit agentIdentity.
+    if (accepted) {
+      try {
+        const recovered = recoverCursorComposer(executor, pane, message);
+        if (recovered) return recovered;
+      } catch {
+        // Screen, census, show and Enter failures preserve receipt settlement.
+      }
+    }
+    if (receipt.reason !== 'submission_observation_unavailable') return receipt;
+    return accepted && prompt?.observation === 'unsupported'
       ? { status: 'accepted_unobserved' } : receipt;
   } catch { return { status: 'unverified', reason: 'native_send_threw' }; }
+}
+
+// One immediate observation; native terminal show is the field-bearing read
+// when either list summary omits agentIdentity (fleet-sweep's native contract).
+function recoverCursorComposer(
+  executor: OrcaExecutor,
+  pane: FleetTerminal,
+  message: string,
+): PromptSendReceipt | undefined {
+  const selectedFamily = pane.agentIdentity?.trim().toLowerCase();
+  if (selectedFamily && selectedFamily !== 'cursor') return undefined;
+  const preview = readFleetScreen(pane.handle, executor);
+  if (!cursorComposerSubmissionFingerprint(preview, message)) return undefined;
+  const matches = listFleetTerminals(executor).filter((row) => row.handle === pane.handle);
+  const current = matches[0];
+  if (matches.length !== 1 || !current || terminalsIdentity(current) !== terminalsIdentity(pane)
+    || current.status?.toLowerCase() === 'exited') return undefined;
+  const currentFamily = current.agentIdentity?.trim().toLowerCase();
+  if (currentFamily && currentFamily !== 'cursor') return undefined;
+  if (!selectedFamily || !currentFamily) {
+    const response = executor(['terminal', 'show', '--terminal', pane.handle, '--json']);
+    if (!response.ok) return undefined;
+    const envelope = JSON.parse(response.stdout) as {
+      ok?: unknown; result?: { terminal?: Record<string, unknown> };
+    };
+    const shown = envelope.ok === true ? envelope.result?.terminal : undefined;
+    if (!shown || shown.handle !== pane.handle || shown.incarnationId !== pane.incarnationId
+      || typeof shown.worktreePath !== 'string' || !samePath(shown.worktreePath, pane.worktreePath)
+      || (typeof shown.status === 'string' && shown.status.toLowerCase() === 'exited')
+      || (current.branch && typeof shown.branch === 'string' && shown.branch !== current.branch)
+      || typeof shown.agentIdentity !== 'string' || shown.agentIdentity.trim().toLowerCase() !== 'cursor') {
+      return undefined;
+    }
+  }
+  // Native Enter-only submission: no pasted text, wait or retry.
+  const submit = executor(['terminal', 'send', '--terminal', pane.handle, '--enter', '--json']);
+  if (!submit.ok) return undefined;
+  const recovered = classifyPromptSendReceipt(JSON.parse(submit.stdout), pane.handle, pane.incarnationId);
+  return recovered.status === 'turn_started' ? recovered : undefined;
 }
 
 // Bounded pre-effect native census. This is not an atomic generation guard on
@@ -3403,8 +3469,34 @@ function readPaneHistory(store: FleetWakeStateStore): { readonly history: PaneHi
 }
 
 /**
+ * An accepted unit wake is positive resolution evidence for its own previously
+ * notified STOPPED episode. Persist the reset before ordinary alarm processing
+ * and remember the recipient so the pre-send observation cannot alarm this tick.
+ */
+function rearmDeliveredStoppedEpisode(
+  store: FleetWakeStateStore,
+  pane: FleetTerminal,
+  rearmed: Set<string>,
+  log: (line: string) => void,
+): void {
+  try {
+    const { history, unknown } = readPaneHistory(store);
+    const prior = history.panes[pane.handle];
+    if (unknown || prior?.state !== JSON.stringify(['STOPPED', pane.incarnationId ?? ''])
+      || (!prior.sent && !prior.attempted)) return;
+    rearmed.add(terminalsIdentity(pane));
+    prior.sent = false;
+    delete prior.attempted;
+    delete prior.attemptedAt;
+    store.writeLastSentSignature(JSON.stringify(history));
+  } catch {
+    log('unit wake accepted but STOPPED episode reset could not be persisted: ' + pane.handle);
+  }
+}
+
+/**
  * Carry the saved history across observation gaps and merge the current observations.
- * An attempted/sent record is kept until the pane positively reports a different state;
+ * An attempted/sent record is kept until a different state or an accepted unit wake ends it;
  * only never-notified records expire. Opaque history marks every observed pane attempted-unknown.
  */
 function mergePaneHistory(
@@ -3501,6 +3593,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
   let unreadablePeer: string | undefined;
   const operationalTick = async (): Promise<FleetAlarmTickResult> => {
   const wakeCounts: PaneWakeCounts = { attempts: 0, confirmed: 0, attemptedProducerFacts: new Set(),
+    rearmedStoppedEpisodes: new Set(),
     defect: (reason, context) => recordFleetDefect(options, log, reason, context) };
   let terminals: FleetTerminal[];
   try {
@@ -3608,7 +3701,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
           const owner = boundChatBannerPane(banner, terminals, config);
           if (!owner) continue;
           const key = `banner:${owner.handle}:${owner.incarnationId ?? ''}:${createHash('sha256').update(banner.url + banner.text).digest('hex')}`;
-          await sendMarkedUnitMessage(store, key, owner, managerBannerMessage(banner), executor, sleepMs, log, wakeCounts,
+          await sendMarkedUnitMessage(store, key, owner, 'unit', managerBannerMessage(banner), executor, sleepMs, log, wakeCounts,
             () => { try { return listFleetTerminals(executor).filter((row) => terminalsIdentity(row) === terminalsIdentity(owner)).length === 1; }
               catch { return false; } });
         }
@@ -3620,7 +3713,8 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
         const outageStates = mergePaneHistory(outage.history, outage.unknown, observations,
           bareShellHandles, (options.now ?? Date.now)());
         const ordinaryWithheld = actionablePanes(observations).some((pane) =>
-          !bareShellHandles.has(pane.handle) && !outageStates[pane.handle]?.sent && !outageStates[pane.handle]?.attempted)
+          !bareShellHandles.has(pane.handle) && !outageStates[pane.handle]?.sent && !outageStates[pane.handle]?.attempted
+          && !(pane.state === 'STOPPED' && wakeCounts.rearmedStoppedEpisodes.has(terminalsIdentity(pane))))
           || [...bareShellHandles].some((handle) => !outageStates[handle]?.sent && !outageStates[handle]?.attempted);
         if (ordinaryWithheld || observedPermissionWarnings(observations, config.projectId, store).length > 0) {
           recordFleetDefect(options, log, coordinatorDefectReason(config), 'ordinary_alarm');
@@ -3671,7 +3765,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
         let delivered = false;
         try {
           const key = `banner:${owner.handle}:${owner.incarnationId ?? ''}:${createHash('sha256').update(banner.url + banner.text).digest('hex')}`;
-          delivered = await sendMarkedUnitMessage(store, key, owner, managerBannerMessage(banner), executor, sleepMs, log, wakeCounts,
+          delivered = await sendMarkedUnitMessage(store, key, owner, 'unit', managerBannerMessage(banner), executor, sleepMs, log, wakeCounts,
             () => { try { return listFleetTerminals(executor).filter((row) => terminalsIdentity(row) === terminalsIdentity(owner)).length === 1; }
               catch { return false; } });
         } catch {
@@ -3697,10 +3791,12 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     const paneStates = mergePaneHistory(previous, historyUnknown, observations, bareShellHandles, tickNow);
     const now = (options.now ?? Date.now)();
     // Elapsed time never replays: a sent incident stays sent and an ambiguous attempt stays
-    // unknown until the pane positively changes state (a new episode).
+    // unknown until the pane positively changes state or receives an accepted unit wake.
+    // A STOPPED sample collected before that wake cannot alarm for the new episode.
     const stopped = actionablePanes(observations)
       .filter((pane) => !bareShellHandles.has(pane.handle)
-        && !paneStates[pane.handle]?.attempted && !paneStates[pane.handle]?.sent);
+        && !paneStates[pane.handle]?.attempted && !paneStates[pane.handle]?.sent
+        && !(pane.state === 'STOPPED' && wakeCounts.rearmedStoppedEpisodes.has(terminalsIdentity(pane))));
     const bareAlerts = [...bareShellHandles].filter((handle) => !paneStates[handle]?.sent && !paneStates[handle]?.attempted);
     const routedSignature = chatBannerSignature(routed);
     const pendingRouted = routedSignature !== previous.routed ? routed : [];
