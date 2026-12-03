@@ -7318,6 +7318,72 @@ describe('Issue #2896 state-change alarm dedup, independent of the coordinator',
     expect(sends((await run(store, [coordinatorA, reborn])).calls)).toHaveLength(0);
   });
 
+  it.each(['turn_started', 'accepted_unobserved', 'unverified'] as const)(
+    '#2924: a CI wake ends only its recipient STOPPED episode when delivery is accepted (%s)',
+    async (delivery) => {
+      const store = new MemoryWakeStore();
+      const owner: FleetTerminal = { ...stopped, branch: 'refs/heads/fix/fixture' };
+      const other: FleetTerminal = { ...terminals[2]!, incarnationId: 'other-incarnation' };
+      const roster = [coordinatorA, owner, other];
+      const frames = { ...screens, two: 'done' };
+      const head = 'a'.repeat(40);
+      let finished = false;
+      const base = fakeOrca(frames, [], roster);
+      const executor: OrcaExecutor = (args) => {
+        if (args[0] !== 'terminal' || args[1] !== 'send'
+          || args[args.indexOf('--terminal') + 1] !== owner.handle) return base(args);
+        if (delivery === 'unverified') return commandResult('', false);
+        if (delivery === 'turn_started') return base(args);
+        return commandResult(JSON.stringify({
+          ok: true, result: {
+            send: { handle: owner.handle, accepted: true, prompt: {
+              requestId: 'fixture-wake', processIncarnation: owner.incarnationId,
+              provider: 'unsupported', observation: 'unsupported', stages: ['input_accepted'],
+            } },
+            mutation: { requestId: 'fixture-wake', replayed: false },
+          },
+        }));
+      };
+      const step = () => tick({
+        store, terminals: roster, screens: frames, executor,
+        config: config({ selectedRepository: 'test/project' }),
+        readCurrentAssignments: () => [],
+        listOpenPulls: () => [{ number: 42, ref: 'fix/fixture', sha: head }],
+        checkRunsFinishedAt: () => finished ? 17 : undefined,
+        readNamedPull: () => ({ number: 42, headSha: head, state: 'open', merged: false }),
+        resolveSelectedReviewProject: () => ({
+          projectId: 'orchestrator-pack', repository: 'test/project', primaryRoot: primary,
+        }),
+        readPackReviewRuns: () => [],
+      });
+
+      const first = await step();
+      expect(first.result).toMatchObject({ state: 'sent', count: 2 });
+      expect(sendsTo(first.calls, 'coord-a')).toHaveLength(1);
+      expect(sendsTo(first.calls, owner.handle)).toHaveLength(0);
+
+      finished = true;
+      const wake = await step();
+      expect(sendsTo(wake.calls, owner.handle)).toHaveLength(1);
+      expect(sendsTo(wake.calls, owner.handle)[0]?.join(' ')).toContain('CI on ' + head);
+      // This tick's STOPPED sample predates the send. No intervening busy sample.
+      expect(sendsTo(wake.calls, 'coord-a')).toHaveLength(0);
+      const next = await step();
+      expect(sendsTo(next.calls, owner.handle)).toHaveLength(0);
+      if (delivery === 'unverified') {
+        expect(sendsTo(next.calls, 'coord-a')).toHaveLength(0);
+      } else {
+        expect(next.result).toMatchObject({ state: 'sent', count: 1 });
+        expect(sendsTo(next.calls, 'coord-a')).toHaveLength(1);
+        const alarm = sendsTo(next.calls, 'coord-a')[0]?.join(' ');
+        expect(alarm).toContain('STOPPED one');
+        expect(alarm).not.toContain('STOPPED two');
+      }
+      const unchanged = await step();
+      expect(sends(unchanged.calls)).toHaveLength(0);
+    },
+  );
+
   it('alarms again only on a changed pane state and never on elapsed time', async () => {
     const store = new MemoryWakeStore();
     let at = 0;
