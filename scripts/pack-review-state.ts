@@ -129,7 +129,9 @@ export interface PackReviewBodyAmendmentOrigin {
   closingIssueNumber: number;
   reviewedBodyDigest: string;
   amendedBodyDigest: string;
-  /** Persisted in the existing cycle, not a separate admission ledger. */
+  /** Parsed behavior contract of the active cycle; optional for historical v1 records. */
+  behaviorCriteria?: string;
+  /** Historical digest census, not replay/admission authority. */
   previouslyAdmittedBodyDigests: string[];
 }
 
@@ -514,10 +516,13 @@ function validateCycle(cycle: PackReviewCycle | null): void {
           throw new PackReviewAuthorityError('cap_state_invalid', 'amendment digest is invalid');
         }
       }
+      if (origin.behaviorCriteria !== undefined
+          && (typeof origin.behaviorCriteria !== 'string' || !origin.behaviorCriteria.trim())) {
+        throw new PackReviewAuthorityError('cap_state_invalid', 'amendment behavior criteria invalid');
+      }
       if (!Array.isArray(origin.previouslyAdmittedBodyDigests)
           || new Set(origin.previouslyAdmittedBodyDigests).size !== origin.previouslyAdmittedBodyDigests.length
           || !origin.previouslyAdmittedBodyDigests.includes(origin.reviewedBodyDigest)
-          || origin.previouslyAdmittedBodyDigests.includes(origin.amendedBodyDigest)
           || cycle.resetProvenance !== undefined) {
         throw new PackReviewAuthorityError('cap_state_invalid', 'amendment origin/replay invalid');
       }
@@ -712,6 +717,10 @@ export function beginPackReviewBodyAmendmentContinuation(input: {
   priorTerminalRunId: string;
   reviewedBodyDigest: string;
   amendedBodyDigest: string;
+  reviewedBehaviorCriteria?: string;
+  amendedBehaviorCriteria?: string;
+  /** Existing run census read under the shared authority lock. */
+  unstartedAmendmentIsEmpty?: () => boolean;
   options: PackReviewAuthorityOptions;
 }): PackReviewAuthorityDocument {
   const headSha = normalizeSha(input.headSha);
@@ -725,42 +734,45 @@ export function beginPackReviewBodyAmendmentContinuation(input: {
     options: input.options,
     mutate(current) {
       const previous = current.cycle;
+      const old = previous?.amendmentOrigin;
+      const unused = Boolean(old && previous?.state === 'open'
+        && current.phase === 'head_observed' && !current.terminal
+        && cycleConsumedCount(previous!) === 0
+        && old.previousTerminalRunId === input.priorTerminalRunId
+        && input.unstartedAmendmentIsEmpty?.());
       if (current.currentHeadSha !== headSha
           || !previous || !isLogicalRoundCycle(previous)
-          || !['closed', 'at_cap_open_findings', 'at_cap_continuation_required'].includes(previous.state)
-          || cycleConsumedCount(previous) !== previous.frozenCap
-          || !current.terminal
-          || (current.terminal.reviewVerdict !== 'findings'
-            && !(current.terminal.reviewVerdict === 'clean'
-              && previous.reviewStageComplete === true))
-          || current.terminal.runId !== input.priorTerminalRunId) {
+          || (!unused && (!['closed', 'at_cap_open_findings', 'at_cap_continuation_required'].includes(previous.state)
+            || cycleConsumedCount(previous) !== previous.frozenCap
+            || !current.terminal
+            || (current.terminal.reviewVerdict !== 'findings'
+              && !(current.terminal.reviewVerdict === 'clean' && previous.reviewStageComplete === true))
+            || current.terminal.runId !== input.priorTerminalRunId))) {
         throw new PackReviewAuthorityError('amendment_authority_unverified',
-          'exact final-cap terminal/head/cycle not eligible');
+          'exact final-cap terminal or unstarted amendment/head/cycle not eligible');
       }
-      const old = previous.amendmentOrigin;
       if (old && (old.closingIssueNumber !== input.closingIssueNumber
-          || old.amendedBodyDigest !== input.reviewedBodyDigest)) {
+          || (old.behaviorCriteria !== undefined
+            ? old.behaviorCriteria !== input.reviewedBehaviorCriteria
+            : old.amendedBodyDigest !== input.reviewedBodyDigest))) {
         throw new PackReviewAuthorityError('amendment_serial_order_invalid',
           'prior amendment body or closing Issue changed');
       }
-      const previouslyAdmittedBodyDigests = old
-        ? [...old.previouslyAdmittedBodyDigests, old.amendedBodyDigest]
-        : [input.reviewedBodyDigest];
-      if (previouslyAdmittedBodyDigests.includes(input.amendedBodyDigest)) {
-        throw new PackReviewAuthorityError('amendment_digest_replayed',
-          'reversion or already admitted body cannot consume another round');
-      }
+      const previouslyAdmittedBodyDigests = [...new Set([
+        ...(old?.previouslyAdmittedBodyDigests ?? []), input.reviewedBodyDigest,
+      ])];
       current.cycle = createNewPackReviewCycle(previous.frozenTier, {
         now: input.options.now,
         capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
         amendmentOrigin: {
           originalCycleId: old?.originalCycleId ?? previous.cycleId,
-          originalTerminalRunId: old?.originalTerminalRunId ?? current.terminal.runId,
+          originalTerminalRunId: old?.originalTerminalRunId ?? input.priorTerminalRunId,
           previousCycleId: previous.cycleId,
-          previousTerminalRunId: current.terminal.runId,
+          previousTerminalRunId: input.priorTerminalRunId,
           closingIssueNumber: input.closingIssueNumber,
           reviewedBodyDigest: input.reviewedBodyDigest,
           amendedBodyDigest: input.amendedBodyDigest,
+          ...(input.amendedBehaviorCriteria ? { behaviorCriteria: input.amendedBehaviorCriteria } : {}),
           previouslyAdmittedBodyDigests,
         },
       });

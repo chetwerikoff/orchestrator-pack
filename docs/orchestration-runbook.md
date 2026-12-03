@@ -894,17 +894,24 @@ comment appears before the original review/status publication finishes.
 A T3 clean round 1 still requires round 2. Once required rounds and findings settle,
 the durable `reviewStageComplete` state prevents later commits, smoke fixes, or
 CI-only changes from reopening the required stage. At the T2/T3 findings cap,
-scoped reconciliation and normal PR-led start require equality of the live closing
-Issue body digest and the final findings round's immutable bound snapshot before
-unchanged-body strict-descendant settlement. A verified **behavior-criteria amendment**
-instead requires current-head non-success status write/read-back, then one ordinary
-digest-bound continuation cycle, without rewriting the original snapshot/terminal or
-resetting the cycle. The criteria section is one nonempty `## Acceptance criteria` or
+scoped reconciliation and normal PR-led start compare the live closing Issue's
+behavior criteria against the active cycle's immutable reviewed snapshot. Other
+body edits do not spend a round; live scope remains independently enforced.
+The first eligible green strict-descendant fix head can receive one non-consuming
+F..T delta batch per cycle, with the original authorized source slots. Both entries
+use the existing claim and incumbent observation/recovery; do not resend uncertain
+sources. Exact-head results may be reused, and proven equivalent pure-base merges
+may carry a clean result. After the delta budget is spent, a later non-equivalent
+head requires the existing order-C architect check, not another automatic batch.
+A verified **behavior-criteria amendment** requires current-head non-success status
+write/read-back, then an ordinary digest-bound continuation cycle, without rewriting
+the historical snapshot or terminal. The criteria section is one nonempty `## Acceptance criteria` or
 `## Fix criteria` section (counted together). A final-cap PR that now binds a different
 valid Issue B is admitted the same way: B's live body and tier are read, current-head
 non-success is verified, then one ordinary continuation reviews B against its own
 snapshot; the settled round of the original Issue A stays historical. A further distinct
-amendment waits for its predecessor's terminal and cannot reuse an admitted digest.
+amendment is compared with the active cycle's criteria, not every historical digest;
+a genuine return to previously reviewed criteria starts a new cycle.
 
 The existing **scope-only lane** applies to the run's own Issue/PR on
 the reviewed head or a proven strict-descendant fix head. It requires complete

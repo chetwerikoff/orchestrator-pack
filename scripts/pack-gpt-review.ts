@@ -272,7 +272,8 @@ export async function runPackGptReviewCommand(
         // generic no-start classification stays in outcome.
         reason: result.created === true
           ? (publicationReason || runnerReason)
-          : result.claimRelease !== undefined ? runnerReason : 'review_not_started',
+          : result.claimRelease !== undefined || result.refusalMeasurement !== undefined
+              || result.finalCapProgress !== undefined ? runnerReason : 'review_not_started',
         runnerReason,
         prNumber,
         ...(trim(result.headSha) ? { headSha: trim(result.headSha) } : {}),
