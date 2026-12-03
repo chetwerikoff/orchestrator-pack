@@ -5385,8 +5385,11 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       const uncertain = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
         : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
           claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
-      expect(uncertain, JSON.stringify(uncertain)).toContainEqual(expect.objectContaining({
+      expect(uncertain, JSON.stringify(uncertain)).not.toContainEqual(expect.objectContaining({
         reason: 'final_cap_delta_incumbent_observation_required',
+      }));
+      expect(uncertain, JSON.stringify(uncertain)).toContainEqual(expect.objectContaining({
+        reason: entry === 'scoped' ? 'final_cap_descendant_settled' : 'review_stage_complete',
       }));
       expect(sends).toHaveLength(original.reviewRound!.cardinality);
     },
@@ -5486,6 +5489,118 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(f.statuses.some((status) =>
         status.context === 'orchestrator-pack/pack-review' && status.state === 'failure')).toBe(true);
       expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
+    },
+  );
+
+  it.each([
+    ['run-level invocation marker with all slots planned', 'planned'],
+    ['one recovered source and remaining slots never started', 'mixed'],
+  ] as const)(
+    'Issue #2916: terminal delta with %s reaches order C through scoped reconciliation',
+    async (_name, mode) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const { delta } = failedFinalCapDelta(f, g);
+      const slots = delta.reviewRound!.sourceSlots.map((slot, index) => mode === 'mixed' && index === 0
+        ? { slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'invocation_started' as const,
+          invocationId: '28350000-0000-4000-8000-000000000001', attemptOrdinal: 1,
+          admissionStartedAtUtc: '2026-10-14T01:00:00.000Z' }
+        : { slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const });
+      updatePackReviewRun(delta.id, {
+        executedReviewer: 'gpt', reviewerExecutionRunId: delta.id, reviewerInvokedForThisRun: true,
+        reviewRound: { ...delta.reviewRound!, sourceSlots: slots },
+      }, f.options);
+      const identity: PackGptSourceIdentity = {
+        repository, prNumber, headSha: g.h2, runId: delta.id,
+        slotId: 'source-01', invocationId: '28350000-0000-4000-8000-000000000001',
+      };
+      const comment: PackGptSourceGithubComment = {
+        id: 28350002, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+        actorLogin: 'chetwerikoff', createdAt: '2026-10-14T02:00:00.000Z',
+        updatedAt: '2026-10-14T02:00:00.000Z',
+        url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-28350002`,
+        issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}`,
+      };
+      const originalTransport = f.input.fixtureGptSourceCommentTransport!;
+      const sends = vi.fn(async () => { throw new Error('terminal delta must not resend sources'); });
+      const input = {
+        ...f.input, immediate: true, prNumber, fixtureCurrentPrHeadSha: g.h2,
+        fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: revisedBody,
+        fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+        fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureGptSourceCommentTransport: {
+          resolveActorLogin: () => originalTransport.resolveActorLogin(),
+          listComments: async () => [...await originalTransport.listComments(), ...(mode === 'mixed' ? [comment] : [])],
+          getComment: async (id: number | string) => String(id) === String(comment.id)
+            ? comment : originalTransport.getComment(id),
+        },
+      };
+      const result = (await reconcileStalePackReviewRuns(input)).results;
+      expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_findings_bound_reached',
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(sends).not.toHaveBeenCalled();
+      expect(getPackReviewRun(delta.id, f.options)).toMatchObject({
+        status: 'failed', reviewerInvokedForThisRun: true, reviewVerdict: undefined,
+      });
+      expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
+    },
+  );
+
+  it.each(['scoped', 'pr-led'] as const)(
+    'Issue #2916: terminal missing-source delta permits a genuine criteria amendment through %s',
+    async (entry) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const { delta } = failedFinalCapDelta(f, g, true);
+      const amendedBody = revisedBody.replace(
+        'Synthetic behavior criteria remain unchanged across the disposition.',
+        'Synthetic behavior criteria now require a distinct corrected behavior.',
+      );
+      const originalTransport = f.input.fixtureGptSourceCommentTransport!;
+      const identity: PackGptSourceIdentity = {
+        repository, prNumber, headSha: g.h2, runId: delta.id,
+        slotId: 'source-01', invocationId: delta.reviewRound!.sourceSlots[0]!.invocationId!,
+      };
+      const comment: PackGptSourceGithubComment = {
+        id: 28350003, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
+        actorLogin: 'chetwerikoff', createdAt: '2026-10-14T02:00:00.000Z',
+        updatedAt: '2026-10-14T02:00:00.000Z',
+        url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-28350003`,
+        issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}`,
+      };
+      const sends = vi.fn(async () => { throw new Error('old terminal batch must not resend'); });
+      const input = {
+        ...f.input, immediate: true, prNumber, fixtureCurrentPrHeadSha: g.h2,
+        fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: amendedBody,
+        fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+        fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+        fixtureBeforeGptSourceCommentCensus: sends,
+        fixtureRequiredCiPolicy: { contexts: ['CI'], checks: [] },
+        fixtureRequiredCiChecks: [{ name: 'CI', state: 'FAILURE' }],
+        fixtureGptSourceCommentTransport: {
+          resolveActorLogin: () => originalTransport.resolveActorLogin(),
+          listComments: async () => [...await originalTransport.listComments(), comment],
+          getComment: async (id: number | string) => String(id) === String(comment.id)
+            ? comment : originalTransport.getComment(id),
+        },
+      };
+      const result = entry === 'scoped' ? (await reconcileStalePackReviewRuns(input)).results
+        : [await startPackReview({ ...input, headSha: g.h2, fixtureRepoSlug: repository,
+          claimMode: 'acquire', fixturePostReviewHeadSha: g.h2, fixturePostReviewPrBody: input.fixturePrBody })];
+      expect(result, JSON.stringify(result)).not.toContainEqual(expect.objectContaining({
+        reason: 'amendment_incumbent_observation_required',
+      }));
+      const authority = readPackReviewAuthority(prNumber, f.options);
+      expect(authority?.cycle?.cycleId).not.toBe(delta.reviewCycleId);
+      expect(authority?.cycle?.amendmentOrigin?.behaviorCriteria).toBeDefined();
+      expect(f.statuses.some((status) => status.state === 'pending')).toBe(true);
+      expect(sends).not.toHaveBeenCalled();
+      expect(getPackReviewRun(delta.id, f.options)).toMatchObject({
+        status: 'failed', reviewerInvokedForThisRun: true, reviewVerdict: undefined,
+      });
     },
   );
 

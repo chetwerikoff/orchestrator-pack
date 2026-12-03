@@ -4756,8 +4756,16 @@ async function recoverStaleGptSourceComments(options: {
       const complete = currentSlot.terminalClass === 'complete_clean'
         || currentSlot.terminalClass === 'complete_findings';
       if (currentSlot.lifecycle === 'terminal' && !invocationId && !complete) continue;
-      if ((currentSlot.lifecycle !== 'invocation_started' && currentSlot.lifecycle !== 'terminal') || !invocationId) {
+      if (currentSlot.lifecycle === 'planned') {
         unresolved.push(`${currentSlot.slotId}:not_started`);
+        continue;
+      }
+      if ((currentSlot.lifecycle !== 'invocation_started' && currentSlot.lifecycle !== 'terminal') || !invocationId) {
+        const detail = `${currentSlot.slotId}:invocation_identity_missing`;
+        unresolved.push(detail);
+        // A started slot without its frozen invocation identity is an uncertain
+        // delivery, unlike a slot whose durable lifecycle is still planned.
+        if (currentSlot.lifecycle === 'invocation_started') uncertainSourceObservations.push(detail);
         continue;
       }
       const identity = gptSourceIdentity({
@@ -4882,8 +4890,11 @@ async function recoverStaleGptSourceComments(options: {
       ?? (degradedEligible && graceExpired && settlePartialAfterGrace ? 2 : round.cardinality);
   if (usableSourceCount < requiredSourceCount) {
     if (options.run.finalCapDelta) {
+      const hasNeverStartedRequiredSlot = round.sourceSlots.some((slot) => slot.lifecycle === 'planned'
+        && slot.invocationId === undefined && slot.attemptOrdinal === undefined
+        && slot.admissionStartedAtUtc === undefined && slot.terminalResult === undefined);
       if (['failed', 'timed_out', 'cancelled'].includes(persisted.status)
-          && missingFirstAttemptIdentities.length > 0) {
+          && (missingFirstAttemptIdentities.length > 0 || hasNeverStartedRequiredSlot)) {
         return {
           recovered: false,
           reason: 'final_cap_delta_terminal_source_missing',
@@ -7008,12 +7019,23 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
   }
   let unresolvedDelta: PackReviewRunRecord | undefined;
   try {
-    unresolvedDelta = listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
-      .find((run) => run.prNumber === prNumber
+    const candidateDeltas = listPackReviewRuns({ projectId: options.projectId, storeRoot: options.storeRoot })
+      .filter((run) => run.prNumber === prNumber
         && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase()
         && run.finalCapDelta?.originalCycleId === cycle.cycleId
         && !finalCapDeltaProvesNoInvocation(run)
         && (!hasPersistedPackReviewVerdict(run) || run.deliveryOutcomes.githubComment?.state !== 'succeeded'));
+    for (const run of candidateDeltas) {
+      if (['failed', 'timed_out', 'cancelled'].includes(run.status)
+          && run.reviewRound?.reviewer === 'gpt') {
+        const recovery = await recoverStaleGptSourceComments({
+          run, input, projectId: options.projectId, storeRoot: options.storeRoot, repoSlug: options.repoSlug,
+        });
+        if (recovery.reason === 'final_cap_delta_terminal_source_missing') continue;
+      }
+      unresolvedDelta = run;
+      break;
+    }
   } catch { return finalCapStoreAccessRefusal(prNumber, observedHead); }
   if (unresolvedDelta) {
     const observed = await confirmUnreviewedBodyNonSuccess('amendment_incumbent_observation_required', undefined,
@@ -9467,7 +9489,8 @@ export async function reconcileStalePackReviewRuns(
           nextAction: 'Restore the original exact source census and access to the existing pack-review run store; reconcile that original run without resending.',
         }, { projectId, storeRoot, repoSlug }, input.prNumber)!] };
       }
-      if (!recovery.recovered && run.finalCapDelta && run.reviewRound?.reviewer === 'gpt') {
+      if (!recovery.recovered && run.finalCapDelta && run.reviewRound?.reviewer === 'gpt'
+          && recovery.reason !== 'final_cap_delta_terminal_source_missing') {
         // Keep the original delta census observable. Ordinary stale-round
         // failure/status/slot-retry paths do not own this non-consuming run.
         // In particular a moved head does not authorize another batch.
