@@ -219,7 +219,9 @@ export async function consumeObservedTerminalAssignment(input: {
   readonly observation: Extract<WorkerAssignmentLifecycleObservation, { readonly status: 'terminal' }>;
   readonly terminalMailDeps?: DispatchTerminalMailDeps;
 }): Promise<
-  | { readonly status: 'retired' | 'stale' | 'retained_unresolved' }
+  | { readonly status: 'retired' }
+  | { readonly status: 'stale' }
+  | { readonly status: 'retained_unresolved' }
   | { readonly status: 'protected' | 'notified_retirement_failed'; readonly reason: string;
       readonly retirementFailure: NonNullable<WorkerAssignmentReconciliation['retirementFailure']> }
 > {
