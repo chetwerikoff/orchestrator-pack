@@ -1,5 +1,5 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, writeSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { FoundationConfig } from './config.ts';
@@ -130,6 +130,8 @@ export interface SchedulerBoundary {
   fleetObserver?: SchedulerFleetObserver;
   fleetNudgeActuator?: SchedulerFleetNudgeActuator;
   fleetEscalation?: SchedulerFleetEscalation;
+  /** Project-local delivery episode state, shared by successive wake tick children. */
+  escalationStateFile?: string;
   projectId?: string;
   activationLineage?: string;
   repository?: string;
@@ -141,6 +143,7 @@ export interface SchedulerBoundary {
     schedulerGeneration: string;
     tickSequence: number;
     unitRef?: string;
+    assignment?: WorkerAssignment;
   }) => { ok: boolean; reason?: string; record?: FleetReconciliationHandoff };
 }
 
@@ -310,6 +313,7 @@ async function ghJson(
 export function productionSchedulerBoundary(input: {
   repoRoot: string; sourceRepoRoot?: string; projectId?: string; env?: NodeJS.ProcessEnv; fleetObserver?: SchedulerFleetObserver;
   fleetNudgeActuator?: SchedulerFleetNudgeActuator; fleetEscalation?: SchedulerFleetEscalation;
+  escalationStateFile?: string;
   schedulerIntervalMs?: number; activationLineage?: string;
   repository?: string; unresolvedReason?: FleetReconciliationReason; assignmentReconciliation?: SchedulerAssignmentReconciliation;
   fleetBindings?: readonly FleetAssignmentBinding[];
@@ -377,6 +381,7 @@ export function productionSchedulerBoundary(input: {
     projectId,
     ...(input.fleetObserver ? { fleetObserver: input.fleetObserver } : {}),
     ...(input.fleetEscalation ? { fleetEscalation: input.fleetEscalation } : {}),
+    ...(input.escalationStateFile ? { escalationStateFile: input.escalationStateFile } : {}),
     ...(input.schedulerIntervalMs === undefined ? {} : { schedulerIntervalMs: input.schedulerIntervalMs }),
     ...(input.activationLineage ? { activationLineage: input.activationLineage } : {}),
     ...(input.repository ? { repository: input.repository } : {}),
@@ -404,31 +409,105 @@ function reconciliationReason(boundary: SchedulerBoundary, outcome: string): Fle
   return null;
 }
 
+type SchedulerHandoffCandidate = SchedulerAssignmentReconciliation & { readonly unitRef?: string };
+
+function assignmentEscalationKey(
+  assignmentId: string | undefined,
+  generation: number | undefined,
+  reason: FleetReconciliationReason,
+): string | undefined {
+  if (!assignmentId || !Number.isInteger(generation) || Number(generation) <= 0) return undefined;
+  return createHash('sha256').update(JSON.stringify([assignmentId, generation, reason])).digest('hex');
+}
+
+function candidateEscalationKey(boundary: SchedulerBoundary, candidate: SchedulerHandoffCandidate): string | undefined {
+  const binding = boundary.fleetBindings?.find((row) => row.unitRef === candidate.unitRef);
+  if (binding) return assignmentEscalationKey(binding.assignmentId, binding.assignmentGeneration, candidate.reason);
+  const assignment = candidate.assignment ?? (boundary.assignmentReconciliation?.reason === candidate.reason
+    ? boundary.assignmentReconciliation.assignment : undefined);
+  return assignmentEscalationKey(assignment?.assignmentId, assignment?.generation, candidate.reason);
+}
+
+function readEscalationState(file: string): Set<string> {
+  try {
+    const value: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(value) || value.some((key) => typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key))) {
+      throw new Error('scheduler_escalation_state_invalid');
+    }
+    return new Set<string>(value);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Set();
+    throw error;
+  }
+}
+
+function writeEscalationState(file: string, keys: ReadonlySet<string>): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify([...keys].sort()) + '\n', 'utf8');
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
 function publishRequiredHandoff(
   boundary: SchedulerBoundary,
   observer: FleetObserverResult,
   fleetNudge: FleetNudgeResult,
 ): SchedulerPublishedHandoff {
-  const candidate = fleetNudge.outcomes.find((row) => reconciliationReason(boundary, row.outcome) !== null);
-  let reason: FleetReconciliationReason | null = null;
-  let unitRef: string | undefined;
-  if (candidate) {
-    reason = reconciliationReason(boundary, candidate.outcome)!;
-    unitRef = candidate.unitRef;
-  } else if (fleetNudge.status === 'failed') {
-    reason = observer.status === 'failed' || fleetNudge.result === 'observer-untrusted'
-      ? 'observer_untrusted'
-      : 'effect_untrusted';
-  } else if (boundary.assignmentReconciliation) {
-    reason = boundary.assignmentReconciliation.reason;
+  const candidates: SchedulerHandoffCandidate[] = fleetNudge.outcomes.flatMap((row) => {
+    const reason = reconciliationReason(boundary, row.outcome);
+    return reason ? [{ reason, unitRef: row.unitRef }] : [];
+  });
+  if (fleetNudge.status === 'failed') {
+    if (candidates.length === 0) {
+      candidates.push({ reason: observer.status === 'failed' || fleetNudge.result === 'observer-untrusted'
+        ? 'observer_untrusted' : 'effect_untrusted' });
+    }
+  } else {
+    if (boundary.assignmentReconciliation) candidates.push(boundary.assignmentReconciliation);
+    // The durable handoff retains the full census. Select the next undelivered
+    // primary rather than letting the first persistent row starve later rows.
+    if (boundary.escalationStateFile) {
+      candidates.push(...(boundary.assignmentLifecycleSweep?.reconciliations ?? []));
+    }
   }
-  if (!reason) return { required: false };
+
+  const stateFile = boundary.escalationStateFile;
+  const prior = stateFile ? readEscalationState(stateFile) : undefined;
+  if (stateFile && prior && observer.status === 'complete' && observer.snapshotCommitted
+    && fleetNudge.status === 'complete' && fleetNudge.returnedWithinBudget
+    && boundary.assignmentLifecycleSweep?.status === 'ok'
+    && boundary.unresolvedReason !== 'assignment_untrusted') {
+    // A trusted current census ends an episode when its assignment/generation/
+    // reason is absent. Untrusted/failed observations cannot clear suppression.
+    const current = new Set(candidates.map((candidate) => candidateEscalationKey(boundary, candidate)));
+    const before = prior.size;
+    for (const key of prior) {
+      if (!current.has(key)) prior.delete(key);
+    }
+    if (prior.size !== before) writeEscalationState(stateFile, prior);
+  }
+
+  const selected = (prior ? candidates.find((candidate) => {
+    const key = candidateEscalationKey(boundary, candidate);
+    return key === undefined || !prior.has(key);
+  }) : undefined) ?? candidates[0];
+  if (!selected) return { required: false };
+  const { reason, unitRef, assignment } = selected;
   if (!boundary.publishHandoff) throw new Error(`scheduler_reconciliation_handoff_unavailable:${reason}`);
   const result = boundary.publishHandoff({
     reason,
     schedulerGeneration: observer.schedulerGeneration,
     tickSequence: observer.tickSequence,
     ...(unitRef ? { unitRef } : {}),
+    ...(assignment ? { assignment } : {}),
   });
   if (!result.ok) throw new Error(`scheduler_reconciliation_handoff_failed:${result.reason ?? reason}`);
   return { required: true, ...(result.record ? { record: result.record } : {}) };
@@ -440,9 +519,21 @@ async function evaluateFleetEscalation(
   identity: SchedulerFleetIdentity,
 ): Promise<FleetEscalationInvocationResultV1 | undefined> {
   if (!handoff.required || !boundary.fleetEscalation) return undefined;
-  return boundary.fleetEscalation({
-    evidence: handoff.record ?? null,
-    committedReadBack: handoff.record !== undefined,
+  const record = handoff.record;
+  const stateFile = boundary.escalationStateFile;
+  const key = record && assignmentEscalationKey(record.assignmentId, record.assignmentGeneration, record.reason);
+  const prior = stateFile && key ? readEscalationState(stateFile) : undefined;
+  if (stateFile && key && prior) {
+    if (prior.has(key)) return undefined;
+    // Reserve before entering the effect: a killed tick or an ambiguous send
+    // must not authorize another copy. Only a proven pre-dispatch failure
+    // releases the reservation for the next ordinary scheduler tick.
+    prior.add(key);
+    writeEscalationState(stateFile, prior);
+  }
+  const result = await boundary.fleetEscalation({
+    evidence: record ?? null,
+    committedReadBack: record !== undefined,
     expected: {
       projectId: String(boundary.projectId ?? ''),
       repository: String(boundary.repository ?? ''),
@@ -451,6 +542,12 @@ async function evaluateFleetEscalation(
       tickSequence: identity.tickSequence,
     },
   });
+  if (stateFile && key && prior
+    && (result.publication === 'not_attempted' || result.publication === 'pre_dispatch_failure')) {
+    prior.delete(key);
+    writeEscalationState(stateFile, prior);
+  }
+  return result;
 }
 
 function publishObserverFailureHandoff(
@@ -830,11 +927,11 @@ export async function loadProductionBoundary(): Promise<{ boundary: SchedulerBou
   // Keep the primary binding for existing escalation consumers; the durable
   // handoff also carries every reconciliation, rather than hiding later rows.
   assignmentReconciliation ??= assignmentReconciliations.at(0);
-  const publishHandoff: NonNullable<SchedulerBoundary['publishHandoff']> = ({ reason, schedulerGeneration, tickSequence, unitRef }) => {
+  const publishHandoff: NonNullable<SchedulerBoundary['publishHandoff']> = ({ reason, schedulerGeneration, tickSequence, unitRef, assignment }) => {
     if (!repository) return { ok: false, reason: 'repository_identity_unresolved' };
     const binding = unitRef ? fleetBindings.find((candidate) => candidate.unitRef === unitRef) : undefined;
-    const reconciliationAssignment = !binding && assignmentReconciliation?.reason === reason
-      ? assignmentReconciliation.assignment
+    const reconciliationAssignment = !binding
+      ? assignment ?? (assignmentReconciliation?.reason === reason ? assignmentReconciliation.assignment : undefined)
       : undefined;
     const assignmentMetadata = binding
       ? {
@@ -891,6 +988,7 @@ export async function loadProductionBoundary(): Promise<{ boundary: SchedulerBou
       fleetObserver: productionObserverBoundary(fleetObserver),
       fleetNudgeActuator,
       fleetEscalation,
+      escalationStateFile: path.join(path.dirname(handoffPath), 'fleet-escalation-episodes.json'),
       schedulerIntervalMs: cadence,
       activationLineage,
       repository,

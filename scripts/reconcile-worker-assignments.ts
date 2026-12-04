@@ -98,7 +98,8 @@ function addReconciliation(
   // retain the pre-role worker-compatible treatment.
   if (!isNumberedAssignment(assignment) || assignment.role === 'orchestrator') return;
   if (reconciliations.some((candidate) => candidate.assignment.assignmentId === assignment.assignmentId
-    && candidate.assignment.generation === assignment.generation)) return;
+    && candidate.assignment.generation === assignment.generation
+    && candidate.reason === reason)) return;
   reconciliations.push({ assignment, reason });
 }
 

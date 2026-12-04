@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcess } from '../kernel/subprocess.ts';
 import { projectCardPath } from '../lib/target-context.ts';
+import { WORKER_ASSIGNMENT_SCHEMA, type WorkerAssignment } from '../lib/worker-assignment-store.ts';
 import {
   OPERATOR_PRIMARY_PRE_ACTION_FAILURES,
   type OperatorPrimaryTargetFenceResult,
@@ -728,6 +729,90 @@ describe('fleet escalation delivery', () => {
       expect(result.retryAuthority).toBe('none');
     },
   );
+
+
+  it('delivers each unchanged assignment episode only once across fresh scheduler tick boundaries', async () => {
+    const root = tempRoot();
+    const pair = await operatorAssignment(root);
+    const fixture = adapterFixture();
+    const file = path.join(root, 'scheduler-handoff.json');
+    const escalationStateFile = path.join(root, 'fleet-escalation-episodes.json');
+    const row = (id: string, generation = 1, reason: 'target_unresolved' | 'remote_not_applicable' = 'target_unresolved') => ({
+      reason,
+      assignment: {
+        schema: WORKER_ASSIGNMENT_SCHEMA, projectId, repository,
+        taskId: `task-${id}`, assignmentId: `wa-${id}`, generation,
+        issueNumber: id === 'a' ? 2936 : 2937, kind: reason === 'remote_not_applicable' ? 'remote' : 'local', provider: 'orca',
+        bindingKey: `dispatch-${id}`, role: 'worker', createdAtUtc: '2026-08-24T00:00:00.000Z',
+      } satisfies WorkerAssignment,
+    });
+    let tickSequence = 0;
+    const tick = async (rows: ReturnType<typeof row>[]) => {
+      tickSequence += 1;
+      // Production invokes scheduler.ts tick in a fresh process each time.
+      // Recreate the boundary; only the on-disk episode state is shared.
+      const boundary: SchedulerBoundary = {
+        ...schedulerEscalationBoundary(root, pair, fixture.adapter),
+        escalationStateFile,
+        listCandidates: () => [],
+        assignmentReconciliation: rows[0],
+        assignmentLifecycleSweep: {
+          status: 'ok', bindings: [], reconciliations: rows,
+          counts: {
+            observed: rows.length, active: 0, terminal: 0, gone: 0,
+            unresolved: rows.length, stale: 0, protected: 0, retired: 0,
+            remoteRetained: 0, mailTurns: 0, terminalMailUnsettled: 0, boundedGiveUps: 0,
+          },
+        },
+        fleetObserver: { tick: async () => completeObserver(tickSequence) },
+        fleetNudgeActuator: {
+          tick: async (input) => ({
+            ...targetUnresolvedNudge(input.tickSequence), outcomes: [], candidateOrder: [],
+          }),
+        },
+        publishHandoff: ({ reason, tickSequence: sequence, schedulerGeneration: generation, assignment }) => {
+          if (!assignment) throw new Error('assignment_binding_missing');
+          return publishFleetReconciliationHandoff({
+            file, projectId, repository, activationLineage, schedulerGeneration: generation,
+            tickSequence: sequence, reason, role: 'worker', issueNumber: assignment.issueNumber,
+            taskId: assignment.taskId, assignmentId: assignment.assignmentId,
+            assignmentGeneration: assignment.generation,
+            reconciliations: rows.map(({ assignment: current, reason: currentReason }) => ({
+              assignmentId: current.assignmentId, assignmentGeneration: current.generation,
+              issueNumber: current.issueNumber, taskId: current.taskId, reason: currentReason,
+            })),
+          });
+        },
+      };
+      return runSchedulerTick(boundary, epochEnv(root));
+    };
+    const first = row('a');
+    const second = row('b');
+    expect((await tick([first, second])).fleetEscalation?.publication).toBe('submitted');
+    expect(readFleetReconciliationHandoff(file)?.assignmentId).toBe('wa-a');
+    expect((await tick([first, second])).fleetEscalation?.publication).toBe('submitted');
+    expect(readFleetReconciliationHandoff(file)?.assignmentId).toBe('wa-b');
+    const unchanged = await tick([first, second]);
+    expect(unchanged.orchestratorRequired).toBe(true);
+    expect(unchanged.fleetEscalation).toBeUndefined();
+    expect((await tick([second, first])).fleetEscalation).toBeUndefined();
+    expect(fixture.calls.dispatch).toBe(2);
+
+    const changed = row('a', 1, 'remote_not_applicable');
+    expect((await tick([changed, second])).fleetEscalation?.reason).toBe('remote_not_applicable');
+    expect((await tick([changed, second])).fleetEscalation).toBeUndefined();
+    expect((await tick([first, second])).fleetEscalation?.reason).toBe('target_unresolved');
+
+    const replacement = row('a', 2);
+    expect((await tick([replacement, second])).fleetEscalation?.publication).toBe('submitted');
+    expect(readFleetReconciliationHandoff(file)?.assignmentGeneration).toBe(2);
+    expect((await tick([replacement, second])).fleetEscalation).toBeUndefined();
+    expect((await tick([])).orchestratorRequired).toBeFalsy();
+    expect((await tick([replacement, second])).fleetEscalation?.publication).toBe('submitted');
+    expect((await tick([replacement, second])).fleetEscalation?.publication).toBe('submitted');
+    expect((await tick([replacement, second])).fleetEscalation).toBeUndefined();
+    expect(fixture.calls.dispatch).toBe(7);
+  });
 
   it('permits duplicate explicit invocations without adding retry or dedup authority', async () => {
     const root = tempRoot();
