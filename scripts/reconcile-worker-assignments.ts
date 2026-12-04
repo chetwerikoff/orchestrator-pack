@@ -92,6 +92,7 @@ function addReconciliation(
   assignment: WorkerAssignmentRecord,
   reason: WorkerAssignmentReconciliation['reason'] = 'target_unresolved',
   retirementFailure?: WorkerAssignmentReconciliation['retirementFailure'],
+  internalFailure?: WorkerAssignmentReconciliation['internalFailure'],
 ): void {
   // Fleet reconciliation is worker-owned. An orchestrator assignment may be
   // retained or retired by lifecycle reconciliation, but it must not be
@@ -100,7 +101,8 @@ function addReconciliation(
   if (!isNumberedAssignment(assignment) || assignment.role === 'orchestrator') return;
   if (reconciliations.some((candidate) => candidate.assignment.assignmentId === assignment.assignmentId
     && candidate.assignment.generation === assignment.generation)) return;
-  reconciliations.push({ assignment, reason, ...(retirementFailure ? { retirementFailure } : {}) });
+  reconciliations.push({ assignment, reason, ...(retirementFailure ? { retirementFailure } : {}),
+    ...(internalFailure ? { internalFailure } : {}) });
 }
 
 function mutableCounts(seed: WorkerAssignmentReconciliationCounts): Record<keyof WorkerAssignmentReconciliationCounts, number> {
@@ -177,7 +179,9 @@ async function advanceDeadObservationProgress(input: {
   if (!updated.ok) {
     if (updated.reason === 'assignment_stale') input.counts.stale += 1;
     else input.counts.unresolved += 1;
-    addReconciliation(input.reconciliations, input.assignment);
+    if (updated.reason !== 'assignment_stale') {
+      addReconciliation(input.reconciliations, input.assignment, 'target_unresolved', undefined, updated.reason);
+    }
     return null;
   }
   return { assignment: updated.assignment, alreadyAtBound: false };
@@ -302,7 +306,9 @@ export async function reconcileWorkerAssignments(
         if (!reset.ok) {
           if (reset.reason === 'assignment_stale') counts.stale += 1;
           else counts.unresolved += 1;
-          addReconciliation(reconciliations, activeAssignment);
+          if (reset.reason !== 'assignment_stale') {
+            addReconciliation(reconciliations, activeAssignment, 'target_unresolved', undefined, reset.reason);
+          }
           if (counts.observed % batchSize === 0 && input.betweenBatches) {
             await input.betweenBatches();
             counts.mailTurns += 1;
@@ -314,7 +320,7 @@ export async function reconcileWorkerAssignments(
       if (isNumberedWorkerPartition(activeAssignment)) {
         if (workers.some((candidate) => sameRuntimeWorker(candidate.identity, observation.worker.identity))) {
           counts.unresolved += 1;
-          addReconciliation(reconciliations, activeAssignment);
+          addReconciliation(reconciliations, activeAssignment, 'target_unresolved', undefined, 'duplicate_runtime_worker');
         } else {
           workers.push(observation.worker);
           bindings.push({ assignment: activeAssignment, worker: observation.worker });
@@ -399,7 +405,12 @@ export async function reconcileWorkerAssignments(
       counts.stale += 1;
     } else {
       counts.unresolved += 1;
-      addReconciliation(reconciliations, assignment);
+      if (observation.status === 'assignment_untrusted' || observation.status === 'runtime_unavailable'
+        || observation.status === 'target_unresolved') {
+        addReconciliation(reconciliations, assignment, 'target_unresolved', undefined, observation.status);
+      } else {
+        addReconciliation(reconciliations, assignment);
+      }
     }
 
     if (counts.observed % batchSize === 0 && input.betweenBatches) {
