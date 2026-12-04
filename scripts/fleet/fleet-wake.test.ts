@@ -3291,6 +3291,9 @@ interface StartupFrame {
   readonly terminals: readonly FleetTerminal[];
   readonly screens: Readonly<Record<string, string>>;
   readonly unreadableList?: boolean;
+  readonly runtimeId?: string;
+  readonly shownIncarnation?: string;
+  readonly unreadableShow?: boolean;
   readonly textFailure?: 'false' | 'throw';
   readonly unverified?: boolean;
 }
@@ -3299,7 +3302,7 @@ interface StartupFrame {
 async function boundedStartupWake(input: {
   frames: readonly StartupFrame[];
   settings?: FleetWakeConfig;
-  store?: MemoryWakeStore;
+  store?: FleetWakeStateStore;
   listTerminalEnvelopes?: () => readonly TerminalEnvelopeEvent[];
 }) {
   const settings = input.settings ?? config();
@@ -3313,6 +3316,15 @@ async function boundedStartupWake(input: {
     const frame = input.frames[poll]!;
     if (frame.unreadableList && args[0] === 'terminal' && args[1] === 'list') {
       return commandResult('{malformed');
+    }
+    if (args[0] === 'terminal' && args[1] === 'show') {
+      if (frame.unreadableShow) return commandResult('{malformed');
+      const pane = frame.terminals.find((row) => row.handle === args[args.indexOf('--terminal') + 1]);
+      if (!pane) return commandResult('', false);
+      return commandResult(JSON.stringify({
+        ok: true, _meta: { runtimeId: frame.runtimeId },
+        result: { terminal: { ...pane, incarnationId: frame.shownIncarnation ?? pane.incarnationId } },
+      }));
     }
     if (args[0] === 'terminal' && args[1] === 'send') {
       const message = args.includes('--text') ? args[args.indexOf('--text') + 1] : undefined;
@@ -3332,6 +3344,8 @@ async function boundedStartupWake(input: {
     listUnreadRunMessages: () => [],
     listOpenPulls: () => [],
     readPackReviewRuns: () => [],
+    readCurrentAssignments: () => [],
+    readChats: async () => [],
     readWorktreeHead: () => undefined,
     now: () => 100_000,
     sleepMs: async (ms) => {
@@ -3456,6 +3470,81 @@ describe('Issue #2575 process-local startup wake', () => {
     },
   );
 
+  describe('Issue #2932 volatile startup-attempt identity', () => {
+    const known: StartupFrame = { ...readable, runtimeId: 'synthetic-runtime-a' };
+    const withRoot = async (body: (root: string) => Promise<void>) => {
+      const root = mkdtempSync(join(tmpdir(), 'fleet-wake-startup-'));
+      try { await body(root); }
+      finally { rmSync(root, { recursive: true, force: true }); }
+    };
+    const start = (root: string, frames: readonly StartupFrame[], projectId = 'startup-fixture') =>
+      boundedStartupWake({
+        settings: config({ projectId }),
+        store: new FileFleetWakeStateStore(projectId, { XDG_RUNTIME_DIR: root }),
+        frames,
+      });
+
+    it('suppresses only the same project/runtime/pane after independent service starts', async () => {
+      await withRoot(async (root) => {
+        const first = await start(root, [known, known]);
+        expect(startupTextSends(first.calls)).toEqual([startupTextCommand]);
+        const second = await start(root, [known, known]);
+        expect(startupTextSends(second.calls)).toHaveLength(0);
+        expect(second.logs.filter((line) => line === 'nothing stopped')).toHaveLength(2);
+        const otherProject = await start(root, [known], 'other-startup-fixture');
+        expect(startupTextSends(otherProject.calls)).toEqual([startupTextCommand]);
+      });
+    });
+
+    it('wakes once for a changed runtime, same-handle reincarnation, changed handle and empty reboot root', async () => {
+      await withRoot(async (root) => {
+        expect(startupTextSends((await start(root, [known])).calls)).toEqual([startupTextCommand]);
+        const restarted = { ...known, runtimeId: 'synthetic-runtime-b' };
+        expect(startupTextSends((await start(root, [restarted, restarted])).calls)).toEqual([startupTextCommand]);
+        expect(startupTextSends((await start(root, [restarted])).calls)).toHaveLength(0);
+        const reincarnated = { ...restarted, terminals: [{ ...coordinator, incarnationId: 'new-incarnation' }] };
+        expect(startupTextSends((await start(root, [reincarnated, reincarnated])).calls)).toEqual([startupTextCommand]);
+        expect(startupTextSends((await start(root, [reincarnated])).calls)).toHaveLength(0);
+        const moved = { ...reincarnated, terminals: [{ ...reincarnated.terminals[0]!, handle: 'coord-next' }],
+          screens: { 'coord-next': 'idle' } };
+        expect(startupTextSends((await start(root, [moved, moved])).calls)).toEqual([
+          promptSendArgv('coord-next', startupWakeText),
+        ]);
+        await withRoot(async (rebootRoot) => {
+          expect(startupTextSends((await start(rebootRoot, [moved, moved])).calls)).toEqual([
+            promptSendArgv('coord-next', startupWakeText),
+          ]);
+        });
+      });
+    });
+
+    it.each([
+      { runtimeId: undefined },
+      { runtimeId: ' ' },
+      { shownIncarnation: 'not-the-selected-incarnation' },
+      { unreadableShow: true },
+    ])('never treats unknown or mismatched native identity as continuity (%j)', async (override) => {
+      await withRoot(async (root) => {
+        await start(root, [known]);
+        const uncertain = { ...known, ...override };
+        expect(startupTextSends((await start(root, [uncertain, uncertain])).calls)).toEqual([startupTextCommand]);
+        // The unknown attempt must not leave the older positive identity active.
+        expect(startupTextSends((await start(root, [known])).calls)).toEqual([startupTextCommand]);
+      });
+    });
+
+    it('treats malformed history as absent and persists an ambiguous attempt without claiming receipt', async () => {
+      await withRoot(async (root) => {
+        const store = new FileFleetWakeStateStore('startup-fixture', { XDG_RUNTIME_DIR: root });
+        store.writeStartupAttemptIdentity('{malformed');
+        const uncertain = await start(root, [{ ...known, unverified: true }, known]);
+        expect(startupTextSends(uncertain.calls)).toEqual([startupTextCommand]);
+        expect(uncertain.logs.join(' ')).toContain('startup wake delivery unverified');
+        expect(startupTextSends((await start(root, [known, known])).calls)).toHaveLength(0);
+      });
+    });
+  });
+
   it('startup wake ordinary alarm delivers STOPPED and named event first without changing marks', async () => {
     const id = '2575-startup-event';
     const event: TerminalEnvelopeEvent = {
@@ -3474,8 +3563,9 @@ describe('Issue #2575 process-local startup wake', () => {
     expect(sendsTo(first.calls, 'two').filter((call) => call.includes('--text'))).toHaveLength(0);
     expect(sends(second.calls)).toHaveLength(0);
 
+    const store = new MemoryWakeStore();
     const observed = await boundedStartupWake({
-      frames: [frame, frame],
+      frames: [frame, frame], store,
       listTerminalEnvelopes: () => [event],
     });
     const actual = sends(observed.calls);
@@ -3484,11 +3574,11 @@ describe('Issue #2575 process-local startup wake', () => {
     expect(actual.slice(0, startupAt)).toEqual(sends(first.calls));
     expect(actual.slice(startupAt, startupAt + 1)).toEqual([startupTextCommand]);
     expect(actual.slice(startupAt + 1)).toEqual(sends(second.calls));
-    expect(observed.store.signature).toEqual(baselineStore.signature);
-    expect(observed.store.sentAt).toEqual(baselineStore.sentAt);
-    expect([...observed.store.marks]).toEqual([...baselineStore.marks]);
-    expect([...observed.store.parkedWakeEvents].sort()).toEqual([...baselineStore.parkedWakeEvents].sort());
-    expect([...observed.store.eventStatus.entries()]).toEqual([...baselineStore.eventStatus.entries()]);
+    expect(store.signature).toEqual(baselineStore.signature);
+    expect(store.sentAt).toEqual(baselineStore.sentAt);
+    expect([...store.marks]).toEqual([...baselineStore.marks]);
+    expect([...store.parkedWakeEvents].sort()).toEqual([...baselineStore.parkedWakeEvents].sort());
+    expect([...store.eventStatus.entries()]).toEqual([...baselineStore.eventStatus.entries()]);
   });
 });
 

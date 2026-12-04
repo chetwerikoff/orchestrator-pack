@@ -103,6 +103,9 @@ const PANE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const STICKY_ATTEMPT_PREFIXES = ['terminal-path:', 'gone-issue:', 'park-uncertain:', 'missing-project-key:'] as const;
 
 export interface FleetWakeStateStore extends FleetPollingStore {
+  /** Startup-attempt identity only; not a delivery receipt or ordinary alarm mark. */
+  readStartupAttemptIdentity?(): string | null;
+  writeStartupAttemptIdentity?(identity: string | null): void;
   readLastSentSignature(): string | null;
   /** Distinguishes an absent signature carrier from an unreadable or empty one. */
   lastSentSignatureStatus?(): 'absent' | 'present' | 'unreadable';
@@ -139,6 +142,24 @@ interface ParkedEpoch {
 }
 
 export class FileFleetWakeStateStore extends FileFleetStateStore implements FleetWakeStateStore {
+  private startupAttemptPath(): string {
+    return join(this.root, 'startup-attempt.identity');
+  }
+
+  readStartupAttemptIdentity(): string | null {
+    try { return readFileSync(this.startupAttemptPath(), 'utf8'); }
+    catch { return null; }
+  }
+
+  writeStartupAttemptIdentity(identity: string | null): void {
+    if (identity === null) {
+      rmSync(this.startupAttemptPath(), { force: true });
+      return;
+    }
+    mkdirSync(this.root, { recursive: true });
+    writeFileSync(this.startupAttemptPath(), identity, 'utf8');
+  }
+
   private signaturePath(): string {
     return join(this.root, 'last-sent.signature');
   }
@@ -3953,6 +3974,26 @@ export function fleetWakeConfigFromEnv(
   };
 }
 
+/** Only a positive native observation of the selected incarnation proves continuity. */
+function observeStartupIdentity(selected: FleetTerminal, executor: OrcaExecutor): string | null {
+  if (!selected.incarnationId?.trim()) return null;
+  try {
+    const response = executor(['terminal', 'show', '--terminal', selected.handle, '--json']);
+    if (!response.ok) return null;
+    const envelope = JSON.parse(response.stdout) as {
+      ok?: unknown; _meta?: { runtimeId?: unknown };
+      result?: { terminal?: Record<string, unknown> };
+    };
+    const shown = envelope.ok === true ? envelope.result?.terminal : undefined;
+    const runtimeId = envelope._meta?.runtimeId;
+    if (typeof runtimeId !== 'string' || !runtimeId.trim()
+      || !shown || shown.handle !== selected.handle || shown.incarnationId !== selected.incarnationId
+      || typeof shown.worktreePath !== 'string' || !samePath(shown.worktreePath, selected.worktreePath)
+      || (typeof shown.status === 'string' && shown.status.toLowerCase() === 'exited')) return null;
+    return JSON.stringify([runtimeId, selected.handle, selected.incarnationId, resolve(selected.worktreePath)]);
+  } catch { return null; }
+}
+
 export async function runFleetWakeLoop(
   config: FleetWakeConfig,
   dependencies: Omit<FleetAlarmTickOptions, 'config'> = {},
@@ -3978,18 +4019,39 @@ export async function runFleetWakeLoop(
           const safeStartup = () => coordinatorStillSelected(selected, config, executor)
             && freshSendSafePane(selected, listFleetTerminals(executor),
               { ...dependencies, config }, executor);
+          // Keep the startup history independent of the ordinary tick and its marks.
+          // Observe before the existing fresh selection/screen checks, not instead of them.
+          let startupStore: FleetWakeStateStore | undefined;
+          try { startupStore = dependencies.store ?? new FileFleetWakeStateStore(config.projectId); }
+          catch { log('startup wake history unavailable; continuity unknown'); }
+          const identity = startupStore?.readStartupAttemptIdentity && startupStore.writeStartupAttemptIdentity
+            ? observeStartupIdentity(selected, executor) : null;
           if (!safeStartup()) {
             log('startup wake exact coordinator unsafe before text; queued');
             recordFleetDefect({ ...dependencies, config }, log, 'coordinator_recheck_refused', 'startup_wake');
           } else {
-            // Ambiguous text-send failures still consume the process-local attempt.
+            let sameStartup = false;
+            try {
+              sameStartup = identity !== null && startupStore?.readStartupAttemptIdentity?.() === identity;
+            } catch { /* Unknown history is not continuity. */ }
+            // A matching attempt (even unverified) or an ambiguous new send consumes
+            // this process's pending wake. Never turn the attempt mark into a receipt.
             startupWakePending = false;
-            const receipt = sendCoordinatorReceipt(executor, selected,
-              'fleet-wake started: run your PROMPT §7 start steps; resume every unit with an open Issue/PR and no live pane');
-            if (receipt.status !== 'turn_started') {
-              log('startup wake delivery unverified: ' + selected.handle
-                + '; next: owner reads the exact pane; do not resend');
-              recordFleetDefect({ ...dependencies, config }, log, receipt.reason, 'startup_wake');
+            if (sameStartup) {
+              log('startup wake suppressed: same runtime and coordinator incarnation');
+            } else {
+              try {
+                // Record before the potentially ambiguous native effect. An unknown
+                // observation invalidates any older identity rather than reusing it.
+                startupStore?.writeStartupAttemptIdentity?.(identity);
+              } catch { log('startup wake history write failed; continuity may be unknown on restart'); }
+              const receipt = sendCoordinatorReceipt(executor, selected,
+                'fleet-wake started: run your PROMPT §7 start steps; resume every unit with an open Issue/PR and no live pane');
+              if (receipt.status !== 'turn_started') {
+                log('startup wake delivery unverified: ' + selected.handle
+                  + '; next: owner reads the exact pane; do not resend');
+                recordFleetDefect({ ...dependencies, config }, log, receipt.reason, 'startup_wake');
+              }
             }
           }
         }

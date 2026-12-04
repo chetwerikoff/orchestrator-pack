@@ -4584,11 +4584,16 @@ function packReviewRunnerPidDead(pid: unknown): boolean {
   }
 }
 
-/** A live or not-yet-proven-stale delta owns its source census and delivery.
- * Reconciliation may recover a dead owner, but must not race the active batch. */
+/** A delta owner is stale only after both the existing heartbeat grace and
+ * positive dead-PID evidence. A fresh heartbeat or live runner retains ownership. */
+function finalCapDeltaRunnerStale(run: PackReviewRunRecord): boolean {
+  return Boolean(run.finalCapDelta && isPackReviewRunStale(run)
+    && packReviewRunnerPidDead(run.runnerPid));
+}
+
 function finalCapDeltaHasIncumbentOwner(run: PackReviewRunRecord): boolean {
   return Boolean(run.finalCapDelta && PACK_REVIEW_ACTIVE_STATUSES.has(run.status)
-    && !isPackReviewRunStale(run) && !packReviewRunnerPidDead(run.runnerPid));
+    && !finalCapDeltaRunnerStale(run));
 }
 
 function frozenGptSourceCommentId(slot: PackReviewSourceSlotRecord): number | string {
@@ -4673,6 +4678,36 @@ async function recoverStaleGptSourceComments(options: {
   storeRoot: string;
   repoSlug: string;
 }): Promise<GptSourceRecoveryResult> {
+  // The ordinary stale terminalizer changes slot lifecycle and uses a different
+  // failure reason. Close only the exact dead scoped delta here, without
+  // changing its source facts or granting another invocation. A consumer
+  // listing can project a stale active run as failed, so use the raw record
+  // and recheck the stale predicate under the existing run-store lock.
+  if (options.run.finalCapDelta && options.input.prNumber === options.run.prNumber
+      && options.run.reviewRound?.reviewer === 'gpt') {
+    const storeOptions = { projectId: options.projectId, storeRoot: options.storeRoot };
+    const current = getPackReviewRun(options.run.id, storeOptions);
+    const mayTerminalize = (record: PackReviewRunRecord): boolean =>
+      record.projectId === options.projectId
+      && record.prNumber === options.run.prNumber
+      && record.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase()
+      && record.targetSha === options.run.targetSha
+      && record.reviewCycleId === options.run.reviewCycleId
+      && finalCapDeltaRunnerStale(record)
+      && !hasPersistedPackReviewVerdict(record)
+      // Preserve the existing never-invoked allocation/retry route.
+      && !finalCapDeltaProvesNoInvocation({ ...record, status: 'failed' });
+    if (current && mayTerminalize(current)) {
+      const terminal = updatePackReviewRunIf(current.id, (records) =>
+        records.some((record) => record.id === current.id && mayTerminalize(record)), {
+        status: 'timed_out', latestRunStatus: 'timed_out', failureReason: 'runner_dead',
+        stale: true, exitCode: 1, completedAtUtc: new Date().toISOString(),
+      }, storeOptions);
+      options = { ...options, run: terminal ?? getPackReviewRun(current.id, storeOptions) ?? current };
+    } else if (current) {
+      options = { ...options, run: current };
+    }
+  }
   const initialRound = options.run.reviewRound;
   if (!initialRound || initialRound.reviewer !== 'gpt') {
     return {
@@ -9489,17 +9524,23 @@ export async function reconcileStalePackReviewRuns(
           nextAction: 'Restore the original exact source census and access to the existing pack-review run store; reconcile that original run without resending.',
         }, { projectId, storeRoot, repoSlug }, input.prNumber)!] };
       }
-      if (!recovery.recovered && run.finalCapDelta && run.reviewRound?.reviewer === 'gpt'
-          && recovery.reason !== 'final_cap_delta_terminal_source_missing') {
-        // Keep the original delta census observable. Ordinary stale-round
-        // failure/status/slot-retry paths do not own this non-consuming run.
-        // In particular a moved head does not authorize another batch.
+      if (!recovery.recovered && run.finalCapDelta && run.reviewRound?.reviewer === 'gpt') {
+        // Ordinary stale-round failure/status/slot-retry paths do not own this
+        // non-consuming run. The scoped final-cap settlement below owns order C
+        // after the exact terminal missing-source census; otherwise observe it.
+        const missing = recovery.reason === 'final_cap_delta_terminal_source_missing';
+        const persisted = getPackReviewRun(run.id, { projectId, storeRoot });
         results.push({
-          runId: run.id, terminalized: false, statusReconciled: false,
-          reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+          runId: run.id,
+          terminalized: PACK_REVIEW_ACTIVE_STATUSES.has(run.status)
+            && persisted?.status === 'timed_out' && persisted.failureReason === 'runner_dead',
+          statusReconciled: false,
+          reason: missing ? recovery.reason : 'final_cap_delta_incumbent_observation_required',
+          finalCapProgress: true,
           hydratedSourceCount: recovery.hydratedSourceCount,
           usableSourceCount: recovery.usableSourceCount,
-          nextAction: 'Observe or restore the original delta source census and COMMENT delivery; do not resend or replace the run.',
+          nextAction: missing ? recovery.nextAction
+            : 'Observe or restore the original delta source census and COMMENT delivery; do not resend or replace the run.',
         });
         continue;
       }

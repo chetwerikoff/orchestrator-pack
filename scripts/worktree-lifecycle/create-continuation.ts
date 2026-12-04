@@ -302,7 +302,6 @@ function createInvocation(input: {
       '--base-branch', input.expectedHead,
       '--issue', String(input.issueNumber),
       '--setup', 'skip',
-      '--activate',
       '--json',
     ],
     cwd: input.repositoryRoot,
@@ -736,7 +735,7 @@ export function runCreateContinuation(input: {
         expectedHead,
         terminalTitle: input.terminalTitle,
         terminalCommand: input.terminalCommand,
-        focus: input.focus ?? true,
+        focus: input.focus ?? false,
         attempts: [],
         effects: [],
         operations,
@@ -779,7 +778,7 @@ export function runCreateContinuation(input: {
           expectedHead,
           terminalTitle: input.terminalTitle,
           terminalCommand: input.terminalCommand,
-          focus: input.focus ?? true,
+          focus: input.focus ?? false,
           attempts,
           effects,
           operations,
@@ -845,7 +844,7 @@ export function runCreateContinuation(input: {
         expectedHead,
         terminalTitle: input.terminalTitle,
         terminalCommand: input.terminalCommand,
-        focus: input.focus ?? true,
+        focus: input.focus ?? false,
         attempts,
         effects,
         operations,
@@ -883,7 +882,7 @@ function parseArgs(argv = process.argv.slice(2)): ParsedArgs {
     expectedHead: null,
     terminalTitle: null,
     terminalCommand: null,
-    focus: true,
+    focus: false,
     apply: false,
     json: false,
   };
@@ -891,6 +890,7 @@ function parseArgs(argv = process.argv.slice(2)): ParsedArgs {
     const token = argv[index];
     if (token === '--apply') parsed.apply = true;
     else if (token === '--json') parsed.json = true;
+    else if (token === '--focus') parsed.focus = true;
     else if (token === '--no-focus') parsed.focus = false;
     else if (token === '--repo-root') parsed.repositoryRoot = argv[++index] ?? null;
     else if (token === '--expected-head') parsed.expectedHead = argv[++index] ?? null;
@@ -937,7 +937,7 @@ function main(): void {
       expectedHead: null,
       terminalTitle: null,
       terminalCommand: null,
-      focus: true,
+      focus: false,
       apply: false,
       json: process.argv.includes('--json'),
     };
