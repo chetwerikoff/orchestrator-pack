@@ -8,8 +8,10 @@
     "scripts/pr2-foundation/fleet-escalation-delivery.test.ts",
     "scripts/pr2-foundation/fleet-escalation-delivery.ts",
     "scripts/pr2-foundation/fleet-escalation-proof.ts",
+    "scripts/pr2-foundation/fleet-reconciliation-handoff.test.ts",
     "scripts/pr2-foundation/fleet-reconciliation-handoff.ts",
     "scripts/pr2-foundation/scheduler-assignment-lifecycle.test.ts",
+    "scripts/pr2-foundation/scheduler-process-integration.test.ts",
     "scripts/pr2-foundation/scheduler.ts",
     "scripts/reconcile-worker-assignments.ts"
   ],
@@ -35,5 +37,5 @@
     "scripts/pr2-foundation/scheduler.ts",
     "scripts/reconcile-worker-assignments.ts"
   ],
-  "source_revision": "38b17e46d7a155fea8d1e5169521a9d005b7bce0"
+  "source_revision": "6da5b782eed1b6c646a3520226a914a086eaa75f"
 }
