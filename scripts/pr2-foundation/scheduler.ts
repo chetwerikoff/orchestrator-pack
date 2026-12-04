@@ -71,6 +71,7 @@ import {
   resolveFleetReconciliationHandoffPath,
   type FleetEpisodeCondition,
   type FleetEpisodeSubject,
+  type FleetAssignmentReconciliation,
   type FleetReconciliationHandoff,
   type FleetReconciliationReason,
 } from './fleet-reconciliation-handoff.ts';
@@ -131,6 +132,7 @@ interface SchedulerEscalationSelection {
   readonly reason: FleetReconciliationReason;
   readonly assignment?: WorkerAssignment;
   readonly admission?: FleetEscalationAdmission;
+  readonly reconciliations?: readonly FleetAssignmentReconciliation[];
 }
 type SchedulerEpisodeRouter = (observation: SchedulerEscalationObservation) => SchedulerEscalationSelection | undefined;
 
@@ -167,6 +169,7 @@ export interface SchedulerBoundary {
     unitRef?: string;
     assignment?: WorkerAssignment;
     projectWide?: boolean;
+    reconciliations?: readonly FleetAssignmentReconciliation[];
   }) => { ok: boolean; reason?: string; record?: FleetReconciliationHandoff };
 }
 
@@ -422,7 +425,7 @@ export function productionSchedulerBoundary(input: {
   };
 }
 
-function reconciliationReason(boundary: SchedulerBoundary, outcome: string): FleetReconciliationReason | null {
+function reconciliationReason(boundary: Pick<SchedulerBoundary, 'unresolvedReason'>, outcome: string): FleetReconciliationReason | null {
   if (outcome === 'target_unresolved') return boundary.unresolvedReason ?? 'target_unresolved';
   if (outcome === 'target_stale' || outcome === 'revalidation_failed') return 'target_stale';
   if (outcome === 'dispatch_unknown') return 'dispatch_unknown';
@@ -461,7 +464,9 @@ function publishRequiredHandoff(
     tickSequence: observer.tickSequence,
     ...(unitRef ? { unitRef } : {}),
     ...(selected?.assignment ? { assignment: selected.assignment } : {}),
-    ...(selected && !selected.assignment ? { projectWide: true } : {}),
+    ...((selected && !selected.assignment) || ['observer_untrusted', 'runtime_unavailable', 'assignment_untrusted'].includes(reason)
+      ? { projectWide: true } : {}),
+    ...(selected?.reconciliations ? { reconciliations: selected.reconciliations } : {}),
   });
   if (!result.ok) throw new Error(`scheduler_reconciliation_handoff_failed:${result.reason ?? reason}`);
   return { required: true, ...(result.record ? { record: result.record } : {}),
@@ -503,6 +508,7 @@ function publishObserverFailureHandoff(
     schedulerGeneration,
     tickSequence,
     ...(selected?.assignment ? { assignment: selected.assignment } : { projectWide: true }),
+    ...(selected?.reconciliations ? { reconciliations: selected.reconciliations } : {}),
   });
   if (!published.ok) throw new Error(`scheduler_reconciliation_handoff_failed:${published.reason ?? 'observer_untrusted'}`);
   return {
@@ -803,6 +809,7 @@ export function createSchedulerEpisodeRouter(input: {
   readonly startupReason?: FleetReconciliationReason;
   readonly bindings: readonly FleetAssignmentBinding[];
   readonly readCurrent: () => readonly WorkerAssignmentRecord[] | null;
+  readonly currentStoreExists?: () => boolean;
   readonly protectionOwner: (assignment: WorkerAssignment) => (() => boolean) | undefined;
   readonly defectLog?: string;
   readonly diagnostic: (message: string) => void;
@@ -836,7 +843,9 @@ export function createSchedulerEpisodeRouter(input: {
       if (assignment && action && stillCurrent) candidates.set(key, { assignment, stillCurrent });
     };
     const healthyObserver = observer?.status === 'complete' && observer.snapshotCommitted === true;
-    const healthyNudge = healthyObserver && fleetNudge?.status === 'complete';
+    const matchingNudge = healthyObserver && fleetNudge !== undefined
+      && fleetNudge.schedulerGeneration === observer.schedulerGeneration && fleetNudge.tickSequence === observer.tickSequence;
+    const healthyNudge = matchingNudge && fleetNudge.status === 'complete';
     const startupReason = input.startupReason ?? (!trustedRows || input.sweep?.status === 'assignment_untrusted'
       ? 'assignment_untrusted' : undefined);
     if (startupReason) add(startupReason, startupReason);
@@ -869,7 +878,7 @@ export function createSchedulerEpisodeRouter(input: {
         // A plain reconciliation is not evidence of a fault: dead/terminal mail
         // settlement below the existing bound remains entirely supervisor-owned.
       }
-      if (healthyObserver && fleetNudge) {
+      if (matchingNudge && fleetNudge) {
         for (const outcome of fleetNudge.outcomes) {
           const binding = input.bindings.find((row) => row.unitRef === outcome.unitRef);
           const assignment = binding && input.sweep?.status === 'ok'
@@ -881,7 +890,7 @@ export function createSchedulerEpisodeRouter(input: {
             add('dispatch_unknown', 'dispatch_unknown', currentAssignment, 'dispatch_unknown',
               () => exactCurrent(currentAssignment));
           } else {
-            const reason = reconciliationReason({ unresolvedReason: 'target_unresolved' } as SchedulerBoundary, outcome.outcome);
+            const reason = reconciliationReason({ unresolvedReason: 'target_unresolved' }, outcome.outcome);
             if (!reason || reason === 'remote_not_applicable') continue;
             if (reason === 'observer_untrusted') add(reason, reason);
             else if (assignment && !currentAssignment) continue; // observed replacement/retirement, not a fault
@@ -889,7 +898,7 @@ export function createSchedulerEpisodeRouter(input: {
           }
         }
         if (fleetNudge.status === 'failed' && !fleetNudge.outcomes.some((row) =>
-          reconciliationReason({} as SchedulerBoundary, row.outcome) !== null)) {
+          reconciliationReason({}, row.outcome) !== null)) {
           const reason = fleetNudge.result === 'observer-untrusted' ? 'observer_untrusted' : 'effect_untrusted';
           add(reason, reason);
         }
@@ -897,7 +906,7 @@ export function createSchedulerEpisodeRouter(input: {
     }
     const cleared = (condition: FleetEpisodeCondition): boolean => {
       if (condition.subject) {
-        if (!trustedRows) return false;
+        if (!trustedRows || input.currentStoreExists?.() === false) return false;
         const row = trustedRows.find((candidate) => matchesEpisodeSubject(candidate, condition.subject!));
         if (!row) return true; // complete trusted current assignment store proves retirement/replacement
         if (condition.action === 'dispatch_unknown' || condition.reason === 'dispatch_unknown') return false;
@@ -911,26 +920,52 @@ export function createSchedulerEpisodeRouter(input: {
         return !startupReason && input.sweep?.status === 'ok' && Boolean(trustedRows)
           && !conditions.some((row) => row.reason === condition.reason);
       }
+      if (condition.reason === 'dispatch_unknown') return false;
       return Boolean(healthyNudge && !startupReason && !conditions.some((row) => row.reason === condition.reason));
+    };
+    // A one-shot actuator may not report the unknown outcome again. An unsent
+    // independent condition remains eligible only if its exact assignment is
+    // still bound in this fresh trusted sweep.
+    const retainAction = (condition: FleetEpisodeCondition): boolean => {
+      if (startupReason || !healthyObserver || condition.action !== 'dispatch_unknown' || !condition.subject
+        || !trustedRows || input.sweep?.status !== 'ok') return false;
+      const found = input.sweep.bindings.find(({ assignment }) => matchesEpisodeSubject(assignment, condition.subject!));
+      if (!found || !exactCurrent(found.assignment)) return false;
+      const key = fleetEpisodeKey(condition);
+      candidates.set(key, { assignment: found.assignment, stillCurrent: () => exactCurrent(found.assignment) });
+      diagnostics.set(key, found.assignment);
+      conditions.push(condition);
+      return true;
     };
     let memory: ReturnType<typeof observeFleetEpisodes> = null;
     try {
       memory = observeFleetEpisodes({ handoffFile: input.handoffFile, projectId: input.projectId,
-        repository: input.repository, conditions, cleared, defectLog: input.defectLog, diagnostic: input.diagnostic });
+        repository: input.repository, conditions, cleared, retainAction, defectLog: input.defectLog, diagnostic: input.diagnostic });
     } catch {
       input.diagnostic('fleet escalation episode processing failed; notification withheld');
+    }
+    const reconciliations: FleetAssignmentReconciliation[] = rows.map(({ assignment, reason }) => ({
+      assignmentId: assignment.assignmentId, assignmentGeneration: assignment.generation,
+      issueNumber: assignment.issueNumber, taskId: assignment.taskId, reason,
+    }));
+    for (const condition of conditions) {
+      const assignment = diagnostics.get(fleetEpisodeKey(condition));
+      if (!assignment || reconciliations.some((row) => row.assignmentId === assignment.assignmentId
+        && row.assignmentGeneration === assignment.generation && row.reason === condition.reason)) continue;
+      reconciliations.push({ assignmentId: assignment.assignmentId, assignmentGeneration: assignment.generation,
+        issueNumber: assignment.issueNumber, taskId: assignment.taskId, reason: condition.reason });
     }
     for (const episode of memory?.eligible ?? []) {
       const candidate = candidates.get(fleetEpisodeKey(episode));
       if (!episode.action || !episode.subject || !candidate || !candidate.stillCurrent()) continue;
       if (!memory!.reserve(episode.number)) break;
-      return { reason: episode.reason, assignment: candidate.assignment, admission: {
+      return { reason: episode.reason, assignment: candidate.assignment, reconciliations, admission: {
         action: episode.action, subject: episode.subject, number: episode.number, stillCurrent: candidate.stillCurrent,
       } };
     }
     const first = conditions[0];
-    if (first) return { reason: first.reason, assignment: diagnostics.get(fleetEpisodeKey(first)) };
-    if (rows.length > 0) return { reason: rows[0]!.reason, assignment: rows[0]!.assignment };
+    if (first) return { reason: first.reason, assignment: diagnostics.get(fleetEpisodeKey(first)), reconciliations };
+    if (rows.length > 0) return { reason: rows[0]!.reason, assignment: rows[0]!.assignment, reconciliations };
     return undefined;
   };
 }
@@ -1065,7 +1100,7 @@ export async function loadProductionBoundary(): Promise<{ boundary: SchedulerBou
   // Keep the primary binding for existing escalation consumers; the durable
   // handoff also carries every reconciliation, rather than hiding later rows.
   assignmentReconciliation ??= assignmentReconciliations.at(0);
-  const publishHandoff: NonNullable<SchedulerBoundary['publishHandoff']> = ({ reason, schedulerGeneration, tickSequence, unitRef, assignment, projectWide }) => {
+  const publishHandoff: NonNullable<SchedulerBoundary['publishHandoff']> = ({ reason, schedulerGeneration, tickSequence, unitRef, assignment, projectWide, reconciliations }) => {
     if (!repository) return { ok: false, reason: 'repository_identity_unresolved' };
     const binding = unitRef ? fleetBindings.find((candidate) => candidate.unitRef === unitRef) : undefined;
     const reconciliationAssignment = assignment ?? (!projectWide && !binding && assignmentReconciliation?.reason === reason
@@ -1098,7 +1133,7 @@ export async function loadProductionBoundary(): Promise<{ boundary: SchedulerBou
       reason,
       ...assignmentMetadata,
       episodePolicy: 1,
-      reconciliations: assignmentReconciliations.map(({ assignment, reason: reconciliationReason }) => ({
+      reconciliations: reconciliations ?? assignmentReconciliations.map(({ assignment, reason: reconciliationReason }) => ({
         assignmentId: assignment.assignmentId,
         assignmentGeneration: assignment.generation,
         issueNumber: assignment.issueNumber,
@@ -1116,6 +1151,7 @@ export async function loadProductionBoundary(): Promise<{ boundary: SchedulerBou
     // A missing store is not affirmative clearance of a previously recorded row.
     readCurrent: () => existsSync(assignmentStorePath) ? listCurrentWorkerAssignmentRecords(assignmentStorePath)
       : storedAssignments?.length === 0 ? [] : null,
+    currentStoreExists: () => existsSync(assignmentStorePath),
     protectionOwner: (assignment) => protectedRetirementOwner({
       file: assignmentStorePath, projectId, repository, assignment, env,
     }),
