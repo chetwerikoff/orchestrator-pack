@@ -2256,38 +2256,6 @@ function gptTerminalResolution(
   } };
 }
 
-function safeParkExcerpt(observation: string): string {
-  // Only project known producer *shapes*, never free-form terminal instructions,
-  // paths, environment values or credential-looking arbitrary identifiers.
-  const normalized = observation
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/gu, ' ')
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, ' ')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, ' ')
-    .trim();
-  const prefix = /^PARKED\s+(?:on\s+|:\s*)/iu.exec(normalized);
-  if (!prefix) return 'park-like outcome [redacted]';
-  const source = normalized.slice(prefix[0].length);
-  let label = 'unsupported producer';
-  let consumed = 0;
-  let match: RegExpExecArray | null;
-  if ((match = /^exact-head CI run ([1-9]\d{0,15})\s*\/\s*job ([1-9]\d{0,15})(?=$|[;,\s])/iu.exec(source))) {
-    label = 'exact-head CI run ' + match[1] + ' / job ' + match[2];
-    consumed = match[0].length;
-  } else if ((match = /^PR #([1-9]\d{0,10})(?=$|[;,\s])/iu.exec(source))) {
-    label = 'PR #' + match[1];
-    consumed = match[0].length;
-  } else if ((match = /^process pid ([1-9]\d{0,10})(?=$|[;,\s])/iu.exec(source))) {
-    label = 'process pid ' + match[1];
-    consumed = match[0].length;
-  } else if ((match = /^(?:GPT turns?|CI|pack-review|review|merge|terminal|time|unknown)\b/iu.exec(source))) {
-    label = match[0].toLowerCase();
-    consumed = match[0].length;
-  }
-  // The marker reports omitted text; no byte from the unknown tail is forwarded.
-  return ('PARKED on ' + label + (source.slice(consumed).trim() ? ' [redacted]' : '')).slice(0, 256);
-}
-
-// Fixed diagnostic vocabulary of park grammar; nothing else from a pane reaches the log.
 const LOG_PARK_VOCABULARY = new Set(['parked', 'on', 'ci', 'pr', 'pack-review', 'review', 'head', 'merge', 'merged',
   'into', 'main', 'gpt', 'turn', 'turns', 'time', 'process', 'pid', 'startticks', 'terminal', 'incarnation', 'unit',
   'smoke', 'run', 'resume', 'step', 'agent', 'orchestrator', 'answer', 'operator', 'gate', 'for', 'and', 'the', 'then']);
@@ -2302,14 +2270,6 @@ function logParkText(text: string): string {
     .split(/\s+/u).filter(Boolean)
     .map((token) => LOG_PARK_VOCABULARY.has(token.toLowerCase()) || /^#[1-9]\d{0,9}$/u.test(token) ? token : '[redacted]')
     .join(' ').slice(0, 160);
-}
-
-/** Why the selected project file did not yield a coordinator, when that file is the cause. */
-function coordinatorRefusalReason(config: FleetWakeConfig): string | undefined {
-  if (!config.coordinatorPinFile) return undefined;
-  const selection = readSelectedProjectFile(config.coordinatorPinFile);
-  if (!selection.ok) return selection.reason;
-  return selection.handle ? undefined : 'selected project file has no ORCH_HANDLE';
 }
 
 type MissingProjectKey = 'OPK_RUN_ID' | 'ORCH_HANDLE';
@@ -2439,23 +2399,15 @@ function adviseMissingProjectKey(
   catch { log('architect configuration advisory delivered but final mark unverified'); }
 }
 
-async function alarmParkUncertainty(
+function logParkUncertainty(
   reason: string,
   pane: FleetPaneObservation,
   excerpt: string,
   epoch: ParkedEpoch | undefined,
-  options: FleetAlarmTickOptions,
   store: FleetWakeStateStore,
-  executor: OrcaExecutor,
-  sleepMs: (ms: number) => void | Promise<void>,
   log: (message: string) => void,
-  counts: PaneWakeCounts | undefined,
-  stillParkedOwner: () => boolean,
   episodeIdentity?: string,
-): Promise<void> {
-  let coordinator: FleetTerminal | undefined;
-  try { coordinator = resolveCoordinatorPane(listFleetTerminals(executor), options.config, executor); }
-  catch { /* Unknown coordinator is non-delivery. */ }
+): void {
   const legacyDigest = createHash('sha256').update(JSON.stringify([
     pane.handle, pane.incarnationId, pane.wait, epoch?.started ?? epoch?.since,
     reason, excerpt,
@@ -2472,19 +2424,15 @@ async function alarmParkUncertainty(
   if (store.hasParkedWakeEventPrefix?.(key + ':')
     || store.hasParkedWakeEventPrefix?.('park-uncertain:' + pane.handle + ':' + legacyDigest + ':')) return;
   if (store.hasParkedWakeEvent(key)) return;
-  if (!coordinator || coordinator.status?.toLowerCase() === 'exited') {
-    const refusal = coordinator ? undefined : coordinatorRefusalReason(options.config);
-    log('coordinator uncertainty alarm not delivered: no exact coordinator for ' + pane.handle + ' reason=' + reason
-      + (refusal ? ' coordinator-refusal=' + JSON.stringify(refusal) : '')
-      + (reason === 'unknown parked producer' ? ' park-text=' + JSON.stringify(logParkText(pane.wait ?? excerpt)) : ''));
-    recordFleetDefect(options, log, coordinatorDefectReason(options.config), 'park_uncertainty');
-    return;
-  }
-  const message = 'UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + pane.handle
-    + ' ' + reason + ' — ' + safeParkExcerpt(excerpt);
-  await sendMarkedUnitMessage(store, key, coordinator, 'coordinator', message, executor, sleepMs, log, counts,
-    () => stillParkedOwner() && coordinatorStillSelected(coordinator!, options.config, executor)
-      && freshSendSafePane(coordinator!, listFleetTerminals(executor), options, executor));
+  // A sticky non-confirmed mark preserves historical dedup without claiming a send.
+  // The observation has no coordinator authority and cannot create a delivery defect.
+  try { store.markParkedWakeEvent(key, 'attempted_unverified'); }
+  catch { log('park uncertainty observation mark could not be recorded'); }
+  const safeReason = reason.replace(/^review run \S+ /u, 'review run [redacted] ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/gu, ' ').slice(0, 400);
+  const safeHandle = /^[a-zA-Z0-9_-]{1,80}$/u.test(pane.handle) ? pane.handle : '[redacted]';
+  log('UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + safeHandle
+    + ' reason=' + safeReason + ' park-text=' + JSON.stringify(logParkText(pane.wait ?? excerpt)));
 }
 
 interface PaneWakeCounts {
@@ -2702,11 +2650,10 @@ async function wakeNamedParkedProducers(
       }
     }
     if (decision.kind === 'unverified') {
-      await alarmParkUncertainty(decision.reason, pane, pane.wait, epoch, options, store,
-        executor, sleepMs, log, counts, stillParkedOwner, episodeIdentity);
+      logParkUncertainty(decision.reason, pane, pane.wait, epoch, store, log, episodeIdentity);
     }
     if (decision.kind === 'unverified' && decision.advisory) {
-      // The coordinator alarm above is independent; a missing coordinator never silences the manager's own wake.
+      // The observation above is log-only; the manager's independent wake remains unchanged.
       const advisoryKey = 'event:' + pane.handle + ':' + decision.advisory.eventId;
       if (!store.hasParkedWakeEvent(advisoryKey)) {
         const advisorySelected = (): boolean => {
@@ -2725,8 +2672,7 @@ async function wakeNamedParkedProducers(
       // Coordinator-answer has an independent, already-marked coordinator route.
       if (!/^PARKED on orchestrator answer:\s*\S/iu.test(pane.wait)
         && pane.ownParkObservation && !bareShellHandles.has(pane.handle)) {
-        await alarmParkUncertainty('unknown parked producer', pane, pane.ownParkObservation, epoch,
-          options, store, executor, sleepMs, log, counts, stillParkedOwner);
+        logParkUncertainty('unknown parked producer', pane, pane.ownParkObservation, epoch, store, log);
       }
       // Unknown grammar still gets the incumbent 30-minute reminder.
     }
