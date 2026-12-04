@@ -520,6 +520,13 @@ describe('Issue #2106 bounded scheduler assignment lifecycle reconciliation', ()
       expect(result.status).toBe('ok');
       expect(result.counts.terminalMailUnsettled).toBe(1);
       expect(result.counts.protected).toBe(tick >= 3 ? 1 : 0);
+      const reconciliation = result.reconciliations.find((row) =>
+        row.assignment.assignmentId === published.assignment.assignmentId);
+      expect(reconciliation).toBeDefined();
+      if (tick < 3) expect(reconciliation?.retirementFailure).toBeUndefined();
+      else expect(reconciliation?.retirementFailure).toEqual({
+        result: { ok: false, reason: 'assignment_protected' }, terminalMailSettled: false,
+      });
     }
 
     expect(sends).toBe(3);
@@ -752,6 +759,38 @@ describe('Issue #2106 bounded scheduler assignment lifecycle reconciliation', ()
     expect(consumed).toEqual({ status: 'retained_unresolved' });
     expect(sends).toBe(0);
     expect(currentWorkerAssignmentByDeliverable(store, published.assignment.taskId, published.assignment.bindingKey)).toEqual(published.assignment);
+  });
+
+  it('retains the typed failure on the first settled-mail direct retirement without advancing progress', async () => {
+    const { store, ledger } = fixture();
+    const published = await publishCurrentWorkerAssignment({
+      file: store, repository: REPOSITORY, issueNumber: 860, taskId: 'fixture-protected-gone',
+      kind: 'local', provider: 'orca', bindingKey: 'dispatch-gone-gate', role: 'worker',
+    });
+    if (!published.ok) throw new Error(published.reason);
+    const current = JSON.parse(readFileSync(store, 'utf8')) as WorkerAssignmentStore;
+    writeFileSync(store, JSON.stringify({
+      ...current,
+      operatorPrimary: {
+        route: 'operator-primary',
+        taskId: published.assignment.taskId,
+        bindingKey: published.assignment.bindingKey,
+        assignmentId: published.assignment.assignmentId,
+        assignmentGeneration: published.assignment.generation,
+      },
+    }));
+    writeFileSync(ledger, JSON.stringify({ notified: { [published.assignment.bindingKey]: 'sent:fixture' } }));
+    const result = await reconcileWorkerAssignments({
+      file: store, repository: REPOSITORY, adapter: new LifecycleAdapter(),
+      terminalMailDeps: { ledgerPath: ledger, deliverMessage: null },
+    });
+    expect(result.counts).toMatchObject({ gone: 1, protected: 1, retired: 0, mailTurns: 0 });
+    expect(result.reconciliations).toEqual([expect.objectContaining({
+      assignment: published.assignment, reason: 'target_unresolved',
+      retirementFailure: { result: { ok: false, reason: 'assignment_protected' }, terminalMailSettled: true },
+    })]);
+    expect(currentWorkerAssignmentByDeliverable(store, published.assignment.taskId, published.assignment.bindingKey))
+      .not.toHaveProperty('deadObservationTicks');
   });
 
   it('retains exact gone without terminal-mail proof and retires it after the ledger proves settlement', async () => {
