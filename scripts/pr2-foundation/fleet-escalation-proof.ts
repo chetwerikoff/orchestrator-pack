@@ -1,5 +1,5 @@
 import '../toolchain/native-entrypoint-preflight.ts';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcessSync } from '../kernel/subprocess.ts';
@@ -8,7 +8,8 @@ import {
   FileEpochAuthority,
   buildEpochCommitCore,
 } from '../lib/cutover/activation-epoch-authority.ts';
-import { publishCurrentWorkerAssignment } from '../lib/worker-assignment-store.ts';
+import { listCurrentWorkerAssignmentRecords, publishCurrentWorkerAssignment, readOperatorPrimaryBinding, sameWorkerAssignmentIdentity, type WorkerAssignmentStore } from '../lib/worker-assignment-store.ts';
+import { reconcileWorkerAssignments } from '../reconcile-worker-assignments.ts';
 import { fleetEnvFile } from '../orca-runtime/orchestrator-attach.ts';
 import type {
   RuntimeAdapter,
@@ -23,6 +24,7 @@ import {
   type FleetEscalationInvocationResultV1,
 } from './fleet-escalation-delivery.ts';
 import {
+  createSchedulerEpisodeRouter,
   runSchedulerTick,
   schedulerActivationLineage,
   type SchedulerBoundary,
@@ -148,11 +150,18 @@ export async function runFleetEscalationProof(): Promise<FleetEscalationProofV1>
       kind: 'local',
       provider: 'orca',
       bindingKey: 'proof-dispatch',
-      role: 'orchestrator',
+      role: 'worker',
       now: () => new Date('2026-08-24T00:00:00.000Z'),
     });
     if (!assignment.ok) throw new Error(`proof_assignment_failed:${assignment.reason}`);
-    // The operator-selected Run and current pin: the only recipient authority; no assignment row.
+    // Synthetic protected worker subject; the recipient still comes exclusively from the selected Run/pin.
+    const store = JSON.parse(readFileSync(assignmentStorePath, 'utf8')) as WorkerAssignmentStore;
+    writeFileSync(assignmentStorePath, JSON.stringify({ ...store, operatorPrimary: {
+      route: 'operator-primary', taskId: assignment.assignment.taskId, bindingKey: assignment.assignment.bindingKey,
+      assignmentId: assignment.assignment.assignmentId, assignmentGeneration: assignment.assignment.generation,
+    } }));
+    const ledgerPath = path.join(root, 'terminal-mail-ledger.json');
+    writeFileSync(ledgerPath, JSON.stringify({ notified: { [assignment.assignment.bindingKey]: 'sent:proof-fixture' } }));
     const proofRun = 'run_proof_1260';
     const selectedProjectFile = fleetEnvFile(process.env, projectId);
     mkdirSync(path.dirname(selectedProjectFile), { recursive: true });
@@ -196,7 +205,21 @@ export async function runFleetEscalationProof(): Promise<FleetEscalationProofV1>
 
     const schedulerGeneration = 'scheduler-generation-proof';
     const handoffPath = path.join(root, 'fleet-reconciliation-handoff.json');
+    const sweep = await reconcileWorkerAssignments({ file: assignmentStorePath, repository,
+      adapter: Object.assign(adapter, { observeAssignmentLifecycle: () => ({ status: 'ok' as const,
+        value: { kind: 'gone' as const, evidence: 'producer_exact_absence' as const } }) }),
+      terminalMailDeps: { ledgerPath, deliverMessage: null },
+    });
+    const routeEscalation = createSchedulerEpisodeRouter({ projectId, repository, handoffFile: handoffPath,
+      sweep, bindings: [], readCurrent: () => listCurrentWorkerAssignmentRecords(assignmentStorePath),
+      // Offline owner witness for the proof; production obtains this from native dispatch-show.
+      protectionOwner: (subject) => () => {
+        const pointer = readOperatorPrimaryBinding(assignmentStorePath, { projectId, repository });
+        return pointer.ok && pointer.status === 'binding_current' && sameWorkerAssignmentIdentity(pointer.assignment, subject);
+      }, diagnostic: () => {},
+    });
     const boundary: SchedulerBoundary = {
+      routeEscalation,
       projectId,
       repository,
       activationLineage,
@@ -262,6 +285,7 @@ export async function runFleetEscalationProof(): Promise<FleetEscalationProofV1>
           taskId: assignment.assignment.taskId,
           assignmentId: assignment.assignment.assignmentId,
           assignmentGeneration: assignment.assignment.generation,
+          episodePolicy: 1,
           now: () => new Date('2026-08-24T00:00:01.000Z'),
         });
         return published.ok
