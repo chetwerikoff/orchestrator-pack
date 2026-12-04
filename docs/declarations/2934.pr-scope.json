@@ -2,7 +2,6 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2934,
   "declared_paths": [
-    "docs/declarations/2934.pr-scope.json",
     "scripts/pack-review-runner.test.ts",
     "scripts/pack-review-runner.ts"
   ],
@@ -14,9 +13,8 @@
     "vendor/"
   ],
   "allowed_roots": [
-    "docs/declarations/",
     "scripts/pack-review-runner.test.ts",
     "scripts/pack-review-runner.ts"
   ],
-  "source_revision": "8bae1ede27cfeab857c2a10cfe17de5e162be3bf"
+  "source_revision": "eda45d05b35f45d5d2a484d318ec16c73c502c23"
 }
