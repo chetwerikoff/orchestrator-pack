@@ -1,0 +1,39 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2928,
+  "declared_paths": [
+    "scripts/fleet/fleet-wake.test.ts",
+    "scripts/fleet/fleet-wake.ts",
+    "scripts/lib/worker-assignment-runtime.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.test.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.ts",
+    "scripts/pr2-foundation/fleet-escalation-proof.ts",
+    "scripts/pr2-foundation/fleet-reconciliation-handoff.ts",
+    "scripts/pr2-foundation/scheduler-assignment-lifecycle.test.ts",
+    "scripts/pr2-foundation/scheduler.ts",
+    "scripts/reconcile-worker-assignments.ts"
+  ],
+  "denylist": [
+    "credentials/",
+    "packages/core/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    "scripts/cursor-unsent-composer-submit.test.ts",
+    "scripts/fleet/fleet-wake.test.ts",
+    "scripts/fleet/fleet-wake.ts",
+    "scripts/lib/worker-assignment-runtime.test.ts",
+    "scripts/lib/worker-assignment-runtime.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.test.ts",
+    "scripts/pr2-foundation/fleet-escalation-delivery.ts",
+    "scripts/pr2-foundation/fleet-escalation-proof.ts",
+    "scripts/pr2-foundation/fleet-reconciliation-handoff.test.ts",
+    "scripts/pr2-foundation/fleet-reconciliation-handoff.ts",
+    "scripts/pr2-foundation/scheduler-assignment-lifecycle.test.ts",
+    "scripts/pr2-foundation/scheduler-process-integration.test.ts",
+    "scripts/pr2-foundation/scheduler.ts",
+    "scripts/reconcile-worker-assignments.ts"
+  ],
+  "source_revision": "38b17e46d7a155fea8d1e5169521a9d005b7bce0"
+}
