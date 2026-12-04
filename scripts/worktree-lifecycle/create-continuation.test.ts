@@ -237,6 +237,28 @@ describe('bounded worktree creation and worker spawn', () => {
     expect(value.terminalCreates).toEqual([join(value.root, 'worktrees', PRIMARY)]);
   });
 
+  it('does not ask Orca to switch the operator view to the new worktree or terminal', () => {
+    const value = fixture();
+    const orcaArgs: string[][] = [];
+    const runner = value.runner;
+    value.runner = (invocation) => {
+      if (invocation.command === 'orca-fixture') orcaArgs.push([...invocation.args]);
+      return runner(invocation);
+    };
+    value.createHandlers.push((name) => {
+      value.addDual(name);
+      return processResult({ stdout: JSON.stringify({ ok: true }) });
+    });
+
+    expect(execute(value).outcome).toBe('worker_spawned');
+    const creates = orcaArgs.filter((args) => args[1] === 'create');
+    expect(creates.map((args) => args.slice(0, 2).join(' '))).toEqual(['worktree create', 'terminal create']);
+    for (const args of creates) {
+      expect(args).not.toContain('--activate');
+      expect(args).not.toContain('--focus');
+    }
+  });
+
   it('ignores same-Issue active agents in a foreign Orca repository', () => {
     const value = fixture();
     const foreignPath = join(value.root, 'foreign-repo', PRIMARY);

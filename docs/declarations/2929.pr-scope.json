@@ -1,0 +1,41 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2929,
+  "declared_paths": [
+    "scripts/pr2-foundation/supervised-task-launch-assistant.test.ts",
+    "scripts/pr2-foundation/supervised-task-launch-assistant.ts",
+    "scripts/worktree-lifecycle/create-continuation.test.ts",
+    "scripts/worktree-lifecycle/create-continuation.ts"
+  ],
+  "denylist": [
+    "credentials/",
+    "packages/core/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    ".claude/skills/",
+    ".cursor/rules/",
+    ".cursor/skills/",
+    ".github/workflows/",
+    ".gitignore",
+    ".mise.toml",
+    "agent-orchestrator.yaml.example",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "docs/",
+    "docs/declarations/",
+    "package-lock.json",
+    "package.json",
+    "plugins/",
+    "prompts/",
+    "README.md",
+    "scripts/",
+    "tests/external-output-references/",
+    "tests/fixtures/pack-gpt-browser-turn-harness.mjs",
+    "tests/issue854-worker-status-binding-cache.mjs",
+    "tests/README.md",
+    "tests/worker-status-store-live-rca.ts"
+  ],
+  "source_revision": "1da06c44f373686529290c1f30afb470df2cb55a"
+}
