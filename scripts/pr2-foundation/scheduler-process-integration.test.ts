@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProcess } from '../kernel/subprocess.ts';
 import {
   publishCurrentWorkerAssignment,
+  currentWorkerAssignmentByDeliverable,
   resolveWorkerAssignmentStorePath,
 } from '../lib/worker-assignment-store.ts';
 import { ensureProjectStateBinding } from '../lib/project-state-binding.ts';
@@ -131,6 +132,15 @@ switch (operation) {
   case 'orchestration worker-show': {
     state.resolveCalls = Number(state.resolveCalls ?? 0) + 1;
     const dispatch = get('--dispatch');
+    if (state.exactGoneDispatch === dispatch) {
+      out({ ok: true, result: {
+        dispatch: { id: dispatch, status: 'failed' },
+        worker: { state: 'abandoned', stage: 'terminal_missing' },
+        observation: { exactWorker: false, status: 'missing' },
+        terminalResource: { releaseState: 'not_requested' },
+      } });
+      break;
+    }
     const dropAt = Number(state.dropResolutionAtCall ?? 0);
     const resolutionAllowed = dropAt <= 0 || state.resolveCalls < dropAt;
     const matches = resolutionAllowed
@@ -342,6 +352,7 @@ interface FixtureState {
   sendCalls?: number;
   resolveCalls?: number;
   dropResolutionAtCall?: number;
+  exactGoneDispatch?: string;
   corruptJournalAfterSend?: boolean;
 }
 function fixture(file: string): FixtureState {
@@ -955,5 +966,99 @@ describe('scheduler bounded-child production composition', () => {
     await vi.advanceTimersByTimeAsync(1);
     await failure;
     expect(handoffs).toEqual([{ reason: 'observer_untrusted', schedulerGeneration: `sg-${expectedReason}`, tickSequence: 1 }]);
+  });
+});
+
+
+describe('Issue #2928 production scheduler episode persistence', () => {
+  it('retires an affirmatively gone numbered worker at the third reconstructed production boundary without a send', async () => {
+    const root = makeRoot();
+    const fixturePath = path.join(root, 'fixture.json');
+    const epochPath = path.join(root, 'epoch.json');
+    const configPath = path.join(root, 'fleet-config.json');
+    const defectLog = path.join(root, 'defects.log');
+    const dispatch = 'fixture-dispatch-860';
+    writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, livelockTicks: 1 }));
+    writeFileSync(fixturePath, JSON.stringify({ workers: [], exactGoneDispatch: dispatch, dispatches: [], sendCalls: 0 }));
+    writeFileSync(defectLog, '');
+    writeEpoch(epochPath, 'epoch-2928-gone', 'nonce-2928-gone');
+    const env = { ...processEnv(root, fixturePath, epochPath, configPath, 'epoch-2928-gone', 'nonce-2928-gone'),
+      HOME: root, FLEET_DEFECT_LOG: defectLog };
+    const store = resolveWorkerAssignmentStorePath('orchestrator-pack', env);
+    const published = await publishCurrentWorkerAssignment({
+      file: store, repository: 'chetwerikoff/orchestrator-pack', issueNumber: 860,
+      taskId: 'fixture-task-860', kind: 'local', provider: 'orca', bindingKey: dispatch, role: 'worker',
+    });
+    if (!published.ok) throw new Error(published.reason);
+    for (let n = 1; n <= 3; n += 1) {
+      const result = schedulerResult(await runTick(env));
+      expect(result.assignmentLifecycleSweep).toMatchObject({ counts: { gone: 1, retired: n === 3 ? 1 : 0 } });
+      const current = currentWorkerAssignmentByDeliverable(store, published.assignment.taskId, dispatch);
+      if (n < 3) {
+        expect(current).toMatchObject({ assignmentId: published.assignment.assignmentId,
+          generation: published.assignment.generation, deadObservationTicks: n });
+        expect(result.fleetEscalation).toMatchObject({ reason: 'target_unresolved', attemptCount: 0, publication: 'not_attempted' });
+      } else expect(current).toBeNull();
+      expect(fixture(fixturePath).sendCalls).toBe(0);
+      expect(fixture(fixturePath).dispatches).toEqual([]);
+      expect(readFileSync(defectLog, 'utf8')).toBe('');
+    }
+  });
+
+  it('keeps observer timeout a failed tick and records only the third consecutive fresh failure in the existing log', async () => {
+    const root = makeRoot();
+    const fixturePath = path.join(root, 'fixture.json');
+    const epochPath = path.join(root, 'epoch.json');
+    const configPath = path.join(root, 'fleet-config.json');
+    const defectLog = path.join(root, 'defects.log');
+    writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, livelockTicks: 1 }));
+    writeFileSync(fixturePath, JSON.stringify({ workers: [], dispatches: [], sendCalls: 0 }));
+    writeFileSync(defectLog, 'existing log\n');
+    writeEpoch(epochPath, 'epoch-2928-timeout', 'nonce-2928-timeout');
+    const env = { ...processEnv(root, fixturePath, epochPath, configPath, 'epoch-2928-timeout', 'nonce-2928-timeout'),
+      HOME: root, FLEET_DEFECT_LOG: defectLog };
+    const readLog = () => readFileSync(defectLog, 'utf8').trimEnd().split('\n');
+    async function timeoutTick(): Promise<void> {
+      for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+        vi.stubEnv(key, (env as NodeJS.ProcessEnv)[key]);
+      }
+      try {
+        const { boundary } = await loadProductionBoundary();
+        // Inject only the observer timeout. The real production episode router,
+        // handoff writer, defect sink and delivery boundary remain composed.
+        const generation = boundary.fleetObserver?.schedulerGeneration;
+        expect(generation).toBeTruthy();
+        boundary.fleetObserver = {
+          schedulerGeneration: generation,
+          getEffectiveBudgetMs: () => 10,
+          tick: () => new Promise<never>(() => {}),
+        };
+        const pending = runSchedulerTick(boundary, env);
+        await vi.advanceTimersByTimeAsync(10);
+        const result = await pending;
+        expect(schedulerFleetPhaseFailure(result)).toBe('scheduler_observer_untrusted:observer_timeout');
+        expect(result.fleetEscalation).toMatchObject({ reason: 'observer_untrusted', attemptCount: 0, publication: 'not_attempted' });
+        expect(handoff(env)).toMatchObject({ reason: 'observer_untrusted', schedulerGeneration: generation });
+        expect(handoff(env)).not.toHaveProperty('assignmentId');
+        expect(fixture(fixturePath).sendCalls).toBe(0);
+      } finally { vi.unstubAllEnvs(); }
+    }
+    await timeoutTick();
+    expect(readLog()).toEqual(['existing log']);
+    expect(observerResult(await runTick(env))).toMatchObject({ status: 'complete', snapshotCommitted: true });
+    for (let n = 1; n <= 4; n += 1) {
+      await timeoutTick();
+      expect(readLog()).toHaveLength(n < 3 ? 1 : 2);
+    }
+    expect(readLog()[0]).toBe('existing log');
+    expect(readLog()[1]).toContain('fleet-scheduler defect reason=observer_untrusted project=orchestrator-pack');
+    expect(readLog()[1]).not.toContain(' issue=');
+    expect(observerResult(await runTick(env))).toMatchObject({ status: 'complete', snapshotCommitted: true });
+    for (let n = 1; n <= 3; n += 1) {
+      await timeoutTick();
+      expect(readLog()).toHaveLength(n < 3 ? 2 : 3);
+    }
+    expect(readLog()[2]).toContain('reason=observer_untrusted');
+    expect(fixture(fixturePath).dispatches).toEqual([]);
   });
 });

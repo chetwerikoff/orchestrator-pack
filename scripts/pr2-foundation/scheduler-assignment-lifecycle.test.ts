@@ -1,6 +1,6 @@
 // @vitest-ci-lane light
 // @vitest-pre-topology-seconds 60
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -14,6 +14,10 @@ import {
   setWorkerAssignmentAtomicReplaceTestHook,
   setWorkerAssignmentDeadObservationTicks,
   workerAssignmentKey,
+  listCurrentWorkerAssignmentRecords,
+  readOperatorPrimaryBinding,
+  sameWorkerAssignmentIdentity,
+  type WorkerAssignment,
   type WorkerAssignmentRecord,
   type WorkerAssignmentStore,
 } from '../lib/worker-assignment-store.ts';
@@ -21,7 +25,7 @@ import {
   type RuntimeAssignmentLifecycleObservation,
   type WorkerAssignmentLifecycleObservation,
 } from '../lib/worker-assignment-runtime.ts';
-import { runtimeFailure, type RuntimeCallOptions, type RuntimeResult } from '../runtime/contracts.ts';
+import { runtimeFailure, sameRuntimeWorker, type RuntimeCallOptions, type RuntimeDispatchResult, type RuntimeResult, type RuntimeWorker, type RuntimeWorkerIdentity } from '../runtime/contracts.ts';
 import { DeterministicRuntimeAdapter } from '../runtime/test-adapter.ts';
 import { OrcaTaskRuntimeAdapter } from '../orca-runtime/task-adapter.ts';
 import {
@@ -34,7 +38,11 @@ import {
   reconcileWorkerAssignments,
 } from '../reconcile-worker-assignments.ts';
 import { prepareWorktreeWithOrca } from './supervised-task-launch-assistant.ts';
-import { publishFleetReconciliationHandoff, readFleetReconciliationHandoff } from './fleet-reconciliation-handoff.ts';
+import { publishFleetReconciliationHandoff, readFleetReconciliationHandoff, type FleetReconciliationReason } from './fleet-reconciliation-handoff.ts';
+import { buildFleetAssignmentBindings } from './fleet-assignment-binding.ts';
+import type { FleetNudgeUnitOutcome } from './fleet-nudge-actuator.ts';
+import { runFleetEscalationDelivery } from './fleet-escalation-delivery.ts';
+import { createSchedulerEpisodeRouter, runSchedulerTick, type SchedulerBoundary } from './scheduler.ts';
 
 const roots: string[] = [];
 const REPOSITORY = 'chetwerikoff/orchestrator-pack';
@@ -958,5 +966,460 @@ describe('Issue #2106 bounded scheduler assignment lifecycle reconciliation', ()
     expect(observed.value.kind).toBe('terminal');
     expect(calls).toEqual([['orchestration', 'worker-show', '--dispatch', 'dispatch-terminal']]);
     expect(calls.some((args) => args[0] === 'orchestration' && args[1] === 'send')).toBe(false);
+  });
+});
+
+
+// #2928: the reported LeoPoker incident supplies only these facts. All identities
+// and remaining fields below are synthetic; this is not a captured handoff.
+const incident860 = {
+  recordedAtUtc: '2026-12-04T12:19:00.000Z',
+  reason: 'target_unresolved',
+  role: 'worker',
+  issueNumber: 860,
+  assignmentId: 'wa-fixture-860',
+} as const;
+
+function episodeFixture(projectId = 'leopoker') {
+  const { root, store, ledger } = fixture();
+  const repository = 'fixture/' + projectId;
+  const handoffFile = path.join(root, 'fleet-reconciliation-handoff.json');
+  const episodeFile = path.join(root, 'fleet-escalation-episodes.json');
+  const defectLog = path.join(root, 'defects.log');
+  const selectedProjectFile = path.join(root, 'selected.env');
+  const epochPath = path.join(root, 'epoch.json');
+  const env: NodeJS.ProcessEnv = {
+    ORCHESTRATOR_CUTOVER_EPOCH_AUTHORITY: epochPath,
+    ORCHESTRATOR_CUTOVER_EPOCH_ID: 'epoch-fixture-2928',
+    ORCHESTRATOR_CUTOVER_NONCE: 'nonce-fixture-2928',
+  };
+  writeFileSync(epochPath, JSON.stringify({
+    schemaVersion: 1, currentEpochId: env.ORCHESTRATOR_CUTOVER_EPOCH_ID,
+    records: [{ epochId: env.ORCHESTRATOR_CUTOVER_EPOCH_ID,
+      nonce: env.ORCHESTRATOR_CUTOVER_NONCE, hostId: 'host-fixture',
+      repoRoot: process.cwd(), installedCommitSha: 'a'.repeat(40), snapshotDigests: {},
+      importDigests: {}, registryHash: 'a', preCommitLogDigest: 'b',
+      commitAt: incident860.recordedAtUtc }],
+  }));
+  writeFileSync(defectLog, 'existing log\n');
+  writeFileSync(selectedProjectFile, 'OPK_RUN_ID=run_fixture_2928\nORCH_HANDLE=coord-fixture\n');
+  const row: WorkerAssignment = {
+    ...assignment(11), projectId, repository, role: incident860.role,
+    issueNumber: incident860.issueNumber, assignmentId: incident860.assignmentId,
+    taskId: 'fixture-task-860', bindingKey: 'fixture-dispatch-860',
+    createdAtUtc: incident860.recordedAtUtc,
+  };
+  const coordinator: RuntimeWorker = {
+    identity: { runtime: 'orca', id: 'coord-fixture', generation: 'coord-generation' },
+    workspacePath: root, title: null, provenance: 'internal',
+  };
+  const paneTexts: string[] = [];
+  let lifecycle: 'gone' | 'active' | 'unknown' = 'gone';
+  let owned = true;
+  let ambiguous = false;
+  let revision = 0;
+  const adapter = new class extends DeterministicRuntimeAdapter {
+    observeAssignmentLifecycle(input: { bindingKey: string }): RuntimeResult<RuntimeAssignmentLifecycleObservation> {
+      if (lifecycle === 'unknown') return runtimeFailure('find_worker', 'fixture_unavailable');
+      if (lifecycle === 'gone') return { status: 'ok', value: { kind: 'gone', evidence: 'producer_exact_absence' } };
+      return { status: 'ok', value: { kind: 'active', worker: {
+        identity: { runtime: 'orca', id: input.bindingKey, generation: 'worker-generation' },
+        workspacePath: root, title: null, provenance: 'internal',
+      } } };
+    }
+    override findWorkerById(id: string): RuntimeResult<RuntimeWorker | null> {
+      return { status: 'ok', value: id === coordinator.identity.id ? coordinator : null };
+    }
+    override findWorker(identity: RuntimeWorkerIdentity): RuntimeResult<RuntimeWorker | null> {
+      return { status: 'ok', value: sameRuntimeWorker(identity, coordinator.identity) ? coordinator : null };
+    }
+    override dispatchInput(input: { worker: RuntimeWorkerIdentity; text?: string }): RuntimeDispatchResult {
+      expect(input.worker).toEqual(coordinator.identity);
+      paneTexts.push(input.text ?? '');
+      return ambiguous ? { status: 'dispatch_unknown', reason: 'fixture_lost_receipt' } : { status: 'dispatched' };
+    }
+    override spawnWorker(): never { throw new Error('unexpected worker spawn'); }
+    override stopWorker(): never { throw new Error('unexpected worker stop'); }
+    override removeWorkspace(): never { throw new Error('unexpected workspace removal'); }
+  }();
+  function seed(rows: readonly WorkerAssignment[], protectedRow?: WorkerAssignment): void {
+    const state: WorkerAssignmentStore = {
+      schema: WORKER_ASSIGNMENT_STORE_SCHEMA, revision: ++revision,
+      assignments: Object.fromEntries(rows.map((item) => [workerAssignmentKey(item.taskId, item.bindingKey), item])),
+      ...(protectedRow ? { operatorPrimary: {
+        route: 'operator-primary', taskId: protectedRow.taskId, bindingKey: protectedRow.bindingKey,
+        assignmentId: protectedRow.assignmentId, assignmentGeneration: protectedRow.generation,
+      } } : {}),
+    };
+    writeFileSync(store, JSON.stringify(state));
+  }
+  function settle(...rows: WorkerAssignment[]): void {
+    writeFileSync(ledger, JSON.stringify({ notified: Object.fromEntries(rows.map((item) => [item.bindingKey, 'sent:fixture'])) }));
+  }
+  function current() {
+    return currentWorkerAssignmentByDeliverable(store, row.taskId, row.bindingKey);
+  }
+  function defects(): string[] {
+    const lines = readFileSync(defectLog, 'utf8').trimEnd().split('\n');
+    expect(lines.shift()).toBe('existing log');
+    return lines;
+  }
+  const diagnostics: string[] = [];
+  async function boundary(options: {
+    generation?: string;
+    observerFailed?: boolean;
+    outcomes?: FleetNudgeUnitOutcome;
+    startupReason?: FleetReconciliationReason;
+    afterSweep?: () => void;
+    interrupt?: boolean;
+  } = {}): Promise<SchedulerBoundary> {
+    const sweep = await reconcileWorkerAssignments({ file: store, repository, adapter,
+      terminalMailDeps: { ledgerPath: ledger, deliverMessage: null } });
+    const bindings = buildFleetAssignmentBindings(sweep.bindings);
+    if (!bindings) throw new Error('fixture binding collision');
+    options.afterSweep?.();
+    const generation = options.generation ?? 'sg-fixture-a';
+    const activationLineage = 'al-fixture-2928';
+    const routeEscalation = createSchedulerEpisodeRouter({
+      projectId, repository, handoffFile, sweep, bindings,
+      startupReason: options.startupReason,
+      readCurrent: () => listCurrentWorkerAssignmentRecords(store),
+      currentStoreExists: () => existsSync(store),
+      // The existing proof seam supplies the selected Run owner witness offline.
+      // The exact current pointer is still read from the real assignment store.
+      protectionOwner: (subject) => {
+        const exact = () => {
+          const pointer = readOperatorPrimaryBinding(store, { projectId, repository });
+          return owned && pointer.ok && pointer.status === 'binding_current'
+            && sameWorkerAssignmentIdentity(pointer.assignment, subject)
+            && pointer.assignment.deadObservationTicks === subject.deadObservationTicks;
+        };
+        return exact() ? exact : undefined;
+      },
+      defectLog, diagnostic: (message) => diagnostics.push(message),
+    });
+    return {
+      routeEscalation, projectId, repository, activationLineage, assignmentLifecycleSweep: sweep,
+      listCandidates: () => [], listReviewRuns: () => [],
+      readCurrentPr: async () => { throw new Error('unexpected PR read'); },
+      readChecks: async () => { throw new Error('unexpected check read'); },
+      start: async () => { throw new Error('unexpected review start'); },
+      fleetObserver: {
+        schedulerGeneration: generation,
+        tick: async (input) => ({
+          result: options.observerFailed ? 'observer-failed' : 'census-published-observer-only',
+          status: options.observerFailed ? 'failed' : 'complete',
+          snapshotCommitted: !options.observerFailed, snapshotPath: path.join(root, 'observer.json'),
+          schedulerGeneration: generation, tickSequence: input.tickSequence ?? 1,
+          effectiveBudgetMs: 100, schedulerReturnedWithinBudget: true,
+          staleCompletionRejected: false, fleetCapFailClosed: false, goneSemanticsClosed: true,
+          exceptionCollisionRejected: false, zeroActuation: true,
+        }),
+      },
+      fleetNudgeActuator: {
+        tick: async (input) => ({
+          result: options.observerFailed ? 'observer-untrusted' : 'one-budgeted-gated-nudge-per-new-eligible-episode',
+          status: options.observerFailed ? 'failed' : 'complete',
+          schedulerGeneration: generation, tickSequence: input.tickSequence,
+          effectiveS2BudgetMs: 100, settlementReserveMs: 10,
+          candidateOrder: bindings.map((item) => item.unitRef),
+          outcomes: options.outcomes ? bindings.map((item) => ({
+            unitRef: item.unitRef, class: 'idle', outcome: options.outcomes!,
+          })) : [],
+          claimStarts: 0, sendAttempts: 0, dispatched: 0,
+          returnedWithinBudget: true, targetBindingAvailable: bindings.length > 0,
+        }),
+      },
+      publishHandoff: ({ reason, schedulerGeneration, tickSequence, assignment: subject, reconciliations }) => {
+        return publishFleetReconciliationHandoff({
+          file: handoffFile, projectId, repository, activationLineage, schedulerGeneration,
+          tickSequence, reason, episodePolicy: 1, reconciliations,
+          ...(subject ? { role: 'worker', issueNumber: subject.issueNumber, taskId: subject.taskId,
+            assignmentId: subject.assignmentId, assignmentGeneration: subject.generation } : {}),
+        });
+      },
+      fleetEscalation: async (invocation) => {
+        if (options.interrupt && invocation.admission) {
+          // Simulate process death at the existing delivery boundary, after the
+          // router has returned its admission but before any pane effect.
+          expect(JSON.parse(readFileSync(episodeFile, 'utf8')).memory.rows).toEqual(
+            expect.arrayContaining([expect.objectContaining({ number: invocation.admission.number, reserved: true })]));
+          throw new Error('fixture_interrupted_before_effect');
+        }
+        return runFleetEscalationDelivery({
+          ...invocation, selectedProjectFile, primaryRoot: root,
+          readRunCoordinator: (runId) => runId === 'run_fixture_2928' ? coordinator.identity.id : undefined,
+          selectAdapter: async () => adapter,
+        });
+      },
+    };
+  }
+  async function run(snapshot: SchedulerBoundary) {
+    const previous = process.env.OPK_SCHEDULER_TICK_PHASE_LOG;
+    process.env.OPK_SCHEDULER_TICK_PHASE_LOG = path.join(root, 'phases.jsonl');
+    try { return await runSchedulerTick(snapshot, env); }
+    finally {
+      if (previous === undefined) delete process.env.OPK_SCHEDULER_TICK_PHASE_LOG;
+      else process.env.OPK_SCHEDULER_TICK_PHASE_LOG = previous;
+    }
+  }
+  async function tick(options?: Parameters<typeof boundary>[0]) {
+    return run(await boundary(options));
+  }
+  return { row, root, store, handoffFile, episodeFile, repository, projectId, ledger, env,
+    seed, settle, current, defects, paneTexts, diagnostics, boundary, run, tick,
+    active: () => { lifecycle = 'active'; }, gone: () => { lifecycle = 'gone'; },
+    unknown: () => { lifecycle = 'unknown'; }, withoutOwner: () => { owned = false; },
+    ambiguous: () => { ambiguous = true; } };
+}
+
+describe('Issue #2928 fresh scheduler episode regression', () => {
+  it('LeoPoker #860 incident-shaped three fresh ticks retire the exact row without a coordinator publication', async () => {
+    const f = episodeFixture();
+    f.seed([f.row]);
+    // Legacy diagnostic handoff, deliberately not a replayable send request.
+    expect(publishFleetReconciliationHandoff({
+      file: f.handoffFile, projectId: f.projectId, repository: f.repository,
+      activationLineage: 'al-fixture', schedulerGeneration: 'sg-fixture-legacy', tickSequence: 1,
+      reason: incident860.reason, role: incident860.role, issueNumber: incident860.issueNumber,
+      assignmentId: incident860.assignmentId, assignmentGeneration: f.row.generation, taskId: f.row.taskId,
+      now: () => new Date(incident860.recordedAtUtc),
+    }).ok).toBe(true);
+    for (let n = 1; n <= 3; n += 1) {
+      const tick = await f.tick({ generation: 'sg-fresh-' + n });
+      expect(tick.assignmentLifecycleSweep?.counts.retired).toBe(n === 3 ? 1 : 0);
+      if (n < 3) {
+        expect(f.current()).toMatchObject({ assignmentId: f.row.assignmentId, generation: f.row.generation, deadObservationTicks: n });
+        expect(tick.fleetEscalation).toMatchObject({ reason: 'target_unresolved', attemptCount: 0, publication: 'not_attempted' });
+      } else expect(f.current()).toBeNull();
+      expect(f.paneTexts).toHaveLength(0);
+      expect(f.defects()).toEqual([]);
+    }
+  });
+
+  it('routes equal bounded retirement progress to one owner publication or one typed internal defect on the third fresh tick', async () => {
+    const protectedFixture = episodeFixture();
+    const internal = episodeFixture('appliedin');
+    const protectedRow = { ...protectedFixture.row, deadObservationTicks: 3 };
+    const internalRow = { ...internal.row, deadObservationTicks: 3 };
+    protectedFixture.seed([protectedFixture.row], protectedFixture.row);
+    for (let n = 1; n <= 2; n += 1) {
+      const pending = await protectedFixture.tick();
+      expect(pending.assignmentLifecycleSweep?.reconciliations[0]?.retirementFailure).toBeUndefined();
+      expect(protectedFixture.current()?.deadObservationTicks).toBe(n);
+      expect(protectedFixture.paneTexts).toEqual([]);
+    }
+    internal.seed([internalRow]);
+    for (let n = 1; n <= 5; n += 1) {
+      const actionable = await protectedFixture.tick();
+      expect(actionable.assignmentLifecycleSweep?.reconciliations[0]?.retirementFailure)
+        .toEqual({ result: { ok: false, reason: 'assignment_protected' }, terminalMailSettled: false });
+      expect(protectedFixture.paneTexts).toHaveLength(1);
+      expect(actionable.fleetEscalation?.attemptCount).toBe(n === 1 ? 1 : 0);
+      expect(protectedFixture.current()).toEqual(protectedRow);
+      expect(protectedFixture.defects()).toEqual([]);
+      setWorkerAssignmentAtomicReplaceTestHook((phase) => {
+        if (phase === 'before_write') throw new Error('fixture_retirement_write_failure');
+      });
+      try {
+        const failed = await internal.tick();
+        expect(failed.assignmentLifecycleSweep?.reconciliations[0]?.retirementFailure)
+          .toEqual({ result: { ok: false, reason: 'assignment_retire_write_failed' }, terminalMailSettled: false });
+        expect(failed.fleetEscalation).toMatchObject({ attemptCount: 0, publication: 'not_attempted' });
+      } finally { setWorkerAssignmentAtomicReplaceTestHook(); }
+      expect(internal.current()).toEqual(internalRow);
+      expect(internal.paneTexts).toHaveLength(0);
+      expect(internal.defects()).toHaveLength(n < 3 ? 0 : 1);
+    }
+    expect(internal.defects()[0]).toContain('reason=assignment_retire_write_failed');
+    expect(internal.defects()[0]).not.toContain(internalRow.taskId);
+    expect(protectedFixture.paneTexts[0]).toContain('Issue #860 (worker)');
+    expect(protectedFixture.paneTexts[0]).toContain('resolve pointer protection');
+    expect(protectedFixture.paneTexts[0]).not.toContain(protectedRow.assignmentId);
+  });
+
+  it('settled-mail direct protection alerts once across five fresh ticks and generation changes, only positive recovery re-arms', async () => {
+    const f = episodeFixture();
+    f.seed([f.row], f.row);
+    f.settle(f.row);
+    const ledgerBytes = readFileSync(f.ledger, 'utf8');
+    for (let n = 1; n <= 5; n += 1) {
+      const result = await f.tick({ generation: n < 3 ? 'sg-a' : 'sg-b' });
+      expect(result.assignmentLifecycleSweep?.reconciliations[0]?.retirementFailure?.terminalMailSettled).toBe(true);
+      expect(result.fleetEscalation).toMatchObject({ attemptCount: n === 1 ? 1 : 0, publication: n === 1 ? 'submitted' : 'not_attempted' });
+      expect(f.current()).not.toHaveProperty('deadObservationTicks');
+      expect(f.paneTexts).toHaveLength(1);
+    }
+    expect(readFileSync(f.ledger, 'utf8')).toBe(ledgerBytes);
+
+    // A truncated diagnostic is not a complete current-assignment census.
+    const unrelated = Array.from({ length: 300 }, (_, index) => ({
+      assignmentId: 'wa-unrelated-' + index, assignmentGeneration: 1,
+      issueNumber: index + 1, taskId: 'fixture-other-' + index, reason: 'target_unresolved' as const,
+    }));
+    unrelated.push({ assignmentId: f.row.assignmentId, assignmentGeneration: f.row.generation,
+      issueNumber: f.row.issueNumber, taskId: f.row.taskId, reason: 'target_unresolved' });
+    expect(publishFleetReconciliationHandoff({ file: f.handoffFile, projectId: f.projectId, repository: f.repository,
+      activationLineage: 'al-fixture-2928', schedulerGeneration: 'sg-truncated', tickSequence: 1,
+      ...unrelated[0]!, reconciliations: unrelated, episodePolicy: 1 }).ok).toBe(true);
+    const truncated = readFleetReconciliationHandoff(f.handoffFile)!;
+    expect(truncated.reconciliationCount).toBe(unrelated.length);
+    expect(truncated.reconciliations?.some((item) => item.assignmentId === f.row.assignmentId)).toBe(false);
+    // Missing store, failed lifecycle, and failed observer are not clearance.
+    const saved = readFileSync(f.store, 'utf8');
+    rmSync(f.store);
+    await f.tick();
+    writeFileSync(f.store, saved);
+    f.unknown();
+    await f.tick();
+    f.active();
+    await f.tick({ observerFailed: true });
+    f.gone();
+    await f.tick();
+    expect(f.paneTexts).toHaveLength(1);
+
+    f.active();
+    const cachedRecovery = await f.boundary();
+    expect((await f.run(cachedRecovery)).assignmentLifecycleSweep?.counts.active).toBe(1);
+    f.gone();
+    expect((await f.tick()).fleetEscalation).toMatchObject({ attemptCount: 1, publication: 'submitted' });
+    // Reusing the now-stale active snapshot must not clear the new occurrence.
+    await f.run(cachedRecovery);
+    await f.tick();
+    expect(f.paneTexts).toHaveLength(2);
+    expect(f.paneTexts[0]).not.toEqual(f.paneTexts[1]);
+    expect(f.defects()).toEqual([]);
+  });
+
+  it('settled-mail direct success is silent and unknown owner protection never acquires an action', async () => {
+    const success = episodeFixture();
+    success.seed([success.row]);
+    success.settle(success.row);
+    expect((await success.tick()).assignmentLifecycleSweep?.counts.retired).toBe(1);
+    expect(success.current()).toBeNull();
+    expect(success.paneTexts).toEqual([]);
+    const noOwner = episodeFixture();
+    noOwner.seed([noOwner.row], noOwner.row);
+    noOwner.settle(noOwner.row);
+    noOwner.withoutOwner();
+    for (let n = 1; n <= 4; n += 1) {
+      expect((await noOwner.tick()).fleetEscalation).toMatchObject({ attemptCount: 0, publication: 'not_attempted' });
+      expect(noOwner.defects()).toHaveLength(n < 3 ? 0 : 1);
+    }
+    expect(noOwner.paneTexts).toEqual([]);
+    expect(noOwner.current()).toEqual(noOwner.row);
+  });
+
+  it('isolates identical assignment keys in separate project roots', async () => {
+    const a = episodeFixture('leopoker'), b = episodeFixture('appliedin');
+    for (const f of [a, b]) {
+      f.seed([f.row], f.row);
+      f.settle(f.row);
+      expect((await f.tick()).fleetEscalation).toMatchObject({ publication: 'submitted', attemptCount: 1 });
+      await f.tick();
+      expect(f.paneTexts).toHaveLength(1);
+      expect(f.paneTexts[0]).toContain(f.projectId + ' — Issue #860');
+    }
+    expect(a.row.assignmentId).toBe(b.row.assignmentId);
+    expect(a.row.taskId).toBe(b.row.taskId);
+    expect(a.episodeFile).not.toBe(b.episodeFile);
+  });
+
+  it('reserves before delivery and does not replay an interrupted or ambiguous publication after restart', async () => {
+    for (const interrupted of [true, false]) {
+      const f = episodeFixture();
+      f.seed([f.row], f.row);
+      f.settle(f.row);
+      if (interrupted) {
+        await expect(f.tick({ interrupt: true })).rejects.toThrow('fixture_interrupted_before_effect');
+      } else {
+        f.ambiguous();
+        expect((await f.tick()).fleetEscalation).toMatchObject({ attemptCount: 1, publication: 'ambiguous' });
+      }
+      expect(f.paneTexts).toHaveLength(interrupted ? 0 : 1);
+      for (let n = 0; n < 4; n += 1) {
+        expect((await f.tick({ generation: 'sg-restarted' })).fleetEscalation)
+          .toMatchObject({ attemptCount: 0, publication: 'not_attempted' });
+      }
+      expect(f.paneTexts).toHaveLength(interrupted ? 0 : 1);
+    }
+  });
+
+  it('selects both same-Issue dispatch-unknown subjects on separate ticks without starving the second', async () => {
+    const f = episodeFixture();
+    const second = { ...f.row, assignmentId: 'wa-fixture-second', taskId: 'fixture-task-second', bindingKey: 'fixture-dispatch-second' };
+    f.seed([f.row, second]);
+    f.active();
+    expect((await f.tick({ outcomes: 'dispatch_unknown' })).fleetEscalation)
+      .toMatchObject({ reason: 'dispatch_unknown', attemptCount: 1, publication: 'submitted' });
+    const first = readFleetReconciliationHandoff(f.handoffFile)!;
+    expect(first.reconciliationCount).toBe(2);
+    expect((await f.tick()).fleetEscalation).toMatchObject({ reason: 'dispatch_unknown', attemptCount: 1, publication: 'submitted' });
+    const next = readFleetReconciliationHandoff(f.handoffFile)!;
+    expect(new Set([first.assignmentId, next.assignmentId])).toEqual(new Set([f.row.assignmentId, second.assignmentId]));
+    expect(f.paneTexts).toHaveLength(2);
+    expect(f.paneTexts[0]).not.toBe(f.paneTexts[1]);
+    expect(f.paneTexts.every((line) => line.includes('prior worker dispatch outcome is unknown') && line.includes('do not resend blindly'))).toBe(true);
+    const saved = JSON.parse(readFileSync(f.episodeFile, 'utf8')).memory.rows;
+    for (const handoff of [first, next]) {
+      const reference = saved.find((item: { subject?: { assignmentId: string } }) => item.subject?.assignmentId === handoff.assignmentId);
+      expect(reference).toMatchObject({ reserved: true, subject: { taskId: handoff.taskId } });
+      expect(f.paneTexts.some((line) => line.includes('condition ' + reference.number + ':'))).toBe(true);
+    }
+    await f.tick();
+    await f.tick({ outcomes: 'dispatch_unknown' });
+    expect(f.paneTexts).toHaveLength(2);
+  });
+
+  it('withholds a stale subject replaced between the lifecycle snapshot and route selection', async () => {
+    const f = episodeFixture();
+    f.seed([f.row], f.row);
+    f.settle(f.row);
+    const replacement = { ...f.row, assignmentId: 'wa-fixture-replacement', generation: 2 };
+    const stale = await f.tick({ afterSweep: () => f.seed([replacement], replacement) });
+    expect(stale.fleetEscalation).toMatchObject({ attemptCount: 0, publication: 'not_attempted' });
+    expect(f.current()).toEqual(replacement);
+    expect(f.paneTexts).toEqual([]);
+    expect((await f.tick()).fleetEscalation).toMatchObject({ attemptCount: 1, publication: 'submitted' });
+    expect(readFleetReconciliationHandoff(f.handoffFile)?.assignmentId).toBe(replacement.assignmentId);
+  });
+
+  it('cached scheduler lifecycle evidence cannot advance the defect streak; fresh boundaries can', async () => {
+    const f = episodeFixture();
+    f.seed([f.row], f.row);
+    f.settle(f.row);
+    f.withoutOwner();
+    const cached = await f.boundary();
+    for (let n = 0; n < 5; n += 1) {
+      await f.run(cached);
+      expect(f.defects()).toEqual([]);
+    }
+    await f.tick();
+    expect(f.defects()).toEqual([]);
+    await f.tick();
+    expect(f.defects()).toHaveLength(1);
+    expect(f.paneTexts).toEqual([]);
+  });
+
+  it.each(['target_stale', 'observer_untrusted', 'assignment_untrusted', 'remote_not_applicable',
+    'runtime_unavailable', 'effect_untrusted'] as const)('routes %s without pane sends through the scheduler, preserving diagnostic evidence', async (reason) => {
+    const f = episodeFixture();
+    f.seed([{ ...f.row, kind: reason === 'remote_not_applicable' ? 'remote' : 'local' }]);
+    f.active();
+    const options: Parameters<typeof f.tick>[0] =
+      reason === 'target_stale' ? { outcomes: 'revalidation_failed' }
+        : reason === 'observer_untrusted' ? { observerFailed: true }
+          : reason === 'effect_untrusted' ? { outcomes: 'claim_untrusted' }
+            : reason === 'assignment_untrusted' || reason === 'runtime_unavailable' ? { startupReason: reason } : {};
+    for (let n = 1; n <= 4; n += 1) {
+      const result = await f.tick(options);
+      expect(result.fleetEscalation).toMatchObject({ reason, attemptCount: 0, publication: 'not_attempted' });
+      expect(readFleetReconciliationHandoff(f.handoffFile)?.reason).toBe(reason);
+      expect(f.paneTexts).toEqual([]);
+      expect(f.defects()).toHaveLength(reason === 'remote_not_applicable' || n < 3 ? 0 : 1);
+    }
+    if (reason === 'observer_untrusted' || reason === 'runtime_unavailable' || reason === 'assignment_untrusted') {
+      expect(readFleetReconciliationHandoff(f.handoffFile)).not.toHaveProperty('assignmentId');
+    }
   });
 });
