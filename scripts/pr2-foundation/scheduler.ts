@@ -507,7 +507,10 @@ function publishObserverFailureHandoff(
     reason: selected?.reason ?? 'observer_untrusted',
     schedulerGeneration,
     tickSequence,
-    ...(selected?.assignment ? { assignment: selected.assignment } : { projectWide: true }),
+    // The episode router opts into subject classification; preserve the legacy
+    // observer-failure handoff shape for independent boundaries without it.
+    ...(selected?.assignment ? { assignment: selected.assignment }
+      : boundary.routeEscalation ? { projectWide: true } : {}),
     ...(selected?.reconciliations ? { reconciliations: selected.reconciliations } : {}),
   });
   if (!published.ok) throw new Error(`scheduler_reconciliation_handoff_failed:${published.reason ?? 'observer_untrusted'}`);

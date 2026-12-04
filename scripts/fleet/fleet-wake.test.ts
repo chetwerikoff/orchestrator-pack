@@ -4860,7 +4860,8 @@ describe('Issue #2687 r04: file-backed coordinator pin, quotes and startup', () 
       const newPane: FleetTerminal = { ...oldPane, handle: 'coord-new', incarnationId: 'pin-new' };
       const manager: FleetTerminal = { ...terminals[1]!, incarnationId: 'pin-worker' };
       const roster = [oldPane, newPane, manager];
-      const screen = 'PARKED on missing-producer-2687';
+      // Exercise an ordinary coordinator alarm; park uncertainty is log-only (#2928).
+      const screen = 'finished\n>';
       const frames = { 'coord-old': 'idle', 'coord-new': 'idle', one: screen };
       const makeConfig = () => fleetWakeConfigFromEnv({
         HOME: home, ORCH_HANDLE: 'coord-old', FLEET_WAKE_INTERVAL: '300',
@@ -4898,11 +4899,19 @@ describe('Issue #2687 r04: file-backed coordinator pin, quotes and startup', () 
       const store = new MemoryWakeStore();
       const old = await run(settings, store);
       expect(sendsTo(old.calls, 'coord-old').filter((row) => row.includes('--text'))).toHaveLength(1);
+      const uncertaintyStore = new MemoryWakeStore();
+      const uncertaintyScreen = 'PARKED on missing-producer-2687';
+      const uncertain = await run(settings, uncertaintyStore, uncertaintyScreen);
+      expect(sends(uncertain.calls)).toHaveLength(0);
+      expect(uncertain.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'))).toHaveLength(1);
       writePin(pinFile, 'ORCH_HANDLE="coord-new"\n');
       const shifted = await run(settings, store);
       expect(sendsTo(shifted.calls, 'coord-old')).toHaveLength(0);
       // A hot repin never replays an already recorded episode on the new coordinator (#2896).
       expect(sendsTo(shifted.calls, 'coord-new')).toHaveLength(0);
+      const shiftedUncertainty = await run(settings, uncertaintyStore, uncertaintyScreen);
+      expect(sends(shiftedUncertainty.calls)).toHaveLength(0);
+      expect(shiftedUncertainty.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'))).toHaveLength(0);
       const repinned = await run(settings, new MemoryWakeStore());
       expect(sendsTo(repinned.calls, 'coord-new').filter((row) => row.includes('--text'))).toHaveLength(1);
       const repurposedOld: FleetTerminal = { ...oldPane, title: 'OpenCode reused manager',
@@ -6362,7 +6371,9 @@ describe('Issue #2840 named park producer ownership', () => {
     const unlinked = await run(fixture, screens, {
       readNamedPull: () => ({ ...closingPull(50, 643, H0), body: 'Refs #643' }), checkRunsFinishedAt: finished });
     expect(sendsTo(unlinked.calls, 'one')).toHaveLength(0);
-    expect(texts(unlinked.calls, 'coord')).toEqual([expect.stringContaining('no unique closing Issue')]);
+    expect(sendsTo(unlinked.calls, 'coord')).toHaveLength(0);
+    expect(unlinked.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION')))
+      .toEqual([expect.stringContaining('no unique closing Issue')]);
     const closedMoved = await run(fixture, screens, { readNamedPull: () => closingPull(50, 643, H1, 'closed', true) });
     expect(sendsTo(closedMoved.calls, 'one')).toHaveLength(0);
     const closedSame = await run(fixture, screens, { readNamedPull: () => closingPull(50, 643, H0, 'closed', true), checkRunsFinishedAt: finished });
