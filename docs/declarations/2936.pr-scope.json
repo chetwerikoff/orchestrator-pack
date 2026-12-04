@@ -2,7 +2,6 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2936,
   "declared_paths": [
-    "docs/declarations/2936.pr-scope.json",
     "scripts/lib/worker-assignment-runtime.test.ts",
     "scripts/lib/worker-assignment-runtime.ts",
     "scripts/orca-runtime/task-adapter.test.ts",
@@ -20,7 +19,6 @@
     "vendor/"
   ],
   "allowed_roots": [
-    "docs/declarations/",
     "scripts/lib/worker-assignment-runtime.test.ts",
     "scripts/lib/worker-assignment-runtime.ts",
     "scripts/orca-runtime/task-adapter.test.ts",
@@ -30,5 +28,5 @@
     "scripts/pr2-foundation/scheduler.ts",
     "scripts/reconcile-worker-assignments.ts"
   ],
-  "source_revision": "cb8b01cc317660059b38f97cda9898ad492117f8"
+  "source_revision": "8fe3ecb06ce0801ffefd8072ee73917f51ed037e"
 }
