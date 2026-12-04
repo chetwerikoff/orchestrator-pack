@@ -3534,7 +3534,11 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       summary: 'DEFER: _quality_summary_v2 sets per-month and aggregate complete_response_windows to eligible-parent count minus ambiguous_response_parents. Trigger: 120 already-admitted parents, one legal complete direct SB-call/BB-raise or SB-first-aggression prefix. It reports 119 complete windows and zero incomplete_eligible_windows even though all 120 #180 direct windows passed response_window_outcome; ambiguity is the unobserved later continuation, not a missing/invalid direct window. This makes operator source-completeness diagnostics misleading, but the count-qualified ambiguous cell already refuses before frequencies or EV, so it need not block merge. Cheap correction: retain structural complete-window count N and report the ambiguous-parent count separately, as /1 does for structurally valid unsupported prefixes; no new state or gate.', source: 'gpt-browser' },
   ] };
 
-  function fixture(settings: { scopeType?: string; scopePath?: string; allowedRoot?: string; denylist?: string[]; summary?: string; details?: string; dispositionSignature?: string; frozenBodyOverride?: string; reviewedHeadSha?: string; sourceRepoRoot?: string; projectId?: string; repositorySlug?: string; settledSourceCount?: 2 | 3 } = {}) {
+  function fixture(settings: { scopeType?: string; scopePath?: string; allowedRoot?: string; denylist?: string[]; summary?: string; details?: string; dispositionSignature?: string; frozenBodyOverride?: string; reviewedHeadSha?: string; sourceRepoRoot?: string; projectId?: string; repositorySlug?: string; settledSourceCount?: 2 | 3; twoSource?: boolean } = {}) {
+    const tier = settings.twoSource ? 'T2' : 'T3';
+    const roundOrdinal = settings.twoSource ? 1 : 2;
+    const accountingVersion = settings.twoSource ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION : PACK_REVIEW_LOGICAL_CAP_MAP_VERSION;
+    const sourceOrdinals = settings.twoSource ? [1, 2] : [1, 2, 3];
     const selectedHead = settings.reviewedHeadSha ?? reviewedHead;
     const selectedRepository = settings.repositorySlug ?? repository;
     const selectedProjectId = settings.projectId ?? 'orchestrator-pack';
@@ -3559,9 +3563,9 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const frozenBody = settings.frozenBodyOverride ?? '<!-- source-revision: r12 -->\n```allowed-roots\nsrc/**\n```\n```denylist\nvendor/**\npackages/core/**\n```\n' + syntheticCriteria;
     captureBoundIssueSnapshot({ ...options, prNumber, prHeadSha: selectedHead, issueNumber, issueBody: frozenBody });
     let authority = initializePackReviewAuthority({
-      prNumber, headSha: selectedHead, tier: 'T3', capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options,
+      prNumber, headSha: selectedHead, tier, capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options,
     });
-    authority = commitPackReviewTerminal({
+    if (!settings.twoSource) authority = commitPackReviewTerminal({
       prNumber, expectedTransitionSeq: authority.transitionSeq, status: 'clean', findingCount: 0, options,
       terminal: { schemaVersion: 1, terminalContractVersion: 2, terminalSource: 'normal', runId: 'fixture-r1',
         targetSha: selectedHead, reviewVerdict: 'clean', findingCount: 0, findingsDigest: fingerprint([]),
@@ -3578,10 +3582,10 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const sourceSignature = settings.dispositionSignature ?? blocker.fingerprint;
     const run = createPackReviewRun({ ...options, prNumber, headSha: selectedHead, trustedPackRoot: process.cwd(),
       sourceRepoRoot: settings.sourceRepoRoot ?? process.cwd(), canonicalRepository: selectedRepository, resolvedReviewer: 'gpt',
-      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, reviewCycleId: authority.cycle!.cycleId,
-      logicalRoundOrdinal: 2, logicalRoundCap: 2, now: new Date(terminalAt),
+      accountingVersion, reviewCycleId: authority.cycle!.cycleId,
+      logicalRoundOrdinal: roundOrdinal, logicalRoundCap: roundOrdinal, now: new Date(terminalAt),
     }).run;
-    const sourceProofs = [1, 2, 3].map((ordinal) => {
+    const sourceProofs = sourceOrdinals.map((ordinal) => {
       const slotId = `source-${String(ordinal).padStart(2, '0')}`;
       const invocationId = `24280000-0000-4000-8000-${String(ordinal).padStart(12, '0')}`;
       const identity = { repository: selectedRepository, prNumber, headSha: selectedHead, runId: run.id, slotId, invocationId };
@@ -3600,7 +3604,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     });
     const sourceTransport: PackGptSourceCommentTransport = {
       resolveActorLogin: async () => 'chetwerikoff',
-      listComments: async () => sourceProofs.slice(0, settings.settledSourceCount ?? 3).map((item) => item.comment),
+      listComments: async () => sourceProofs.slice(0, settings.settledSourceCount ?? sourceOrdinals.length).map((item) => item.comment),
       getComment: async (id) => {
         const match = sourceProofs.find((item) => item.comment.id === id);
         if (!match) throw new Error('original exact source comment missing');
@@ -3609,10 +3613,10 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     };
     const findings = [{ ...blocker, sourceSlotId: 'source-01' }, { ...deferred, sourceSlotId: 'source-01' }];
     updatePackReviewRun(run.id, { reviewRound: {
-      schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T3', accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
-      roundOrdinal: 2, cardinality: 3, issueNumber, boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(frozenBody),
-      settledSourceCount: settings.settledSourceCount ?? 3,
-      sourceSlots: [1, 2, 3].map((ordinal) => {
+      schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier, accountingVersion,
+      roundOrdinal, cardinality: sourceOrdinals.length, issueNumber, boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(frozenBody),
+      settledSourceCount: settings.settledSourceCount ?? sourceOrdinals.length,
+      sourceSlots: sourceOrdinals.map((ordinal) => {
         const slotId = `source-${String(ordinal).padStart(2, '0')}`;
         const invocationId = sourceProofs[ordinal - 1]!.identity.invocationId;
         if (ordinal === 3 && settings.settledSourceCount === 2) return {
@@ -3635,7 +3639,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       prNumber, expectedTransitionSeq: authority.transitionSeq, status: 'changes_requested', findingCount: 2, options,
       terminal: { schemaVersion: 1, terminalContractVersion: 2, terminalSource: 'normal', runId: run.id,
         targetSha: selectedHead, reviewVerdict: 'findings', findingCount: 2, findingsDigest: fingerprint(findings),
-        automaticBudgetDisposition: 'consume', logicalRoundOrdinal: 2 },
+        automaticBudgetDisposition: 'consume', logicalRoundOrdinal: roundOrdinal },
     });
     const reviewId = 6068701800;
     updatePackReviewRun(run.id, { githubReviewId: reviewId, githubReviewEvent: 'COMMENT' }, options);
@@ -4830,6 +4834,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     f: ReturnType<typeof fixture>,
     g: ReturnType<typeof finalCapDeltaBoundGraph>,
     sourceAttempted = false,
+    leaveRunning = false,
   ) {
     const original = authenticateFinalCapOriginal(f);
     const authority = observePackReviewHead({
@@ -4853,7 +4858,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       ...f.options, prNumber, headSha: g.h2, sourceRepoRoot: g.checkout,
       trustedPackRoot: process.cwd(), canonicalRepository: repository,
       resolvedReviewer: 'gpt', reviewCycleId: authority.cycle!.cycleId,
-      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      accountingVersion: original.accountingVersion,
       surface: 'pack-review-runner', startReason: 'final-cap-delta',
       automaticBudgetDisposition: 'non_consuming_explicit', allowRunnerFinalCapDeltaStart: true,
       boundIssueSnapshotDigest: issueDigest, finalCapDelta: delta,
@@ -4870,7 +4875,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       executedReviewer: 'gpt', reviewerExecutionRunId: failed.run.id,
       reviewerInvokedForThisRun: true,
     }, f.options);
-    setPackReviewRunTerminal(failed.run.id, 'failed', {
+    if (!leaveRunning) setPackReviewRunTerminal(failed.run.id, 'failed', {
       failureReason: sourceAttempted ? 'final_cap_delta_incomplete' : 'final_cap_delta_pre_invocation_failed',
     }, f.options);
     return { original, authority, delta: getPackReviewRun(failed.run.id, f.options)! };
@@ -5085,9 +5090,11 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
           if (moved === 'source') exposeNewerBlocker();
           const waiting = await execute(edited, 'scoped', recoveryHead);
           expect(waiting, JSON.stringify(waiting)).toContainEqual(expect.objectContaining({
-            reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+            reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+            nextAction: expect.stringContaining('architect diff check'),
           }));
           const partial = getPackReviewRun(incumbent.id, f.options)!;
+          expect(partial).toMatchObject({ status: 'timed_out', failureReason: 'runner_dead' });
           expect(partial.reviewVerdict).toBeUndefined();
           expect(partial.journalOutcome?.state).not.toBe('persisted');
           expect(partial.reviewRound?.settledSourceCount).toBeUndefined();
@@ -5435,6 +5442,82 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta)).toHaveLength(1);
     },
   );
+
+  it('Issue #2934: dead stale running two-source final-cap delta reaches order C without resend', async () => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1,
+      sourceRepoRoot: g.checkout, twoSource: true });
+    const { delta } = failedFinalCapDelta(f, g, true, true);
+    const missingRound = {
+      ...delta.reviewRound!,
+      sourceSlots: delta.reviewRound!.sourceSlots.map((slot) => ({
+        ...slot, lifecycle: 'terminal' as const,
+        terminalClass: 'possible_delivery/missing_result',
+        terminalResult: { kind: 'missing_terminal_result', noResend: true, cause: 'source_comment_missing' },
+      })),
+    };
+    expect(missingRound.sourceSlots).toHaveLength(2);
+    updatePackReviewRun(delta.id, {
+      status: 'running', latestRunStatus: 'running', runnerPid: 99999999,
+      reviewRound: missingRound,
+    }, f.options);
+    const slots = getPackReviewRun(delta.id, f.options)!.reviewRound!.sourceSlots;
+    const sends = vi.fn(async () => { throw new Error('stale delta must not resend sources'); });
+    const invocations = join(f.options.storeRoot, 'issue-2934-invocations.jsonl');
+    process.env.PACK_REVIEW_RUNNER_INVOCATION_LOG = invocations;
+    const input = {
+      ...f.input, immediate: true, prNumber, fixtureCurrentPrHeadSha: g.h2,
+      fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: revisedBody,
+      fixtureIssueTitle: '[T2] Synthetic final cap', fixturePrBody: `Closes #${issueNumber}`,
+      fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+      fixtureBeforeGptSourceCommentCensus: sends,
+    };
+    const expectObservation = async () => {
+      const result = (await reconcileStalePackReviewRuns(input)).results;
+      expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_incumbent_observation_required', finalCapProgress: true,
+      }));
+      expect(result).not.toContainEqual(expect.objectContaining({
+        reason: 'final_cap_delta_findings_bound_reached',
+      }));
+      const current = getPackReviewRun(delta.id, f.options)!;
+      expect(current.status).toBe('running');
+      expect(current.reviewRound!.sourceSlots).toEqual(slots);
+    };
+
+    // A dead PID without elapsed heartbeat grace still owns the observation.
+    expect(isPackReviewRunStale(getPackReviewRun(delta.id, f.options)!)).toBe(false);
+    await expectObservation();
+    const old = new Date(Date.now() - (packReviewRunStaleMinutes() + 2) * 60_000);
+    // Old heartbeat alone cannot retire a live runner.
+    updatePackReviewRun(delta.id, { runnerPid: process.pid }, { ...f.options, now: old });
+    expect(isPackReviewRunStale(getPackReviewRun(delta.id, f.options)!)).toBe(false);
+    await expectObservation();
+
+    updatePackReviewRun(delta.id, { runnerPid: 99999999 }, { ...f.options, now: old });
+    expect(isPackReviewRunStale(getPackReviewRun(delta.id, f.options)!)).toBe(true);
+    const result = (await reconcileStalePackReviewRuns(input)).results;
+    expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: delta.id, terminalized: true, reason: 'final_cap_delta_terminal_source_missing',
+    }));
+    expect(result, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      reason: 'final_cap_delta_findings_bound_reached', finalCapProgress: true,
+      nextAction: expect.stringContaining('architect diff check'),
+    }));
+    const terminal = getPackReviewRun(delta.id, f.options)!;
+    expect(terminal).toMatchObject({
+      status: 'timed_out', latestRunStatus: 'timed_out', failureReason: 'runner_dead',
+      reviewerInvokedForThisRun: true, finalCapDelta: delta.finalCapDelta,
+      reviewVerdict: undefined,
+    });
+    expect(terminal.reviewRound!.sourceSlots).toEqual(slots);
+    expect(sends).not.toHaveBeenCalled();
+    expect(existsSync(invocations)).toBe(false);
+    expect(listPackReviewRuns(f.options).filter((run) => run.finalCapDelta).map((run) => run.id)).toEqual([delta.id]);
+    expect(f.statuses.some((status) => status.context === 'orchestrator-pack/pack-review'
+      && status.state === 'failure')).toBe(true);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.reviewStageComplete).not.toBe(true);
+  });
 
   it.each(['scoped', 'pr-led'] as const)(
     'Issue #2916: terminal delta with exact missing source census reaches order C through %s',
