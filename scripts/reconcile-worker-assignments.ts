@@ -42,6 +42,8 @@ export type WorkerAssignmentLifecycleSweepResult =
   | {
       readonly status: 'ok';
       readonly bindings: readonly ResolvedWorkerAssignment[];
+      /** Fresh positive observation only; never a mail or nudge binding. */
+      readonly liveUnreadyAssignments?: readonly WorkerAssignmentRecord[];
       readonly reconciliations: readonly WorkerAssignmentReconciliation[];
       readonly counts: WorkerAssignmentReconciliationCounts;
     }
@@ -92,6 +94,8 @@ function addReconciliation(
   reconciliations: WorkerAssignmentReconciliation[],
   assignment: WorkerAssignmentRecord,
   reason: WorkerAssignmentReconciliation['reason'] = 'target_unresolved',
+  retirementFailure?: WorkerAssignmentReconciliation['retirementFailure'],
+  internalFailure?: WorkerAssignmentReconciliation['internalFailure'],
 ): void {
   // Fleet reconciliation is worker-owned. An orchestrator assignment may be
   // retained or retired by lifecycle reconciliation, but it must not be
@@ -101,7 +105,8 @@ function addReconciliation(
   if (reconciliations.some((candidate) => candidate.assignment.assignmentId === assignment.assignmentId
     && candidate.assignment.generation === assignment.generation
     && candidate.reason === reason)) return;
-  reconciliations.push({ assignment, reason });
+  reconciliations.push({ assignment, reason, ...(retirementFailure ? { retirementFailure } : {}),
+    ...(internalFailure ? { internalFailure } : {}) });
 }
 
 function mutableCounts(seed: WorkerAssignmentReconciliationCounts): Record<keyof WorkerAssignmentReconciliationCounts, number> {
@@ -178,7 +183,9 @@ async function advanceDeadObservationProgress(input: {
   if (!updated.ok) {
     if (updated.reason === 'assignment_stale') input.counts.stale += 1;
     else input.counts.unresolved += 1;
-    addReconciliation(input.reconciliations, input.assignment);
+    if (updated.reason !== 'assignment_stale') {
+      addReconciliation(input.reconciliations, input.assignment, 'target_unresolved', undefined, updated.reason);
+    }
     return null;
   }
   return { assignment: updated.assignment, alreadyAtBound: false };
@@ -199,8 +206,10 @@ async function retainOrGiveUpDeadAssignment(input: {
     });
     const retirementClass = classifyRetirement(retired, input.counts);
     if (retirementClass === 'retired') input.counts.boundedGiveUps += 1;
-    else if (retirementClass === 'protected' || retirementClass === 'unresolved') {
-      addReconciliation(input.reconciliations, input.assignment);
+    else if (!retired.ok && retired.reason !== 'assignment_stale') {
+      addReconciliation(input.reconciliations, input.assignment, 'target_unresolved', {
+        result: retired, terminalMailSettled: false,
+      });
     }
     return;
   }
@@ -218,8 +227,11 @@ export async function consumeObservedTerminalAssignment(input: {
   readonly observation: Extract<WorkerAssignmentLifecycleObservation, { readonly status: 'terminal' }>;
   readonly terminalMailDeps?: DispatchTerminalMailDeps;
 }): Promise<
-  | { readonly status: 'retired' | 'protected' | 'stale' | 'retained_unresolved' }
-  | { readonly status: 'notified_retirement_failed'; readonly reason: string }
+  | { readonly status: 'retired' }
+  | { readonly status: 'stale' }
+  | { readonly status: 'retained_unresolved' }
+  | { readonly status: 'protected' | 'notified_retirement_failed'; readonly reason: string;
+      readonly retirementFailure: NonNullable<WorkerAssignmentReconciliation['retirementFailure']> }
 > {
   const { observation } = input;
   if (!observation.released) {
@@ -244,9 +256,12 @@ export async function consumeObservedTerminalAssignment(input: {
     expected: observation.assignment,
   });
   if (retired.ok) return { status: 'retired' };
-  if (retired.reason === 'assignment_protected') return { status: 'protected' };
   if (retired.reason === 'assignment_stale') return { status: 'stale' };
-  return { status: 'notified_retirement_failed', reason: retired.reason };
+  return {
+    status: retired.reason === 'assignment_protected' ? 'protected' : 'notified_retirement_failed',
+    reason: retired.reason,
+    retirementFailure: { result: retired, terminalMailSettled: true },
+  };
 }
 
 export async function reconcileWorkerAssignments(
@@ -265,6 +280,7 @@ export async function reconcileWorkerAssignments(
   // turns keeps the worst-case serialized lifecycle window at 8 seconds.
   const batchSize = Math.max(1, Math.min(2, Math.floor(input.batchSize ?? 2)));
   const bindings: ResolvedWorkerAssignment[] = [];
+  const liveUnreadyAssignments: WorkerAssignmentRecord[] = [];
   const workers = [] as ResolvedWorkerAssignment['worker'][];
   const reconciliations: WorkerAssignmentReconciliation[] = [];
 
@@ -295,7 +311,9 @@ export async function reconcileWorkerAssignments(
         if (!reset.ok) {
           if (reset.reason === 'assignment_stale') counts.stale += 1;
           else counts.unresolved += 1;
-          if (observation.status === 'active') addReconciliation(reconciliations, activeAssignment);
+          if (reset.reason !== 'assignment_stale') {
+            addReconciliation(reconciliations, activeAssignment, 'target_unresolved', undefined, reset.reason);
+          }
           if (counts.observed % batchSize === 0 && input.betweenBatches) {
             await input.betweenBatches();
             counts.mailTurns += 1;
@@ -304,12 +322,12 @@ export async function reconcileWorkerAssignments(
         }
         activeAssignment = reset.assignment;
       }
-      // The retained live-but-unready observation is deliberately excluded
-      // from mail/observer/nudge bindings; it cannot authorize any action.
-      if (observation.status === 'active' && isNumberedWorkerPartition(activeAssignment)) {
+      if (observation.status === 'live_unready') {
+        liveUnreadyAssignments.push(activeAssignment);
+      } else if (isNumberedWorkerPartition(activeAssignment)) {
         if (workers.some((candidate) => sameRuntimeWorker(candidate.identity, observation.worker.identity))) {
           counts.unresolved += 1;
-          addReconciliation(reconciliations, activeAssignment);
+          addReconciliation(reconciliations, activeAssignment, 'target_unresolved', undefined, 'duplicate_runtime_worker');
         } else {
           workers.push(observation.worker);
           bindings.push({ assignment: activeAssignment, worker: observation.worker });
@@ -342,7 +360,7 @@ export async function reconcileWorkerAssignments(
           if (consumed.status === 'retired') counts.retired += 1;
           else if (consumed.status === 'protected') {
             counts.protected += 1;
-            addReconciliation(reconciliations, progress.assignment);
+            addReconciliation(reconciliations, progress.assignment, 'target_unresolved', consumed.retirementFailure);
           } else if (consumed.status === 'stale') counts.stale += 1;
           else if (consumed.status === 'retained_unresolved') {
             await retainOrGiveUpDeadAssignment({
@@ -354,7 +372,7 @@ export async function reconcileWorkerAssignments(
             });
           } else {
             counts.unresolved += 1;
-            addReconciliation(reconciliations, progress.assignment);
+            addReconciliation(reconciliations, progress.assignment, 'target_unresolved', consumed.retirementFailure);
           }
         }
       }
@@ -383,16 +401,23 @@ export async function reconcileWorkerAssignments(
           file: input.file,
           expected: observation.assignment,
         });
-        const retirementClass = classifyRetirement(retired, counts);
-        if (retirementClass === 'protected' || retirementClass === 'unresolved') {
-          addReconciliation(reconciliations, observation.assignment);
+        classifyRetirement(retired, counts);
+        if (!retired.ok && retired.reason !== 'assignment_stale') {
+          addReconciliation(reconciliations, observation.assignment, 'target_unresolved', {
+            result: retired, terminalMailSettled: true,
+          });
         }
       }
     } else if (observation.status === 'assignment_stale') {
       counts.stale += 1;
     } else {
       counts.unresolved += 1;
-      addReconciliation(reconciliations, assignment);
+      if (observation.status === 'assignment_untrusted' || observation.status === 'runtime_unavailable'
+        || observation.status === 'target_unresolved') {
+        addReconciliation(reconciliations, assignment, 'target_unresolved', undefined, observation.status);
+      } else {
+        addReconciliation(reconciliations, assignment);
+      }
     }
 
     if (counts.observed % batchSize === 0 && input.betweenBatches) {
@@ -404,6 +429,7 @@ export async function reconcileWorkerAssignments(
   return {
     status: 'ok',
     bindings,
+    ...(liveUnreadyAssignments.length > 0 ? { liveUnreadyAssignments } : {}),
     reconciliations,
     counts: counts as unknown as WorkerAssignmentReconciliationCounts,
   };

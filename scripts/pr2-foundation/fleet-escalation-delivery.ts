@@ -16,6 +16,8 @@ import {
   FLEET_RECONCILIATION_HANDOFF_SCHEMA,
   type FleetReconciliationHandoff,
   type FleetReconciliationReason,
+  type FleetEpisodeAction,
+  type FleetEpisodeSubject,
 } from './fleet-reconciliation-handoff.ts';
 
 export const FLEET_ESCALATION_CONTENT_SCHEMA = 'fleet-escalation-content/v1' as const;
@@ -54,6 +56,7 @@ const HANDOFF_KEYS = new Set([
   'assignmentGeneration',
   'reconciliations',
   'reconciliationCount',
+  'episodePolicy',
   'recordedAtUtc',
   'payloadDigest',
 ]);
@@ -130,7 +133,17 @@ export interface FleetEscalationInvocationResultV1 extends FleetEscalationSchedu
   readonly retryAuthority: 'none';
 }
 
+/** A fresh, exact scheduler-owned action and its durable episode reference. */
+export interface FleetEscalationAdmission {
+  readonly action: FleetEpisodeAction;
+  readonly subject: FleetEpisodeSubject;
+  readonly number: number;
+  /** Recheck the current assignment and any protection/owner witness before effect. */
+  readonly stillCurrent: () => boolean;
+}
+
 export interface FleetEscalationInvocationInput {
+  readonly admission?: FleetEscalationAdmission;
   readonly evidence: FleetReconciliationHandoff | null;
   readonly committedReadBack: boolean;
   readonly expected: FleetEscalationSchedulerIdentityV1;
@@ -196,6 +209,7 @@ function canonicalHandoffPayload(record: FleetReconciliationHandoff): object {
     ...(record.assignmentGeneration !== undefined ? { assignmentGeneration: record.assignmentGeneration } : {}),
     ...(record.reconciliations !== undefined ? { reconciliations: record.reconciliations } : {}),
     ...(record.reconciliationCount !== undefined ? { reconciliationCount: record.reconciliationCount } : {}),
+    ...(record.episodePolicy !== undefined ? { episodePolicy: record.episodePolicy } : {}),
     recordedAtUtc: record.recordedAtUtc,
   };
 }
@@ -221,6 +235,7 @@ function validateEvidence(
     || !Number.isInteger(evidence.tickSequence) || evidence.tickSequence <= 0
     || evidence.decision !== 'orchestrator_required'
     || !REASONS.has(evidence.reason)
+    || (evidence.episodePolicy !== undefined && evidence.episodePolicy !== 1)
     || !validIsoInstant(evidence.recordedAtUtc)
     || typeof evidence.payloadDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(evidence.payloadDigest)) {
     return { ok: false, diagnostic: 'evidence_shape_invalid' };
@@ -280,6 +295,7 @@ function containsForbiddenCanonicalContent(text: string): boolean {
 
 export function canonicalFleetEscalationContent(
   evidence: FleetReconciliationHandoff,
+  admission?: Pick<FleetEscalationAdmission, 'action' | 'subject' | 'number'>,
 ): CanonicalContent | null {
   const content: FleetEscalationContentV1 = {
     schema: FLEET_ESCALATION_CONTENT_SCHEMA,
@@ -296,7 +312,23 @@ export function canonicalFleetEscalationContent(
     ...(evidence.assignmentId !== undefined ? { assignmentId: evidence.assignmentId } : {}),
     ...(evidence.assignmentGeneration !== undefined ? { assignmentGeneration: evidence.assignmentGeneration } : {}),
   };
-  const text = JSON.stringify(content);
+  // Retain secret checks over the complete committed machine evidence even
+  // though only the safe projection below is sent to the pane.
+  if (containsForbiddenCanonicalContent(JSON.stringify(evidence))) return null;
+  if (!admission || !Number.isSafeInteger(admission.number) || admission.number <= 0
+    || evidence.assignmentId !== admission.subject.assignmentId
+    || evidence.assignmentGeneration !== admission.subject.assignmentGeneration
+    || evidence.taskId !== admission.subject.taskId
+    || evidence.issueNumber !== admission.subject.issueNumber
+    || evidence.role !== 'worker'
+    || !/^[a-zA-Z0-9_.-]{1,128}$/u.test(evidence.projectId)) return null;
+  const action = admission.action === 'protected_retirement' && evidence.reason === 'target_unresolved'
+    ? 'dead assignment retirement remains protected; inspect the current Task/Dispatch and resolve pointer protection through the existing authorized lifecycle path.'
+    : admission.action === 'dispatch_unknown' && evidence.reason === 'dispatch_unknown'
+      ? 'prior worker dispatch outcome is unknown; inspect the current Task/Dispatch and reconcile its status, do not resend blindly.'
+      : null;
+  if (!action) return null;
+  const text = `${evidence.projectId} — Issue #${evidence.issueNumber} (worker), condition ${admission.number}: ${action} See this condition in fleet-escalation-episodes.json.`;
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes < 1
     || bytes > MAX_FLEET_ESCALATION_CONTENT_BYTES
@@ -435,6 +467,10 @@ function resolveAndPublish(
   if (typeof again === 'string') return fail(again);
   if (again.handle !== first.handle) return fail('target_not_current');
   if (remaining() <= 0) return fail('deadline_exhausted');
+  try {
+    if (!input.admission?.stillCurrent()) return fail('target_not_current');
+  } catch { return fail('target_not_current'); }
+  if (remaining() <= 0) return fail('deadline_exhausted');
 
   let publication: OperatorPublicationOutcome;
   try {
@@ -490,7 +526,19 @@ export async function runFleetEscalationDelivery(
       diagnostics: [evidence.diagnostic],
     });
   }
-  const canonical = canonicalFleetEscalationContent(evidence.evidence);
+  if (!input.admission && !containsForbiddenCanonicalContent(JSON.stringify(evidence.evidence))) {
+    return baseResult(input.expected, invocationId, {
+      decision: 'no_escalation',
+      publication: 'not_attempted',
+      reconciliationDecision: 'orchestrator_required',
+      reason: evidence.evidence.reason,
+      contentDigest: null,
+      contentBytes: 0,
+      attemptCount: 0,
+      diagnostics: [],
+    });
+  }
+  const canonical = canonicalFleetEscalationContent(evidence.evidence, input.admission);
   if (!canonical) {
     return baseResult(input.expected, invocationId, {
       decision: 'invalid_evidence',
