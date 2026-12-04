@@ -26,6 +26,7 @@ import {
   canonicalFleetEscalationContent,
   closeFleetEscalationTargetFence,
   runFleetEscalationDelivery,
+  type FleetEscalationAdmission,
   type FleetEscalationInvocationResultV1,
   type FleetEscalationSchedulerIdentityV1,
 } from './fleet-escalation-delivery.ts';
@@ -311,6 +312,21 @@ async function operatorAssignment(root: string, input: { pin?: string; runCoordi
   };
 }
 
+function admissionFor(evidence: FleetReconciliationHandoff): FleetEscalationAdmission | undefined {
+  if (evidence.reason !== 'target_unresolved' && evidence.reason !== 'dispatch_unknown') return undefined;
+  if (!evidence.assignmentId || !evidence.assignmentGeneration || !evidence.taskId || !evidence.issueNumber) return undefined;
+  return {
+    action: evidence.reason === 'target_unresolved' ? 'protected_retirement' : 'dispatch_unknown',
+    number: 1,
+    subject: { assignmentId: evidence.assignmentId, assignmentGeneration: evidence.assignmentGeneration,
+      taskId: evidence.taskId, bindingKey: 'binding-1260', issueNumber: evidence.issueNumber },
+    stillCurrent: () => true,
+  };
+}
+function render(evidence: FleetReconciliationHandoff) {
+  return canonicalFleetEscalationContent(evidence, admissionFor(evidence));
+}
+
 function invocation(
   evidence: FleetReconciliationHandoff | null,
   pair: SelectedPair,
@@ -321,6 +337,7 @@ function invocation(
   return {
     evidence,
     committedReadBack: evidence !== null,
+    ...(evidence ? { admission: admissionFor(evidence) } : {}),
     expected: expected(tickSequence),
     ...pair,
     selectAdapter: async () => adapter,
@@ -355,6 +372,7 @@ function schedulerEscalationBoundary(
         outcomes: [],
       }),
     },
+    routeEscalation: () => ({ reason: 'target_unresolved', admission: admissionFor(handoff(root)) }),
     publishHandoff: ({ reason, tickSequence }) => ({
       ok: true,
       record: handoff(root, reason, tickSequence),
@@ -372,7 +390,7 @@ function schedulerEscalationBoundary(
 
 describe('fleet escalation delivery', () => {
   it.each(['legacy', 'empty', 'multiple', 'overflow'] as const)(
-    'delivers committed %s scheduler handoffs through the real S3 consumer', async (mode) => {
+    'retains committed %s diagnostic handoffs without authorizing S3 delivery', async (mode) => {
       const root = tempRoot();
       const store = await operatorAssignment(root);
       const fixture = adapterFixture({ dispatch: { status: 'dispatched' } });
@@ -383,6 +401,7 @@ describe('fleet escalation delivery', () => {
       const file = path.join(root, 'scheduler-handoff.json');
       const boundary: SchedulerBoundary = {
         ...schedulerEscalationBoundary(root, store, fixture.adapter),
+        routeEscalation: undefined,
         publishHandoff: ({ reason, tickSequence, schedulerGeneration: generation }) => {
           const result = publishFleetReconciliationHandoff({ file, projectId, repository,
             activationLineage, schedulerGeneration: generation, tickSequence, reason,
@@ -395,8 +414,8 @@ describe('fleet escalation delivery', () => {
         },
       };
       const result = await runSchedulerTick(boundary, epochEnv(root));
-      expect(result.fleetEscalation).toMatchObject({ publication: 'submitted', attemptCount: 1, diagnostics: [] });
-      expect(fixture.calls.dispatch).toBe(1);
+      expect(result.fleetEscalation).toMatchObject({ decision: 'no_escalation', publication: 'not_attempted', attemptCount: 0, diagnostics: [] });
+      expect(fixture.calls.dispatch).toBe(0);
       const record = readFleetReconciliationHandoff(file)!;
       if (rows) {
         expect(record.reconciliationCount).toBe(rows.length);
@@ -410,7 +429,7 @@ describe('fleet escalation delivery', () => {
           const rejected = await runFleetEscalationDelivery(invocation(altered, store, fixture.adapter));
           expect(rejected).toMatchObject({ decision: 'invalid_evidence', diagnostics: ['evidence_digest_invalid'] });
         }
-        expect(fixture.calls.dispatch).toBe(1);
+        expect(fixture.calls.dispatch).toBe(0);
       } else {
         expect(record.reconciliations).toBeUndefined();
         // Legacy canonical bytes retain their exact original field order and digest.
@@ -428,7 +447,7 @@ describe('fleet escalation delivery', () => {
     const root = tempRoot();
     const pair = await operatorAssignment(root);
     const evidence = handoff(root);
-    const sent = canonicalFleetEscalationContent(evidence)!.text;
+    const sent = render(evidence)!.text;
     const fixture = adapterFixture();
     const target = worker().identity;
     const dispatches: Parameters<RuntimeAdapter['dispatchInput']>[0][] = [];
@@ -440,7 +459,7 @@ describe('fleet escalation delivery', () => {
         ? { status: 'dispatch_unknown', reason: 'submit_witness_unavailable' }
         : { status: 'dispatched' };
     const draft = mode === 'draft' ? 'operator draft'
-      : mode === 'different-json' ? sent.replace('target_unresolved', 'target_stale')
+      : mode === 'different-json' ? sent.replace('protected', 'unresolved')
         : mode === 'pointer' ? 'You have 1 orchestration message. Run `orca orchestration check`.'
           : sent;
     const adapter: RuntimeAdapter = {
@@ -500,8 +519,8 @@ describe('fleet escalation delivery', () => {
 
   it('derives byte-identical canonical content from equivalent durable evidence', () => {
     const root = tempRoot();
-    const first = canonicalFleetEscalationContent(handoff(root, 'target_unresolved', 1, '2026-08-24T00:00:00.000Z'));
-    const second = canonicalFleetEscalationContent(handoff(root, 'target_unresolved', 1, '2026-08-24T00:01:00.000Z'));
+    const first = render(handoff(root, 'target_unresolved', 1, '2026-08-24T00:00:00.000Z'));
+    const second = render(handoff(root, 'target_unresolved', 1, '2026-08-24T00:01:00.000Z'));
     expect(first).not.toBeNull();
     expect(second).not.toBeNull();
     expect(first?.text).toBe(second?.text);
@@ -509,6 +528,9 @@ describe('fleet escalation delivery', () => {
     expect(first?.text).not.toContain('recordedAtUtc');
     expect(first?.text).not.toContain('invocation');
     expect(first?.bytes).toBeLessThanOrEqual(4_096);
+    expect(first?.text).toContain('orchestrator-pack — Issue #1260 (worker), condition 1:');
+    expect(first?.text).toContain('inspect the current Task/Dispatch');
+    expect(first?.text).not.toMatch(/task-1260|assignment-1260|tickSequence|schedulerGeneration|activationLineage|payloadDigest|[{}\n]/u);
   });
 
   it('fails closed before target resolution for digest-valid credential/token/authenticated-URL metadata', async () => {
@@ -527,7 +549,7 @@ describe('fleet escalation delivery', () => {
     for (const [index, metadata] of sensitive.entries()) {
       const tickSequence = index + 1;
       const evidence = handoff(root, 'target_unresolved', tickSequence, '2026-08-24T00:00:00.000Z', metadata);
-      expect(canonicalFleetEscalationContent(evidence)).toBeNull();
+      expect(render(evidence)).toBeNull();
       const result = await runFleetEscalationDelivery({
         evidence,
         committedReadBack: true,
@@ -580,7 +602,7 @@ describe('fleet escalation delivery', () => {
     expect(adapterSelections).toBe(0);
   });
 
-  it('inherits every current orchestrator_required reason without re-derivation', async () => {
+  it('admits only the two actionable reasons with explicit fresh admission', async () => {
     const root = tempRoot();
     const assignmentStorePath = await operatorAssignment(root);
     const fixture = adapterFixture();
@@ -595,12 +617,13 @@ describe('fleet escalation delivery', () => {
         `reason-${reason}`,
       ));
       expect(result.reason).toBe(reason);
-      expect(result.decision).toBe('publish_attempted');
-      expect(result.publication).toBe('submitted');
-      expect(result.attemptCount).toBe(1);
+      const actionable = reason === 'target_unresolved' || reason === 'dispatch_unknown';
+      expect(result.decision).toBe(actionable ? 'publish_attempted' : 'no_escalation');
+      expect(result.publication).toBe(actionable ? 'submitted' : 'not_attempted');
+      expect(result.attemptCount).toBe(actionable ? 1 : 0);
       expect(result.retryAuthority).toBe('none');
     }
-    expect(fixture.calls.dispatch).toBe(reasons.length);
+    expect(fixture.calls.dispatch).toBe(2);
     expect(fixture.calls.forbidden).toBe(0);
   });
 
@@ -660,7 +683,7 @@ describe('fleet escalation delivery', () => {
 
   it('closes every landed pre-action target refusal as a zero-attempt invalid target', () => {
     const root = tempRoot();
-    const canonical = canonicalFleetEscalationContent(handoff(root));
+    const canonical = render(handoff(root));
     if (!canonical) throw new Error('canonical_fixture_failed');
     for (const reason of OPERATOR_PRIMARY_PRE_ACTION_FAILURES) {
       const fence: OperatorPrimaryTargetFenceResult<OperatorPublicationOutcome> = {
@@ -714,7 +737,7 @@ describe('fleet escalation delivery', () => {
     'conservatively closes entered %s as ambiguous with no retry',
     (reason) => {
       const root = tempRoot();
-      const canonical = canonicalFleetEscalationContent(handoff(root));
+      const canonical = render(handoff(root));
       if (!canonical) throw new Error('canonical_fixture_failed');
       const fence: OperatorPrimaryTargetFenceResult<OperatorPublicationOutcome> = {
         ok: false,
@@ -729,7 +752,7 @@ describe('fleet escalation delivery', () => {
     },
   );
 
-  it('permits duplicate explicit invocations without adding retry or dedup authority', async () => {
+  it('does not replay a legacy diagnostic handoff without fresh admission', async () => {
     const root = tempRoot();
     const assignmentStorePath = await operatorAssignment(root);
     const evidence = handoff(root);
@@ -741,16 +764,14 @@ describe('fleet escalation delivery', () => {
       1,
       'explicit-1',
     ));
-    const second = await runFleetEscalationDelivery(invocation(
-      evidence,
-      assignmentStorePath,
-      fixture.adapter,
-      1,
-      'explicit-2',
-    ));
-    expect(first.contentDigest).toBe(second.contentDigest);
+    const second = await runFleetEscalationDelivery({ ...invocation(
+      evidence, assignmentStorePath, fixture.adapter, 1, 'explicit-2',
+    ), admission: undefined });
+    expect(first.publication).toBe('submitted');
+    expect(second.publication).toBe('not_attempted');
+    expect(second.contentDigest).toBeNull();
     expect(first.invocationId).not.toBe(second.invocationId);
-    expect(fixture.calls.dispatch).toBe(2);
+    expect(fixture.calls.dispatch).toBe(1);
     expect(first.retryAuthority).toBe('none');
     expect(second.retryAuthority).toBe('none');
   });
@@ -789,7 +810,7 @@ describe('fleet escalation delivery', () => {
           escalationCalls += 1;
           expect(evidence?.reason).toBe('observer_untrusted');
           expect(identity.tickSequence).toBe(1);
-          return syntheticEscalation('submitted', identity.tickSequence, 'observer_untrusted');
+          return syntheticEscalation('not_attempted', identity.tickSequence, 'observer_untrusted');
         },
       };
       const observerFailure = mode === 'timeout' ? 'observer_timeout' : 'observer_threw';
@@ -802,8 +823,8 @@ describe('fleet escalation delivery', () => {
         orchestratorRequired: true,
         fleetEscalation: {
           reason: 'observer_untrusted',
-          publication: 'submitted',
-          attemptCount: 1,
+          publication: 'not_attempted',
+          attemptCount: 0,
         },
       });
       const serialized = JSON.stringify({ scheduler: { result: 'epoch-gated-tick', ...result } });
@@ -855,7 +876,7 @@ describe('fleet escalation delivery', () => {
       }),
       fleetEscalation: async ({ expected: identity }) => {
         escalationCalls += 1;
-        return syntheticEscalation('submitted', identity.tickSequence, 'observer_untrusted');
+        return syntheticEscalation('not_attempted', identity.tickSequence, 'observer_untrusted');
       },
     };
     const result = await runSchedulerTick(boundary, epochEnv(root));
@@ -865,7 +886,7 @@ describe('fleet escalation delivery', () => {
       skipped: 0,
       orchestratorRequired: true,
       fleetNudge: { status: 'failed', result: 'observer-untrusted' },
-      fleetEscalation: { publication: 'submitted', attemptCount: 1 },
+      fleetEscalation: { publication: 'not_attempted', attemptCount: 0 },
     });
     expect(escalationCalls).toBe(1);
   });
@@ -877,9 +898,8 @@ describe('fleet escalation delivery', () => {
     ['ambiguous', { status: 'dispatch_unknown', reason: 'synthetic-unknown' } as RuntimeDispatchResult],
   ] as const)('returns each real S3 terminal class through runSchedulerTick (%s)', async (expectedPublication, dispatch) => {
     const root = tempRoot();
-    const assignmentStorePath = expectedPublication === 'not_attempted'
-      ? path.join(root, 'missing-worker-assignments.json')
-      : await operatorAssignment(root);
+    const assignmentStorePath = await operatorAssignment(root);
+    if (expectedPublication === 'not_attempted') rmSync(assignmentStorePath.selectedProjectFile);
     const fixture = dispatch === undefined ? adapterFixture() : adapterFixture({ dispatch });
     const result = await runSchedulerTick(
       schedulerEscalationBoundary(root, assignmentStorePath, fixture.adapter),

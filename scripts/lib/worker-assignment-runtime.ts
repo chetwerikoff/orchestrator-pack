@@ -12,6 +12,7 @@ import {
   withCurrentWorkerAssignmentFence,
   workerAssignmentKey,
   type BriefWorkerAssignment,
+  type RetireWorkerAssignmentResult,
   type WorkerAssignment,
   type WorkerAssignmentRecord,
 } from './worker-assignment-store.ts';
@@ -34,6 +35,15 @@ export interface ResolvedIssueWorkerAssignment extends ResolvedWorkerAssignment 
 export interface WorkerAssignmentReconciliation {
   readonly assignment: WorkerAssignment;
   readonly reason: 'target_unresolved' | 'remote_not_applicable';
+  /** Failure of the observation/progress path, not affirmative dead-row evidence. */
+  readonly internalFailure?: 'assignment_untrusted' | 'runtime_unavailable' | 'target_unresolved'
+    | 'assignment_input_invalid' | 'assignment_store_untrusted' | 'assignment_store_busy'
+    | 'assignment_update_failed' | 'duplicate_runtime_worker';
+  /** Evidence from an actual retirement attempt, not inferred from progress counters. */
+  readonly retirementFailure?: {
+    readonly result: Extract<RetireWorkerAssignmentResult, { readonly ok: false }>;
+    readonly terminalMailSettled: boolean;
+  };
 }
 
 export interface AssignmentTerminalLifecycleSnapshot {
