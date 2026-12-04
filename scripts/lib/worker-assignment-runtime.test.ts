@@ -16,6 +16,7 @@ import {
 } from './worker-assignment-store.ts';
 import {
   admitCurrentWorkerAssignmentReplacement,
+  observeCurrentWorkerAssignmentLifecycle,
   resolveCurrentWorkerAssignmentBindings,
   resolveCurrentWorkerAssignmentTarget,
 } from './worker-assignment-runtime.ts';
@@ -250,6 +251,39 @@ describe('real Orca assignment target resolution', () => {
       const operation = `${call[0]?.[0] ?? ''} ${call[0]?.[1] ?? ''}`;
       return operation === 'terminal close' || operation === 'terminal release';
     })).toBe(false);
+  });
+
+  it('retains a parked exact live terminal without making it actionable or replaceable (#2936)', async () => {
+    const file = assignmentFile();
+    const assignment = await publish(file, { bindingKey: 'dispatch-parked' });
+    const terminal = {
+      handle: 'term-parked', incarnationId: 'generation-parked',
+      worktreePath: '/tmp/worktree-parked', status: 'running',
+    };
+    const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
+      if (args.slice(0, 2).join(' ') === 'orchestration worker-show') return { ok: true, result: {
+        dispatch: { status: 'dispatched', last_heartbeat_at: currentOrcaHeartbeat(11 * 60_000) },
+        worker: { agent_terminal_handle: terminal.handle, state: 'ready', stage: 'input_accepted' },
+        terminal: { handle: terminal.handle, incarnationId: terminal.incarnationId },
+        observation: { exactWorker: true, status: 'live' },
+      } };
+      if (args.slice(0, 2).join(' ') === 'terminal show') return { ok: true, result: { terminal } };
+      return { ok: false, error: { code: 'unexpected_operation', message: args.join(' ') } };
+    });
+    const adapter = new OrcaTaskRuntimeAdapter({ runJson: runJson as never });
+    expect(observeCurrentWorkerAssignmentLifecycle({ file, expected: assignment, adapter })).toEqual({
+      status: 'live_unready', assignment,
+      identity: { runtime: 'orca', id: terminal.handle, generation: terminal.incarnationId },
+    });
+    expect(resolveCurrentWorkerAssignmentTarget({ file, expected: assignment, adapter })).toEqual({ status: 'target_unresolved' });
+    const proveTerminalGone = vi.fn(async () => ({
+      taskId: assignment.taskId, dispatchId: assignment.bindingKey,
+      dispatchState: 'failed' as const, workerAbsent: true as const,
+    }));
+    expect(await admitCurrentWorkerAssignmentReplacement({
+      file, expected: assignment, adapter, requestedTerminalId: terminal.handle, proveTerminalGone,
+    })).toEqual({ status: 'target_unresolved' });
+    expect(proveTerminalGone).not.toHaveBeenCalled();
   });
 
   it('keeps ready + input_accepted without heartbeat unresolved and non-replaceable', async () => {

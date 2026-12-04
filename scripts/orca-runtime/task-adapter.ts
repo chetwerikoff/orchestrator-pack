@@ -37,6 +37,7 @@ import {
   resolveWakeSupervisorStateRoot,
 } from '../pr2-foundation/wake-supervisor-state-root.ts';
 import type { WorkerAssignment } from '../lib/worker-assignment-store.ts';
+import { lastFleetParkedLine } from '../fleet/fleet-sweep.ts';
 
 function usesNativePtyFallback(generation: string): boolean {
   return generation.includes('@@');
@@ -58,7 +59,7 @@ type OrcaWorkerShowResult = Readonly<{
     state?: string | null;
     stage?: string | null;
   }>;
-  terminal?: Readonly<{ handle?: string | null }> | null;
+  terminal?: Readonly<{ handle?: string | null; incarnationId?: string | null }> | null;
   observation?: Readonly<{ exactWorker?: boolean; status?: string }>;
   terminalResource?: Readonly<{
     terminalHandle?: string | null;
@@ -78,6 +79,7 @@ type OrcaTerminalListResult = Readonly<{
 type OrcaAssignmentActivity = 'active' | 'inactive' | 'unresolved';
 type OrcaAssignmentLifecycleObservation =
   | { readonly kind: 'active'; readonly worker: RuntimeWorker }
+  | { readonly kind: 'live_unready'; readonly identity: RuntimeWorkerIdentity }
   | {
       readonly kind: 'terminal';
       readonly released: boolean;
@@ -268,7 +270,8 @@ function parseOrcaWorkerShowResult(input: unknown): OrcaWorkerShowResult | null 
 
   const terminal = input.terminal;
   if (terminal !== undefined && terminal !== null) {
-    if (!isRecord(terminal) || !hasNullableStringField(terminal, 'handle')) return null;
+    if (!isRecord(terminal) || !hasNullableStringField(terminal, 'handle')
+      || !hasNullableStringField(terminal, 'incarnationId')) return null;
   }
 
   const resource = input.terminalResource;
@@ -594,6 +597,51 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
   }
 
   /**
+   * An exact still-dispatched terminal can outlive its activity heartbeat while
+   * its worker waits. This is observation only: never mark it assignment-owned
+   * or return it from resolveAssignmentWorker (the action-admission boundary).
+   */
+  #observeLiveUnreadyAssignment(
+    parsed: OrcaWorkerShowResult,
+    options: RuntimeCallOptions,
+  ): RuntimeResult<OrcaAssignmentLifecycleObservation> {
+    const unresolved = () => runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
+    const lifecycle = normalizedWorkerLifecycle(parsed);
+    if (lifecycle.dispatchStatus !== 'dispatched'
+      || !['live', 'running'].includes(lifecycle.observationStatus)
+      || TERMINAL_WORKER_STATES.has(lifecycle.workerState)) return unresolved();
+    const handle = parsed.terminal?.handle?.trim();
+    const workerHandle = parsed.worker?.agent_terminal_handle?.trim();
+    if (!handle || (workerHandle && workerHandle !== handle)) return unresolved();
+
+    const shown = this.#run<{ terminal?: OrcaTerminalSummary }>(
+      ['terminal', 'show', '--terminal', handle], options,
+    );
+    if (!shown.ok) return unresolved();
+    const terminal = shown.result?.terminal;
+    const generation = terminal?.incarnationId?.trim() || terminal?.ptyId?.trim();
+    const observedGeneration = parsed.terminal?.incarnationId?.trim();
+    if (!terminal || terminal.handle?.trim() !== handle || terminal.status !== 'running'
+      || !terminal.worktreePath?.trim() || !generation
+      || (observedGeneration && observedGeneration !== generation)) return unresolved();
+    const identity: RuntimeWorkerIdentity = { runtime: 'orca', id: handle, generation };
+
+    // A valid earlier heartbeat proves the prompt was actually taken up.
+    // Without one, distinguish a positive final PARKED observation from a
+    // never-started, merely prompt-accepted terminal. Idle alone in that
+    // latter case is not evidence that the worker ever began its Task.
+    const heartbeat = parseOrcaHeartbeatTimestamp(lifecycle.lastHeartbeatAt);
+    if (heartbeat === null || heartbeat > Date.now()) {
+      const screen = super.readBoundedOutput({ worker: identity, screen: true }, options);
+      if (screen.status !== 'ok' || screen.value.source !== 'screen'
+        || screen.value.terminalState !== 'running'
+        || !sameRuntimeWorker(screen.value.worker, identity)
+        || !lastFleetParkedLine(screen.value.lines.join('\n'))) return unresolved();
+    }
+    return { status: 'ok', value: { kind: 'live_unready', identity } };
+  }
+
+  /**
    * Action-free lifecycle observation for the scheduler-owned assignment sweep.
    * No terminal-mail ledger write or send occurs before this method returns.
    */
@@ -630,7 +678,7 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
     }
     const activity = classifyWorkerLifecycle(parsed);
     if (activity === 'unresolved') {
-      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
+      return this.#observeLiveUnreadyAssignment(parsed, options);
     }
     if (activity === 'inactive') {
       const released = parsed.observation?.status?.trim().toLowerCase() === 'exited'

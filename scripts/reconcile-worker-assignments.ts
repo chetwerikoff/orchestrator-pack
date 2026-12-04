@@ -24,6 +24,7 @@ import { sameRuntimeWorker, type RuntimeAdapter } from './runtime/contracts.ts';
 
 export interface WorkerAssignmentReconciliationCounts {
   readonly observed: number;
+  /** Positively observed live assignments, including non-actionable parked workers. */
   readonly active: number;
   readonly terminal: number;
   readonly gone: number;
@@ -283,7 +284,7 @@ export async function reconcileWorkerAssignments(
     });
     counts.observed += 1;
 
-    if (observation.status === 'active') {
+    if (observation.status === 'active' || observation.status === 'live_unready') {
       counts.active += 1;
       let activeAssignment = observation.assignment;
       if (activeAssignment.deadObservationTicks !== undefined) {
@@ -294,7 +295,7 @@ export async function reconcileWorkerAssignments(
         if (!reset.ok) {
           if (reset.reason === 'assignment_stale') counts.stale += 1;
           else counts.unresolved += 1;
-          addReconciliation(reconciliations, activeAssignment);
+          if (observation.status === 'active') addReconciliation(reconciliations, activeAssignment);
           if (counts.observed % batchSize === 0 && input.betweenBatches) {
             await input.betweenBatches();
             counts.mailTurns += 1;
@@ -303,7 +304,9 @@ export async function reconcileWorkerAssignments(
         }
         activeAssignment = reset.assignment;
       }
-      if (isNumberedWorkerPartition(activeAssignment)) {
+      // The retained live-but-unready observation is deliberately excluded
+      // from mail/observer/nudge bindings; it cannot authorize any action.
+      if (observation.status === 'active' && isNumberedWorkerPartition(activeAssignment)) {
         if (workers.some((candidate) => sameRuntimeWorker(candidate.identity, observation.worker.identity))) {
           counts.unresolved += 1;
           addReconciliation(reconciliations, activeAssignment);

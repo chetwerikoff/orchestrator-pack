@@ -802,6 +802,44 @@ describe('Issue #2106 bounded scheduler assignment lifecycle reconciliation', ()
     )).toBeNull();
   });
 
+  it('does not escalate a retained parked live worker, but escalates when its exact terminal becomes unobservable (#2936)', async () => {
+    const { store, ledger } = fixture();
+    const published = await publishCurrentWorkerAssignment({ file: store, repository: REPOSITORY,
+      issueNumber: 2936, taskId: 'task-parked', kind: 'local', provider: 'orca',
+      bindingKey: 'dispatch-parked', role: 'worker' });
+    if (!published.ok) throw new Error(published.reason);
+    const terminal = { handle: 'term-parked', incarnationId: 'generation-parked',
+      worktreePath: '/tmp/worktree-parked', status: 'running' };
+    let observable = true;
+    const calls: string[] = [];
+    const adapter = new OrcaTaskRuntimeAdapter({ runJson: ((args: readonly string[]): OrcaJsonResponse => {
+      const operation = args.slice(0, 2).join(' ');
+      calls.push(operation);
+      if (operation === 'orchestration worker-show') return { ok: true, result: {
+        dispatch: { status: 'dispatched',
+          last_heartbeat_at: new Date(Date.now() - 11 * 60_000).toISOString() },
+        worker: { agent_terminal_handle: terminal.handle, state: 'ready', stage: 'input_accepted' },
+        terminal: { handle: terminal.handle, incarnationId: terminal.incarnationId },
+        observation: { exactWorker: true, status: 'live' },
+      } };
+      if (operation === 'terminal show' && observable) return { ok: true, result: { terminal } };
+      return { ok: false, error: { code: 'terminal_not_found', message: 'synthetic unavailable' } };
+    }) as never });
+    const sweep = () => reconcileWorkerAssignments({ file: store, repository: REPOSITORY,
+      adapter, terminalMailDeps: { ledgerPath: ledger, deliverMessage: null } });
+    for (let tick = 0; tick < 3; tick += 1) {
+      const result = await sweep();
+      expect(result).toMatchObject({ status: 'ok', bindings: [], reconciliations: [],
+        counts: { observed: 1, active: 1, unresolved: 0, retired: 0, terminal: 0, gone: 0 } });
+      expect(currentWorkerAssignmentByDeliverable(store, 'task-parked', 'dispatch-parked')).toEqual(published.assignment);
+    }
+    observable = false;
+    expect((await sweep()).reconciliations).toEqual([
+      { assignment: published.assignment, reason: 'target_unresolved' },
+    ]);
+    expect(calls).toEqual(Array.from({ length: 4 }, () => ['orchestration worker-show', 'terminal show']).flat());
+  });
+
   it('does not age out generic unknown lifecycle evidence', async () => {
     const { store } = fixture();
     const published = await publishCurrentWorkerAssignment({

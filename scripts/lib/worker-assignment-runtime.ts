@@ -4,6 +4,7 @@ import {
   type RuntimeCallOptions,
   type RuntimeResult,
   type RuntimeWorker,
+  type RuntimeWorkerIdentity,
 } from '../runtime/contracts.ts';
 import {
   assignmentStillCurrent,
@@ -53,6 +54,7 @@ export interface AssignmentTerminalLifecycleSnapshot {
  */
 export type RuntimeAssignmentLifecycleObservation =
   | { readonly kind: 'active'; readonly worker: RuntimeWorker }
+  | { readonly kind: 'live_unready'; readonly identity: RuntimeWorkerIdentity }
   | {
       readonly kind: 'terminal';
       readonly released: boolean;
@@ -70,6 +72,8 @@ type AssignmentLifecycleObservingAdapter = RuntimeAdapter & {
 
 export type WorkerAssignmentLifecycleObservation =
   | { readonly status: 'active'; readonly assignment: WorkerAssignmentRecord; readonly worker: RuntimeWorker }
+  /** Positive terminal observation, not an actionable worker binding. */
+  | { readonly status: 'live_unready'; readonly assignment: WorkerAssignmentRecord; readonly identity: RuntimeWorkerIdentity }
   | {
       readonly status: 'terminal';
       readonly assignment: WorkerAssignmentRecord;
@@ -217,6 +221,13 @@ export function observeCurrentWorkerAssignmentLifecycle(input: {
       ...(observed.value.snapshot ? { snapshot: observed.value.snapshot } : {}),
       ...(observed.value.workerId?.trim() ? { workerId: observed.value.workerId.trim() } : {}),
     };
+  }
+  if (observed.value.kind === 'live_unready') {
+    const identity = observed.value.identity;
+    if (!identity || identity.runtime !== input.adapter.id || !identity.id.trim() || !identity.generation.trim()) {
+      return { status: 'target_unresolved' };
+    }
+    return { status: 'live_unready', assignment: current, identity };
   }
   if (observed.value.kind !== 'active' || !observed.value.worker) {
     return { status: 'target_unresolved' };
