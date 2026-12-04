@@ -4346,7 +4346,7 @@ The words Firefighter universal appear here only as prose.`;
       expect(fixture.calls.filter((call) => call.argv[2] === 'create').map((call) => call.argv)).toEqual(
         providerTopLevel ? [] : [[
           'orca', 'worktree', 'create', '--repo', 'id:6f030d40', '--name', 'wt',
-          '--issue', '1479', '--setup', 'run', '--activate', '--json',
+          '--issue', '1479', '--setup', 'run', '--json',
         ]],
       );
     }
@@ -4585,7 +4585,7 @@ The words Firefighter universal appear here only as prose.`;
     });
     expect(fixture.calls[4]?.argv).toEqual([
       'orca', 'worktree', 'create', '--repo', 'id:orca-repo-1', '--name', 'wt',
-      '--issue', '1479', '--setup', 'run', '--activate', '--json',
+      '--issue', '1479', '--setup', 'run', '--json',
     ]);
   });
 
@@ -4610,7 +4610,7 @@ The words Firefighter universal appear here only as prose.`;
     expect(result).toMatchObject({ status: 'ok', value: { setupWitness: 'same_invocation_complete' } });
     expect(fixture.calls[4]?.argv).toEqual([
       'orca', 'worktree', 'create', '--repo', 'id:orca-repo-1', '--name', 'wt',
-      '--base-branch', 'main', '--no-parent', '--setup', 'run', '--activate', '--json',
+      '--base-branch', 'main', '--no-parent', '--setup', 'run', '--json',
     ]);
     expect(fixture.calls[5]?.argv).toEqual([
       'orca', 'terminal', 'wait', '--terminal', 'setup-term', '--for', 'exit', '--timeout-ms', '120000', '--json',
@@ -4995,7 +4995,7 @@ The words Firefighter universal appear here only as prose.`;
     expect(calls.filter((argv) => argv[2] === 'prune')).toEqual([]);
     expect(calls[4]).toEqual([
       'orca', 'worktree', 'create', '--repo', 'id:orca-repo-1', '--name', 'manager-2024',
-      '--base-branch', 'origin/main', '--issue', '2024', '--setup', 'run', '--activate', '--json',
+      '--base-branch', 'origin/main', '--issue', '2024', '--setup', 'run', '--json',
     ]);
   });
 
