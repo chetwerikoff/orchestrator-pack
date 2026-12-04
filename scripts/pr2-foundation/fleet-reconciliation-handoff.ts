@@ -4,6 +4,7 @@ import {
   appendFileSync,
   constants,
   statSync,
+  fstatSync,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -254,7 +255,8 @@ function validEpisodeMemory(value: unknown, projectId: string, repository: strin
     && new Set(state.rows.map((row) => row.number)).size === state.rows.length;
 }
 function persistEpisodeMemory(file: string, memory: FleetEpisodeMemory): boolean {
-  const bytes = JSON.stringify(memory) + '\n';
+  const payload = JSON.stringify(memory);
+  const bytes = JSON.stringify({ memory, digest: createHash('sha256').update(payload, 'utf8').digest('hex') }) + '\n';
   if (Buffer.byteLength(bytes, 'utf8') > EPISODE_MAX_BYTES || !validEpisodeMemory(memory, memory.projectId, memory.repository)) return false;
   const directory = path.dirname(file);
   const temporary = path.join(directory, `.${randomUUID()}.episodes.tmp`);
@@ -279,6 +281,8 @@ export function observeFleetEpisodes(input: {
   readonly repository: string;
   readonly conditions: readonly FleetEpisodeCondition[];
   readonly cleared: (condition: FleetEpisodeCondition) => boolean;
+  /** Keep a previously observed, unsent unknown dispatch eligible only with a fresh exact binding. */
+  readonly retainAction?: (condition: FleetEpisodeCondition) => boolean;
   readonly defectLog?: string;
   readonly diagnostic: (message: string) => void;
 }): { readonly eligible: readonly FleetEpisodeRow[]; readonly reserve: (number: number) => boolean } | null {
@@ -295,9 +299,12 @@ export function observeFleetEpisodes(input: {
       state = { version: 1, projectId: input.projectId, repository: input.repository, tick: 0, nextNumber: 1, rows: [] };
     } else {
       if (statSync(file).size > EPISODE_MAX_BYTES) throw new Error('episode_memory_oversize');
-      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-      if (!validEpisodeMemory(parsed, input.projectId, input.repository)) throw new Error('episode_memory_invalid');
-      state = parsed;
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { memory?: unknown; digest?: unknown } | null;
+      if (!parsed || typeof parsed.digest !== 'string' || !validEpisodeMemory(parsed.memory, input.projectId, input.repository)
+        || parsed.digest !== createHash('sha256').update(JSON.stringify(parsed.memory), 'utf8').digest('hex')) {
+        throw new Error('episode_memory_invalid');
+      }
+      state = parsed.memory;
     }
   } catch {
     input.diagnostic('fleet escalation episode memory missing or untrusted; inspect existing project state');
@@ -310,6 +317,13 @@ export function observeFleetEpisodes(input: {
       continue;
     }
     current.set(fleetEpisodeKey(condition), condition);
+  }
+  for (const row of state.rows) {
+    const key = fleetEpisodeKey(row);
+    if (row.action && !row.reserved && !current.has(key) && input.retainAction?.(row)) {
+      const { number, streak, lastObserved, reserved, ...condition } = row;
+      current.set(key, condition);
+    }
   }
   const tick = state.tick + 1;
   let nextNumber = state.nextNumber;
@@ -347,17 +361,21 @@ export function observeFleetEpisodes(input: {
       continue;
     }
     let fd: number;
-    try { fd = openSync(input.defectLog, constants.O_WRONLY | constants.O_APPEND); }
+    try {
+      if (!statSync(input.defectLog).isFile()) throw new Error('defect_log_not_file');
+      fd = openSync(input.defectLog, constants.O_WRONLY | constants.O_APPEND);
+    }
     catch {
       input.diagnostic('shared defect log unavailable; check existing destination; reason=' + row.cause);
       continue;
     }
     try {
+      if (!fstatSync(fd).isFile()) throw new Error('defect_log_not_file');
       if (!reserve(row.number)) continue;
       // No raw task/assignment/Dispatch values in the shared log. The stable
       // condition number identifies the exact subject in private project state.
       const project = /^[a-zA-Z0-9_.-]{1,128}$/u.test(input.projectId) ? input.projectId : '[redacted]';
-      appendFileSync(fd, '\n' + new Date().toISOString() + ' fleet-scheduler defect reason=' + row.cause
+      appendFileSync(fd, new Date().toISOString() + ' fleet-scheduler defect reason=' + row.cause
         + ' project=' + project + ' condition=' + row.number
         + (row.subject ? ' issue=' + row.subject.issueNumber : '') + '\n', 'utf8');
       fsyncSync(fd);
