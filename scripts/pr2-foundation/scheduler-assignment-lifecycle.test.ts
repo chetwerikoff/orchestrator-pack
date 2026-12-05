@@ -849,6 +849,45 @@ describe('Issue #2106 bounded scheduler assignment lifecycle reconciliation', ()
     )).toBeNull();
   });
 
+  it('does not escalate a retained parked live worker, but escalates when its exact terminal becomes unobservable (#2936)', async () => {
+    const { store, ledger } = fixture();
+    const published = await publishCurrentWorkerAssignment({ file: store, repository: REPOSITORY,
+      issueNumber: 2936, taskId: 'task-parked', kind: 'local', provider: 'orca',
+      bindingKey: 'dispatch-parked', role: 'worker' });
+    if (!published.ok) throw new Error(published.reason);
+    const terminal = { handle: 'term-parked', incarnationId: 'generation-parked',
+      worktreePath: '/tmp/worktree-parked', status: 'running' };
+    let observable = true;
+    const calls: string[] = [];
+    const adapter = new OrcaTaskRuntimeAdapter({ runJson: ((args: readonly string[]): OrcaJsonResponse => {
+      const operation = args.slice(0, 2).join(' ');
+      calls.push(operation);
+      if (operation === 'orchestration worker-show') return { ok: true, result: {
+        dispatch: { status: 'dispatched',
+          last_heartbeat_at: new Date(Date.now() - 11 * 60_000).toISOString() },
+        worker: { agent_terminal_handle: terminal.handle, state: 'ready', stage: 'input_accepted' },
+        terminal: { handle: terminal.handle, incarnationId: terminal.incarnationId },
+        observation: { exactWorker: true, status: 'live' },
+      } };
+      if (operation === 'terminal show' && observable) return { ok: true, result: { terminal } };
+      return { ok: false, error: { code: 'terminal_not_found', message: 'synthetic unavailable' } };
+    }) as never });
+    const sweep = () => reconcileWorkerAssignments({ file: store, repository: REPOSITORY,
+      adapter, terminalMailDeps: { ledgerPath: ledger, deliverMessage: null } });
+    for (let tick = 0; tick < 3; tick += 1) {
+      const result = await sweep();
+      expect(result).toMatchObject({ status: 'ok', bindings: [], reconciliations: [],
+        liveUnreadyAssignments: [published.assignment],
+        counts: { observed: 1, active: 1, unresolved: 0, retired: 0, terminal: 0, gone: 0 } });
+      expect(currentWorkerAssignmentByDeliverable(store, 'task-parked', 'dispatch-parked')).toEqual(published.assignment);
+    }
+    observable = false;
+    expect((await sweep()).reconciliations).toEqual([
+      { assignment: published.assignment, reason: 'target_unresolved', internalFailure: 'target_unresolved' },
+    ]);
+    expect(calls).toEqual(Array.from({ length: 4 }, () => ['orchestration worker-show', 'terminal show']).flat());
+  });
+
   it('does not age out generic unknown lifecycle evidence', async () => {
     const { store } = fixture();
     const published = await publishCurrentWorkerAssignment({
@@ -1072,8 +1111,9 @@ function episodeFixture(projectId = 'leopoker') {
     startupReason?: FleetReconciliationReason;
     afterSweep?: () => void;
     interrupt?: boolean;
+    lifecycleAdapter?: OrcaTaskRuntimeAdapter;
   } = {}): Promise<SchedulerBoundary> {
-    const sweep = await reconcileWorkerAssignments({ file: store, repository, adapter,
+    const sweep = await reconcileWorkerAssignments({ file: store, repository, adapter: options.lifecycleAdapter ?? adapter,
       terminalMailDeps: { ledgerPath: ledger, deliverMessage: null } });
     const bindings = buildFleetAssignmentBindings(sweep.bindings);
     if (!bindings) throw new Error('fixture binding collision');
@@ -1289,6 +1329,50 @@ describe('Issue #2928 fresh scheduler episode regression', () => {
     expect(f.paneTexts).toHaveLength(2);
     expect(f.paneTexts[0]).not.toEqual(f.paneTexts[1]);
     expect(f.defects()).toEqual([]);
+  });
+
+  it('keeps an exact parked live terminal out of target_unresolved publication and clears its prior dead protection episode (#2936)', async () => {
+    const f = episodeFixture();
+    f.seed([f.row], f.row);
+    f.settle(f.row);
+    expect((await f.tick()).fleetEscalation).toMatchObject({ reason: 'target_unresolved', publication: 'submitted', attemptCount: 1 });
+    const terminal = { handle: 'term-parked', incarnationId: 'generation-parked',
+      worktreePath: f.root, status: 'running' };
+    let observable = true;
+    const lifecycleAdapter = new OrcaTaskRuntimeAdapter({ runJson: ((args: readonly string[]): OrcaJsonResponse => {
+      const operation = args.slice(0, 2).join(' ');
+      if (operation === 'orchestration worker-show') return { ok: true, result: {
+        dispatch: { status: 'dispatched', last_heartbeat_at: new Date(Date.now() - 11 * 60_000).toISOString() },
+        worker: { agent_terminal_handle: terminal.handle, state: 'ready', stage: 'input_accepted' },
+        terminal: { handle: terminal.handle, incarnationId: terminal.incarnationId },
+        observation: { exactWorker: true, status: 'live' },
+      } };
+      if (operation === 'terminal show' && observable) return { ok: true, result: { terminal } };
+      return { ok: false, error: { code: 'terminal_not_found', message: 'synthetic unavailable' } };
+    }) as never });
+    for (let n = 0; n < 5; n += 1) {
+      const result = await f.tick({ lifecycleAdapter });
+      expect(result.assignmentLifecycleSweep).toMatchObject({ status: 'ok', bindings: [],
+        liveUnreadyAssignments: [f.row], reconciliations: [], counts: { active: 1, unresolved: 0, retired: 0 } });
+      expect(result.orchestratorRequired).toBeFalsy();
+      expect(result.fleetEscalation).toBeUndefined();
+      expect(f.current()).toEqual(f.row);
+      expect(f.paneTexts).toHaveLength(1);
+    }
+    expect(JSON.parse(readFileSync(f.episodeFile, 'utf8')).memory.rows).toEqual([]);
+    observable = false;
+    const missing = await f.tick({ lifecycleAdapter });
+    expect(missing.assignmentLifecycleSweep?.reconciliations).toEqual([
+      { assignment: f.row, reason: 'target_unresolved', internalFailure: 'target_unresolved' },
+    ]);
+    expect(missing.fleetEscalation).toMatchObject({ reason: 'target_unresolved', publication: 'not_attempted', attemptCount: 0 });
+    expect(f.paneTexts).toHaveLength(1);
+    // Positive live observation ended the old dead/protected episode;
+    // a newly established actual protected retirement is independently eligible.
+    expect((await f.tick()).fleetEscalation).toMatchObject({ reason: 'target_unresolved', publication: 'submitted', attemptCount: 1 });
+    expect(f.paneTexts).toHaveLength(2);
+    await f.tick();
+    expect(f.paneTexts).toHaveLength(2);
   });
 
   it('settled-mail direct success is silent and unknown owner protection never acquires an action', async () => {

@@ -917,7 +917,14 @@ export function createSchedulerEpisodeRouter(input: {
           sameWorkerAssignmentIdentity(row, assignment) && assignment.issueNumber === row.issueNumber);
         // An active exact binding proves the dead/protected or missing-binding
         // condition cleared. A missing journal outcome alone never clears unknown dispatch.
-        return Boolean(active && healthyObserver && (!condition.cause.startsWith('assignment_retire_')));
+        const liveUnready = input.sweep?.status === 'ok'
+          && input.sweep.liveUnreadyAssignments?.some((assignment) =>
+            sameWorkerAssignmentIdentity(row, assignment) && assignment.issueNumber === row.issueNumber);
+        // Positive parked-terminal evidence clears a missing-target/dead
+        // protection condition without creating an actionable fleet binding.
+        const recoveredTarget = liveUnready && condition.reason === 'target_unresolved'
+          && (condition.cause === 'target_unresolved' || condition.cause === 'assignment_protected');
+        return Boolean((active || recoveredTarget) && healthyObserver && (!condition.cause.startsWith('assignment_retire_')));
       }
       if (condition.reason === 'runtime_unavailable' || condition.reason === 'assignment_untrusted') {
         return !startupReason && input.sweep?.status === 'ok' && Boolean(trustedRows)

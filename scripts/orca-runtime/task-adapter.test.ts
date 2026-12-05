@@ -1614,6 +1614,69 @@ describe('Orca assignment resolution', () => {
     expect(runJson).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { label: 'parked with stale heartbeat', heartbeat: currentOrcaHeartbeat(11 * 60_000), screen: 'PARKED on architect measurement', expected: true },
+    { label: 'idle with stale heartbeat', heartbeat: currentOrcaHeartbeat(11 * 60_000), screen: 'step complete', expected: true },
+    { label: 'explicit park without heartbeat', heartbeat: null, screen: 'PARKED on architect measurement', expected: true },
+    { label: 'never started', heartbeat: null, screen: 'prompt only', expected: false },
+  ])('observes $label without granting action admission (#2936)', ({ heartbeat, screen, expected }) => {
+    const terminal = {
+      handle: 'term-active', incarnationId: 'generation-active',
+      worktreePath: '/tmp/worktree-active', title: 'synthetic worker', status: 'running',
+    };
+    const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
+      const operation = args.slice(0, 2).join(' ');
+      if (operation === 'orchestration worker-show') return { ok: true, result: {
+        ...producerBackedActiveWorkerShow(),
+        dispatch: { status: 'dispatched', last_heartbeat_at: heartbeat },
+        terminal: { handle: terminal.handle, incarnationId: terminal.incarnationId },
+      } };
+      if (operation === 'terminal show') return { ok: true, result: { terminal } };
+      if (operation === 'terminal list') return { ok: true, result: { terminals: [terminal] } };
+      if (operation === 'terminal read') return { ok: true, result: {
+        terminal: { handle: terminal.handle, status: 'running', source: 'screen',
+          tail: [screen], nextCursor: '1' },
+      } };
+      return { ok: false, error: { code: 'unexpected_operation', message: operation } };
+    });
+    const adapter = new OrcaTaskRuntimeAdapter({ runJson: runJson as never });
+    const input = { provider: 'orca', bindingKey: 'dispatch-active' };
+    expect(adapter.observeAssignmentLifecycle(input)).toEqual(expected
+      ? { status: 'ok', value: { kind: 'live_unready',
+        identity: { runtime: 'orca', id: terminal.handle, generation: terminal.incarnationId } } }
+      : { status: 'failed', operation: 'resolve_assignment_worker', reason: 'assignment_target_unresolved' });
+    expect(adapter.resolveAssignmentWorker(input)).toEqual({
+      status: 'failed', operation: 'resolve_assignment_worker', reason: 'assignment_target_unresolved',
+    });
+    expect(runJson.mock.calls.every(([args]) => ['orchestration worker-show', 'terminal show',
+      'terminal list', 'terminal read'].includes(args.slice(0, 2).join(' ')))).toBe(true);
+  });
+
+  it.each(['missing', 'exited', 'foreign-handle', 'foreign-incarnation', 'missing-generation'] as const)(
+    'retains unresolved for a stale-heartbeat terminal that is %s (#2936)', (mode) => {
+      const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
+        if (args.slice(0, 2).join(' ') === 'orchestration worker-show') return { ok: true, result: {
+          ...producerBackedActiveWorkerShow(),
+          dispatch: { status: 'dispatched', last_heartbeat_at: currentOrcaHeartbeat(11 * 60_000) },
+          terminal: { handle: 'term-active', incarnationId: 'generation-active' },
+        } };
+        if (args.slice(0, 2).join(' ') === 'terminal show' && mode !== 'missing') return {
+          ok: true, result: { terminal: {
+            handle: mode === 'foreign-handle' ? 'term-other' : 'term-active',
+            incarnationId: mode === 'foreign-incarnation' ? 'generation-other'
+              : mode === 'missing-generation' ? undefined : 'generation-active',
+            worktreePath: '/tmp/worktree-active', status: mode === 'exited' ? 'exited' : 'running',
+          } },
+        };
+        return { ok: false, error: { code: 'terminal_not_found', message: 'synthetic missing terminal' } };
+      });
+      const adapter = new OrcaTaskRuntimeAdapter({ runJson: runJson as never });
+      expect(adapter.observeAssignmentLifecycle({ provider: 'orca', bindingKey: 'dispatch-active' })).toEqual({
+        status: 'failed', operation: 'resolve_assignment_worker', reason: 'assignment_target_unresolved',
+      });
+    },
+  );
+
   it('rejects ready + input_accepted with no heartbeat because prompt acceptance is not activity proof', () => {
     const runJson = vi.fn((): OrcaJsonResponse => ({
       ok: true,

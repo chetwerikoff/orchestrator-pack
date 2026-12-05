@@ -24,6 +24,7 @@ import { sameRuntimeWorker, type RuntimeAdapter } from './runtime/contracts.ts';
 
 export interface WorkerAssignmentReconciliationCounts {
   readonly observed: number;
+  /** Positively observed live assignments, including non-actionable parked workers. */
   readonly active: number;
   readonly terminal: number;
   readonly gone: number;
@@ -41,6 +42,8 @@ export type WorkerAssignmentLifecycleSweepResult =
   | {
       readonly status: 'ok';
       readonly bindings: readonly ResolvedWorkerAssignment[];
+      /** Fresh positive observation only; never a mail or nudge binding. */
+      readonly liveUnreadyAssignments?: readonly WorkerAssignmentRecord[];
       readonly reconciliations: readonly WorkerAssignmentReconciliation[];
       readonly counts: WorkerAssignmentReconciliationCounts;
     }
@@ -100,7 +103,8 @@ function addReconciliation(
   // retain the pre-role worker-compatible treatment.
   if (!isNumberedAssignment(assignment) || assignment.role === 'orchestrator') return;
   if (reconciliations.some((candidate) => candidate.assignment.assignmentId === assignment.assignmentId
-    && candidate.assignment.generation === assignment.generation)) return;
+    && candidate.assignment.generation === assignment.generation
+    && candidate.reason === reason)) return;
   reconciliations.push({ assignment, reason, ...(retirementFailure ? { retirementFailure } : {}),
     ...(internalFailure ? { internalFailure } : {}) });
 }
@@ -276,6 +280,7 @@ export async function reconcileWorkerAssignments(
   // turns keeps the worst-case serialized lifecycle window at 8 seconds.
   const batchSize = Math.max(1, Math.min(2, Math.floor(input.batchSize ?? 2)));
   const bindings: ResolvedWorkerAssignment[] = [];
+  const liveUnreadyAssignments: WorkerAssignmentRecord[] = [];
   const workers = [] as ResolvedWorkerAssignment['worker'][];
   const reconciliations: WorkerAssignmentReconciliation[] = [];
 
@@ -295,7 +300,7 @@ export async function reconcileWorkerAssignments(
     });
     counts.observed += 1;
 
-    if (observation.status === 'active') {
+    if (observation.status === 'active' || observation.status === 'live_unready') {
       counts.active += 1;
       let activeAssignment = observation.assignment;
       if (activeAssignment.deadObservationTicks !== undefined) {
@@ -317,7 +322,9 @@ export async function reconcileWorkerAssignments(
         }
         activeAssignment = reset.assignment;
       }
-      if (isNumberedWorkerPartition(activeAssignment)) {
+      if (observation.status === 'live_unready') {
+        liveUnreadyAssignments.push(activeAssignment);
+      } else if (isNumberedWorkerPartition(activeAssignment)) {
         if (workers.some((candidate) => sameRuntimeWorker(candidate.identity, observation.worker.identity))) {
           counts.unresolved += 1;
           addReconciliation(reconciliations, activeAssignment, 'target_unresolved', undefined, 'duplicate_runtime_worker');
@@ -422,6 +429,7 @@ export async function reconcileWorkerAssignments(
   return {
     status: 'ok',
     bindings,
+    ...(liveUnreadyAssignments.length > 0 ? { liveUnreadyAssignments } : {}),
     reconciliations,
     counts: counts as unknown as WorkerAssignmentReconciliationCounts,
   };
