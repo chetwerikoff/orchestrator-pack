@@ -2668,7 +2668,7 @@ async function wakeNamedParkedProducers(
     // reminds only a verified parking manager on its own pending park.
     // Bare terminal and PID parks never get a direct Reminder; a PID park
     // wakes only on its exact local wait ending.
-    const reminderGate = decision.kind === 'unverified' || decision.kind === 'correct'
+    const reminderGate = decision.kind !== 'pending'
       || producer?.kind === 'terminal' || producer?.kind === 'process' ? undefined
       : needsManager ? (decision.kind === 'pending' && manager ? stillBoundManager(manager) : undefined)
         : stillParkedOwner;
