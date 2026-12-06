@@ -1636,8 +1636,8 @@ type GptOwnership =
 /**
  * For a named GPT completion, the indexed invocation and its original launching
  * handle identify the recipient independently of subsequent Task/Dispatch
- * admission. A different launcher can still receive the existing foreign-park
- * correction only through a verified manager.
+ * admission. A park naming a different launcher retains the existing foreign-park
+ * correction through a verified manager.
  */
 function classifyGptInvocation(
   id: string,
@@ -2103,7 +2103,7 @@ function exactUtcMillis(value: string | undefined): number | undefined {
   return new Date(millis).toISOString() === normalized ? millis : undefined;
 }
 
-/** Retire positively aged envelopes before any of the three tick consumers can use them. */
+/** Retire positively aged envelopes for the independent failure and STOPPED routes. */
 function excludeAgedTerminalEnvelopes(
   events: readonly TerminalEnvelopeEvent[],
   options: FleetAlarmTickOptions,
@@ -2174,6 +2174,11 @@ async function wakeOriginalTerminalFailures(
       continue;
     }
     if (bareShellHandles.has(owner.pane.handle)) continue;
+    // A landed outcome on a named GPT park belongs to its exact invocation
+    // decision above, not the independent receipt-owner failure wake.
+    const park = owner.pane.wait && parseNamedParkedProducer(owner.pane.wait);
+    if (owner.pane.state === 'PARKED' && event.delivery === 'landed'
+      && (park && (park.kind === 'gpt' || park.kind === 'gpt-multi'))) continue;
     const key = `failure:${owner.pane.handle}:${owner.pane.incarnationId}:${event.attemptIdentity}:${owner.invocationId}:${event.path}`;
     const shared = sharedTerminalMark(owner.pane.handle, event.path);
     const delivery = event.delivery ? safeUnitAtom(event.delivery) : undefined;
