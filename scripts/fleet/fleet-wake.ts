@@ -1043,6 +1043,7 @@ interface ProducerResolution {
   /** Exact new live head for a named obsolete-head advisory; never a green verdict. */
   readonly currentHeadSha?: string;
   readonly pullNumber?: number;
+  readonly text?: string;
 }
 
 // GPT invocation names are free-form; punctuation belongs to the park sentence.
@@ -1630,19 +1631,12 @@ type GptOwnership =
   | { readonly kind: 'own'; readonly runIdentity: string; readonly attemptIdentity: string;
     readonly handoffReceiptPath: string; readonly terminalEnvelopePath: string;
     readonly childCwd: string; readonly launcher: string }
-  | { readonly kind: 'foreign' }
   | { readonly kind: 'unverified'; readonly reason: string };
 
-/**
- * For a named GPT completion, the indexed invocation and its original launching
- * handle identify the recipient independently of subsequent Task/Dispatch
- * admission. A park naming a different launcher retains the existing foreign-park
- * correction through a verified manager.
- */
+/** The indexed invocation/receipt identifies the producer, not the wake recipient. */
 function classifyGptInvocation(
   id: string,
   pane: FleetPaneObservation,
-  manager: ParkingManager | undefined,
   options: FleetAlarmTickOptions,
 ): GptOwnership {
   const unverified = (reason: string): GptOwnership => ({ kind: 'unverified', reason });
@@ -1657,88 +1651,45 @@ function classifyGptInvocation(
   // Missing native identity is uncertainty, not ordinary pending. Read the
   // index first so the original missing-index diagnostic and mark survive.
   if (!pane.incarnationId) return unverified('GPT launching pane incarnation unverified');
-  if (receipt.launching_terminal_handle !== pane.handle) {
-    // Preserve the existing foreign-park correction, not a completion route.
-    const task = receipt.owner_task_id, dispatch = receipt.owner_dispatch_id;
-    if (manager && typeof task === 'string' && task.trim() && task.trim() === task
-      && typeof dispatch === 'string' && dispatch.trim() && dispatch.trim() === dispatch
-      && (task !== manager.assignment.taskId || dispatch !== manager.assignment.bindingKey)) {
-      return { kind: 'foreign' };
-    }
-    return unverified('GPT launch handle does not join the current manager terminal');
-  }
+  if (!receipt.launching_terminal_handle) return unverified('GPT original launch handle missing');
   const childCwd = receipt.child_cwd;
   if (!childCwd || !selectedLinkedWorktree(childCwd, options)) {
     return unverified('GPT child cwd is not a selected-project linked worktree');
   }
   return { kind: 'own', runIdentity: locator.run_identity, attemptIdentity: locator.attempt_identity,
     handoffReceiptPath: locator.handoff_receipt_path, terminalEnvelopePath: locator.terminal_envelope_path,
-    childCwd, launcher: pane.handle };
-}
-
-type PullOwnership =
-  | { readonly kind: 'own'; readonly pull: NativePull; readonly issue: number }
-  | { readonly kind: 'foreign' }
-  | { readonly kind: 'unverified'; readonly reason: string };
-
-/** A PR is own only through its live body's unique closer to the manager's Issue. */
-function pullOwnership(
-  repository: string,
-  number: number,
-  manager: ParkingManager | undefined,
-  options: FleetAlarmTickOptions,
-): PullOwnership {
-  if (!manager) return { kind: 'unverified', reason: 'parking manager Task/Dispatch unverified' };
-  const issue = manager.assignment.issueNumber;
-  if (!issue) return { kind: 'unverified', reason: 'parking manager has no Issue for PR attribution' };
-  const pull = (options.readNamedPull ?? readNativePull)(repository, number);
-  if (!pull || pull.number !== number || !SHA40.test(pull.headSha) || typeof pull.body !== 'string') {
-    return { kind: 'unverified', reason: 'PR #' + number + ' body or head unreadable' };
-  }
-  const closer = uniqueClosingIssue(pull.body);
-  if (closer === undefined) return { kind: 'unverified', reason: 'PR #' + number + ' has no unique closing Issue' };
-  return closer === issue ? { kind: 'own', pull, issue } : { kind: 'foreign' };
+    childCwd, launcher: receipt.launching_terminal_handle };
 }
 
 type ParkDecision =
   | { readonly kind: 'pending' }
-  | { readonly kind: 'wake'; readonly match: ProducerResolution; readonly manager?: ParkingManager; readonly recheck?: () => boolean }
-  | { readonly kind: 'correct'; readonly eventId: string; readonly text: string; readonly manager: ParkingManager; readonly recheck?: () => boolean }
-  | { readonly kind: 'unverified'; readonly reason: string;
-    /** Finished own-head producer fact for an unverified manager: one advisory pane wake, no Task authority. */
-    readonly advisory?: AdvisoryProducer };
-
-/** Producer fact an unverified parking manager still gets told about, once per (pane incarnation, head, producer). */
-interface AdvisoryProducer {
-  readonly eventId: string;
-  readonly text: string;
-}
+  | { readonly kind: 'wake'; readonly match: ProducerResolution; readonly recheck?: () => boolean }
+  | { readonly kind: 'correct'; readonly eventId: string; readonly text: string }
+  | { readonly kind: 'unverified'; readonly reason: string };
 
 const PENDING: ParkDecision = { kind: 'pending' };
 
-function foreignCorrection(label: string, manager: ParkingManager): ParkDecision {
+function reparseCorrection(label: string): ParkDecision {
   const atom = safeUnitAtom(label) ?? 'named-producer';
-  return { kind: 'correct', manager, eventId: 'foreign:' + label,
-    text: 'Wake: ' + atom + ' is not your own producer - park on your own producer - re-read your own Task/Dispatch'
-      + ' and its exact own GPT invocation or own PR head then re-park' };
-}
-
-function reparseCorrection(label: string, manager: ParkingManager): ParkDecision {
-  const atom = safeUnitAtom(label) ?? 'named-producer';
-  return { kind: 'correct', manager, eventId: 'reparse:' + label,
+  return { kind: 'correct', eventId: 'reparse:' + label,
     text: 'Wake: ' + atom + ' names no exact PR head - re-read your own PR and re-park as'
       + ' CI PR #N head SHA40 or pack-review PR #N head SHA40' };
 }
 
-/** Exact own PR at an expected head (and open state for moved-head advisories), re-read before send. */
-function ownPullStill(
-  repository: string, number: number, manager: ParkingManager, options: FleetAlarmTickOptions,
+/** The named PR identity/head is producer evidence, independent of its Issue closer. */
+function namedPull(repository: string, number: number, options: FleetAlarmTickOptions): NativePull | undefined {
+  const pull = (options.readNamedPull ?? readNativePull)(repository, number);
+  return pull && pull.number === number && SHA40.test(pull.headSha) ? pull : undefined;
+}
+
+function namedPullStill(
+  repository: string, number: number, options: FleetAlarmTickOptions,
   headSha: string, requireOpen: boolean,
 ): () => boolean {
   return () => {
-    const owner = pullOwnership(repository, number, manager, options);
-    return owner.kind === 'own' && owner.pull.headSha === headSha
-      && (!requireOpen || (owner.pull.state === 'open' && !owner.pull.merged));
+    const pull = namedPull(repository, number, options);
+    return Boolean(pull && pull.headSha === headSha
+      && (!requireOpen || (pull.state === 'open' && !pull.merged)));
   };
 }
 
@@ -1749,76 +1700,48 @@ function decidePullPark(
   repository: string,
   number: number,
   parkedHead: string | undefined,
-  manager: ParkingManager | undefined,
   options: FleetAlarmTickOptions,
-  atHead: (pull: NativePull, manager: ParkingManager) => ParkDecision,
+  atHead: (pull: NativePull) => ParkDecision,
 ): ParkDecision {
-  const owner = pullOwnership(repository, number, manager, options);
-  if (owner.kind === 'unverified') return { kind: 'unverified', reason: owner.reason + UNVERIFIED_NEXT };
-  if (owner.kind === 'foreign') return foreignCorrection(producer.label, manager!);
-  const { pull } = owner;
+  const pull = namedPull(repository, number, options);
+  if (!pull) return { kind: 'unverified', reason: 'PR #' + number + ' head unreadable' + UNVERIFIED_NEXT };
   if (parkedHead && pull.headSha !== parkedHead) {
     // H0 status never transfers to H1; a closed or merged changed head has no moved-head advisory.
     if (pull.state !== 'open' || pull.merged) {
       return { kind: 'unverified', reason: 'PR #' + number + ' closed with a head other than the parked head'
         + ' - re-read the own PR current head and re-park' };
     }
-    return { kind: 'wake', manager: manager!,
-      recheck: ownPullStill(repository, number, manager!, options, pull.headSha, true),
+    return { kind: 'wake',
+      recheck: namedPullStill(repository, number, options, pull.headSha, true),
       match: { label: producer.label, terminalState: 'head-moved', evidence: pull.headSha,
         eventId: 'head-moved:' + number + ':' + parkedHead, currentHeadSha: pull.headSha, pullNumber: number } };
   }
-  return atHead(pull, manager!);
+  return atHead(pull);
 }
 
-/**
- * An unverified parking manager cannot get a Task-bound wake, but its own parked PR head still
- * finishing is a plain public fact: report it once, in advisory wording that grants no authority.
- */
-function advisoryForUnverifiedPark(
-  producer: NamedProducer,
-  pane: FleetPaneObservation,
-  options: FleetAlarmTickOptions,
-): AdvisoryProducer | undefined {
-  const repo = namedRepository(options.config);
+/** A full SHA names the exact commit fact even when the PR cannot be read.
+ * Keep the existing advisory wording: it asserts no PR/head association or Task authority. */
+function exactCommitPark(producer: NamedProducer, repository: string, options: FleetAlarmTickOptions): ParkDecision {
   const sha = producer.sha;
-  if (!repo || !sha || !pane.incarnationId || (producer.kind !== 'ci' && producer.kind !== 'pack-review')) return undefined;
+  if (!sha || !SHA40.test(sha)) return reparseCorrection(producer.label);
   const subject = producer.number ? ' for PR #' + producer.number : '';
   const tail = ' - re-check only if you own this PR; no new Task authority';
   if (producer.kind === 'ci') {
-    const completed = (options.checkRunsFinishedAt ?? checkRunsFinishedAt)(repo, sha);
+    const completed = (options.checkRunsFinishedAt ?? checkRunsFinishedAt)(repository, sha);
     return completed !== undefined && Number.isFinite(completed)
-      ? { eventId: 'advisory-ci:' + pane.incarnationId + ':' + sha,
-        text: 'Advisory: CI on ' + sha + ' finished' + subject + tail } : undefined;
+      ? { kind: 'wake', match: { label: producer.label, terminalState: 'checks-completed', evidence: 'CI-' + sha,
+        eventId: 'advisory-ci:' + sha, text: 'Advisory: CI on ' + sha + ' finished' + subject + tail } } : PENDING;
   }
-  const stage = (options.readPackReviewStage ?? readPackReviewStatus)(repo, sha);
+  const stage = (options.readPackReviewStage ?? readPackReviewStatus)(repository, sha);
   return stage && (stage.state === 'success' || stage.state === 'failure')
-    ? { eventId: 'advisory-pack-review:' + pane.incarnationId + ':' + sha,
-      text: 'Advisory: pack-review on ' + sha + ' finished with state ' + stage.state + subject + tail } : undefined;
-}
-
-function decideNamedPark(
-  producer: NamedProducer,
-  pane: FleetPaneObservation,
-  manager: ParkingManager | undefined,
-  envelopes: readonly TerminalEnvelopeEvent[],
-  terminals: readonly FleetTerminal[],
-  options: FleetAlarmTickOptions,
-  log: (line: string) => void,
-  now: number,
-): ParkDecision {
-  const decision = decideNamedParkCore(producer, pane, manager, envelopes, terminals, options, log, now);
-  // Only an unbound pane: a verified manager already has its own wake routes for this PR.
-  if (manager || decision.kind !== 'unverified' || (producer.kind !== 'ci' && producer.kind !== 'pack-review')) return decision;
-  const advisory = advisoryForUnverifiedPark(producer, pane, options);
-  return advisory ? { ...decision, advisory } : decision;
+    ? { kind: 'wake', match: { label: producer.label, terminalState: 'stage-' + stage.state, evidence: 'pack-review-' + sha,
+      eventId: 'advisory-pack-review:' + sha, text: 'Advisory: pack-review on ' + sha + ' finished with state ' + stage.state + subject + tail } } : PENDING;
 }
 
 // Named, exact events alone can authorize a direct re-check; no substring or filename fallback.
 function decideNamedParkCore(
   producer: NamedProducer,
   pane: FleetPaneObservation,
-  manager: ParkingManager | undefined,
   envelopes: readonly TerminalEnvelopeEvent[],
   terminals: readonly FleetTerminal[],
   options: FleetAlarmTickOptions,
@@ -1843,13 +1766,11 @@ function decideNamedParkCore(
       // The caller resolves this exact local wait using its parked epoch and one PID probe.
       return PENDING;
     case 'terminal': {
-      const exited = terminals.some((term) => term.handle === producer.handle
-        && term.incarnationId === producer.incarnation && term.status?.toLowerCase() === 'exited');
-      // A bare terminal, live or exited, has no Task-bound producer origin:
-      // coordinator-only reconcile, never a silent pending or a direct send.
-      return { kind: 'unverified', reason: (exited ? 'bare terminal exit is not producer Task evidence'
-        : 'bare live terminal park has no Task-bound producer origin')
-        + ' - use the own GPT terminal envelope, an own PR merge or a typed external dependency' };
+      const matches = terminals.filter((term) => term.handle === producer.handle
+        && term.incarnationId === producer.incarnation);
+      return matches.length === 1 && matches[0]!.status?.toLowerCase() === 'exited'
+        ? { kind: 'wake', match: resolved('terminal-exited', producer.label,
+          'terminal-exit:' + producer.handle + ':' + producer.incarnation) } : PENDING;
     }
     case 'gpt':
     case 'gpt-multi': {
@@ -1857,14 +1778,11 @@ function decideNamedParkCore(
       if (ids.length === 0 || ids.some((id) => !id)) return PENDING;
       const owned = new Map<string, Extract<GptOwnership, { kind: 'own' }>>();
       let unverified: string | undefined;
-      let foreign = false;
       for (const id of ids) {
-        const ownership = classifyGptInvocation(id, pane, manager, options);
+        const ownership = classifyGptInvocation(id, pane, options);
         if (ownership.kind === 'own') owned.set(id, ownership);
-        else if (ownership.kind === 'foreign') foreign = true;
         else unverified ??= ownership.reason;
       }
-      if (foreign && manager) return foreignCorrection(producer.label, manager);
       if (unverified || owned.size !== ids.length) {
         return { kind: 'unverified', reason: (unverified ?? 'GPT producer ownership unverified')
           + ' - reconcile this manager Task/Dispatch for the exact own GPT invocation '
@@ -1879,53 +1797,46 @@ function decideNamedParkCore(
   }
   const repo = namedRepository(options.config);
   if (!repo) return PENDING;
-  if (producer.kind === 'ci' && !producer.number) {
-    // PR-less CI cannot invent a historic H0 or inherit a current-head result.
-    return manager ? reparseCorrection(producer.label, manager)
-      : { kind: 'unverified', reason: 'PR-less CI park names no exact own PR head' + UNVERIFIED_NEXT };
-  }
-  if (producer.kind === 'pack-review' && !producer.sha) {
-    const owner = pullOwnership(repo, producer.number!, manager, options);
-    if (owner.kind === 'foreign') return foreignCorrection(producer.label, manager!);
-    return manager && owner.kind === 'own' ? reparseCorrection(producer.label, manager)
-      : { kind: 'unverified', reason: 'headless pack-review park names no exact own PR head' + UNVERIFIED_NEXT };
-  }
+  if (producer.kind === 'ci' && !producer.number) return exactCommitPark(producer, repo, options);
+  if (producer.kind === 'pack-review' && !producer.sha) return reparseCorrection(producer.label);
   if (producer.kind === 'ci' || producer.kind === 'pack-review') {
-    return decidePullPark(producer, repo, producer.number!, producer.sha, manager, options, (pull, owner) => {
-      const recheck = ownPullStill(repo, producer.number!, owner, options, pull.headSha, false);
+    const decision = decidePullPark(producer, repo, producer.number!, producer.sha, options, (pull) => {
+      const recheck = namedPullStill(repo, producer.number!, options, pull.headSha, false);
       if (producer.kind === 'ci') {
         const completed = (options.checkRunsFinishedAt ?? checkRunsFinishedAt)(repo, pull.headSha);
         return completed !== undefined && Number.isFinite(completed)
-          ? { kind: 'wake', manager: owner, recheck, match: resolved('checks-completed', 'CI-' + pull.headSha,
+          ? { kind: 'wake', recheck, match: resolved('checks-completed', 'CI-' + pull.headSha,
             'ci:' + producer.number + ':' + pull.headSha + ':' + completed) } : PENDING;
       }
       const stage = (options.readPackReviewStage ?? readPackReviewStatus)(repo, pull.headSha);
       return stage && (stage.state === 'success' || stage.state === 'failure')
-        ? { kind: 'wake', manager: owner, recheck, match: resolved('stage-' + stage.state, 'pack-review-' + pull.headSha,
+        ? { kind: 'wake', recheck, match: resolved('stage-' + stage.state, 'pack-review-' + pull.headSha,
           'pack-review:' + pull.headSha + ':' + stage.state) } : PENDING;
     });
+    // Preserve the established exact-commit advisory when the PR metadata is unavailable.
+    // A positively observed different/closed head never falls through to a completion.
+    if (decision.kind === 'unverified' && decision.reason.startsWith('PR #' + producer.number + ' head unreadable')) {
+      const advisory = exactCommitPark(producer, repo, options);
+      if (advisory.kind === 'wake') return advisory;
+    }
+    return decision;
   }
   if (producer.kind === 'review') {
-    return decidePullPark(producer, repo, producer.number!, producer.sha, manager, options, (pull, owner) => {
+    return decidePullPark(producer, repo, producer.number!, producer.sha, options, (pull) => {
       const review = (options.readNamedReview ?? readNativeReview)(repo, producer.number!, producer.reviewId!);
       // An older-commit review is not the parked head's completion.
       return review && review.id === producer.reviewId && review.commitSha === producer.sha
         && review.submittedAt && review.state !== 'PENDING'
-        ? { kind: 'wake', manager: owner, recheck: ownPullStill(repo, producer.number!, owner, options, pull.headSha, false),
+        ? { kind: 'wake', recheck: namedPullStill(repo, producer.number!, options, pull.headSha, false),
           match: resolved('review-submitted', 'review-' + producer.reviewId,
             'review:' + producer.number + ':' + producer.reviewId) } : PENDING;
     });
   }
   if (producer.kind === 'merge') {
-    const owner = pullOwnership(repo, producer.number!, manager, options);
-    if (owner.kind === 'foreign') return foreignCorrection(producer.label, manager!);
-    if (owner.kind === 'unverified') return { kind: 'unverified', reason: owner.reason
-      + ' - await another Issue merge through a typed external dependency or the coordinator' };
-    return owner.pull.merged ? { kind: 'wake', manager: manager!,
-      recheck: () => {
-        const again = pullOwnership(repo, producer.number!, manager, options);
-        return again.kind === 'own' && again.pull.merged;
-      },
+    const pull = namedPull(repo, producer.number!, options);
+    if (!pull) return { kind: 'unverified', reason: 'named merge PR unreadable' };
+    return pull.merged ? { kind: 'wake',
+      recheck: () => namedPull(repo, producer.number!, options)?.merged === true,
       match: resolved('merged', 'PR-' + producer.number, 'merge:' + producer.number) } : PENDING;
   }
   if (producer.kind === 'review-run') {
@@ -1948,9 +1859,9 @@ function decideNamedParkCore(
     if (!SHA40.test(h0) || run.headSha !== h0) {
       return { kind: 'unverified', reason: 'review run ' + producer.id + ' target and head disagree' + UNVERIFIED_NEXT };
     }
-    return decidePullPark(producer, repo, run.prNumber, h0, manager, options, (pull, owner) => {
-      const recheck = ownPullStill(repo, run.prNumber, owner, options, pull.headSha, false);
-      if (PACK_REVIEW_TERMINAL_STATUSES.has(run.status)) return { kind: 'wake', manager: owner, recheck,
+    return decidePullPark(producer, repo, run.prNumber, h0, options, (pull) => {
+      const recheck = namedPullStill(repo, run.prNumber, options, pull.headSha, false);
+      if (PACK_REVIEW_TERMINAL_STATUSES.has(run.status)) return { kind: 'wake', recheck,
         match: resolved(run.status, 'PR-' + run.prNumber + '-head-' + h0, 'review-run:' + run.id + ':' + run.status) };
       if (PACK_REVIEW_ACTIVE_STATUSES.has(run.status)
         && Number.isSafeInteger(run.runnerPid) && run.runnerPid > 0) {
@@ -1958,7 +1869,7 @@ function decideNamedParkCore(
         const dead = pidState === 'absent' || pidState === 'exited';
         const heartbeat = Date.parse(run.heartbeatAtUtc);
         if (dead || (Number.isFinite(heartbeat) && packReviewRunGraceElapsed(run, new Date(now)))) {
-          return { kind: 'wake', manager: owner, recheck, match: resolved('runner-dead',
+          return { kind: 'wake', recheck, match: resolved('runner-dead',
             'PR-' + run.prNumber + '-head-' + h0, 'review-run:' + run.id + ':runner-dead') };
         }
       }
@@ -2631,7 +2542,7 @@ async function wakeNamedParkedProducers(
     // A direct manager send additionally re-proves the exact Task/Dispatch,
     // assignment generation, native incarnation, worktree and own final park,
     // plus the decision's own PR/head, for every worktree.
-    const stillBoundManager = (manager: ParkingManager, recheck?: () => boolean) => (): boolean => {
+    const stillBoundManager = (manager: ParkingManager) => (): boolean => {
       try {
         if (!parkedOwner(true)) return false;
         const census = listFleetTerminals(executor);
@@ -2644,27 +2555,17 @@ async function wakeNamedParkedProducers(
             + ': manager Task/Dispatch, assignment or pane changed - re-check it on the next tick');
           return false;
         }
-        if (recheck && !recheck()) {
-          log('named PR Wake withheld for ' + pane.handle + ': re-check the own PR and its exact current head');
-          return false;
-        }
         return true;
       } catch { return false; }
     };
     let manager: ParkingManager | undefined;
-    const gptPark = producer?.kind === 'gpt' || producer?.kind === 'gpt-multi';
     const needsManager = producer !== undefined && producer.kind !== 'time' && producer.kind !== 'unit'
       && producer.kind !== 'process' && producer.kind !== 'terminal';
     if (producer) {
-      // A named GPT completion does not consult the mutable assignment census.
-      // The incumbent manager join still owns pending reminders and corrections.
-      if (gptPark) decision = decideNamedPark(producer, pane, undefined, envelopes, terminals, options, log, now);
-      if (!gptPark || decision.kind !== 'wake') {
-        manager = needsManager
-          ? parkingManager(pane, options, terminals, executor, tickAssignments(), workerShows) : undefined;
-        if (!gptPark || manager) {
-          decision = decideNamedPark(producer, pane, manager, envelopes, terminals, options, log, now);
-        }
+      decision = decideNamedParkCore(producer, pane, envelopes, terminals, options, log, now);
+      // Assignment identity remains relevant to the existing pending Reminder only.
+      if (decision.kind === 'pending' && needsManager) {
+        manager = parkingManager(pane, options, terminals, executor, tickAssignments(), workerShows);
       }
     }
     let episodeIdentity: string | undefined;
@@ -2694,61 +2595,79 @@ async function wakeNamedParkedProducers(
     if (decision.kind === 'unverified') {
       logParkUncertainty(decision.reason, pane, pane.wait, epoch, store, log, episodeIdentity);
     }
-    if (decision.kind === 'unverified' && decision.advisory) {
-      // The observation above is log-only; the manager's independent wake remains unchanged.
-      const advisoryKey = 'event:' + pane.handle + ':' + decision.advisory.eventId;
-      if (!store.hasParkedWakeEvent(advisoryKey)) {
-        const advisorySelected = (): boolean => {
-          try { return parkedOwner(true) && freshSendSafePane(pane, listFleetTerminals(executor), options, executor, store); }
-          catch { return false; }
-        };
-        if (await sendMarkedUnitMessage(store, advisoryKey, pane, 'unit', decision.advisory.text,
-          executor, sleepMs, log, counts, advisorySelected, decision.advisory.eventId)) {
-          if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
-          store.clearPaneWait?.(pane.handle);
-          continue;
-        }
-      }
-    }
     if (!producer) {
       // Coordinator-answer has an independent, already-marked coordinator route.
       if (!/^PARKED on orchestrator answer:\s*\S/iu.test(pane.wait)
         && pane.ownParkObservation && !bareShellHandles.has(pane.handle)) {
-        logParkUncertainty('unknown parked producer', pane, pane.ownParkObservation, epoch, store, log);
+        const excerpt = pane.ownParkObservation;
+        const digest = createHash('sha256').update(JSON.stringify([
+          pane.handle, pane.incarnationId, pane.wait, epoch?.started ?? epoch?.since,
+          'unknown parked producer', excerpt,
+        ])).digest('hex').slice(0, 32);
+        const historical = 'park-uncertain:' + pane.handle + ':' + digest;
+        const alarmKey = historical + ':unknown-alarm';
+        const alreadyDelivered = store.readParkedWakeEventStatus?.(historical) === 'sent'
+          || store.hasParkedWakeEventPrefix?.(historical + ':');
+        logParkUncertainty('unknown parked producer', pane, excerpt, epoch, store, log);
+        if (!alreadyDelivered && !store.hasParkedWakeEvent(alarmKey) && pane.incarnationId) {
+          let coordinator: FleetTerminal | undefined;
+          try { coordinator = resolveCoordinatorPane(listFleetTerminals(executor), options.config, executor); }
+          catch { /* Retain eligibility until the exact coordinator is observable. */ }
+          if (coordinator?.incarnationId && coordinator.handle !== pane.handle) {
+            const recipient = coordinator;
+            const safeHandle = /^[a-zA-Z0-9_-]{1,80}$/u.test(pane.handle) ? pane.handle : '[redacted]';
+            await sendMarkedUnitMessage(store, alarmKey, recipient, 'coordinator',
+              'UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + safeHandle
+                + ' unknown parked producer — inspect its current park and decide the next step',
+              executor, sleepMs, log, counts, () => parkedOwner(true, false)
+                && coordinatorStillSelected(recipient, options.config, executor)
+                && freshSendSafePane(recipient, listFleetTerminals(executor), options, executor));
+          }
+        }
       }
       // Unknown grammar still gets the incumbent 30-minute reminder.
     }
     if (decision.kind === 'correct') {
-      // One actionable correction per observed park episode, to the verified parking manager only.
+      // A parsed but incomplete selector gets one re-park correction to the same pane.
       const key = 'correct:' + pane.handle + ':' + decision.eventId + ':episode:' + (epoch?.started ?? epoch?.since ?? now);
       if (await sendMarkedUnitMessage(store, key, pane, 'unit', decision.text, executor, sleepMs, log, counts,
-        stillBoundManager(decision.manager, decision.recheck))) continue;
+        () => Boolean(pane.incarnationId) && parkedOwner(true, false))) continue;
     }
     if (decision.kind === 'wake' && producer) {
       const match = decision.match;
-      const eventKey = 'event:' + pane.handle + ':' + match.eventId
-        + (producer.kind === 'time' || producer.kind === 'process'
-          ? ':episode:' + (epoch?.started ?? epoch?.since ?? now) : '');
+      const gptPark = producer.kind === 'gpt' || producer.kind === 'gpt-multi';
+      const eventKey = 'event:' + pane.handle + ':' + match.eventId;
+      const parkKey = 'event-park:' + pane.handle + ':' + episode + ':' + (epoch?.started ?? epoch?.since ?? now);
+      const deliveryKey = gptPark ? eventKey : eventKey + ':episode:' + episode + ':' + (epoch?.started ?? epoch?.since ?? now);
       // A terminal-envelope event also owns the shared (handle, path) mark; a gpt-multi
       // group reserves every member path so no member is later woken again as a single.
       // A group whose every member path was already woken elsewhere has nothing new to say.
       const sharedMarks = (match.paths ?? []).map((path) => sharedTerminalMark(pane.handle, path));
       const covered = producer.kind === 'gpt-multi' && sharedMarks.length > 0
         && sharedMarks.every((mark) => store.hasParkedWakeEvent(mark));
-      if (!store.hasParkedWakeEvent(eventKey) && !covered) {
+      if (!store.hasParkedWakeEvent(deliveryKey) && (gptPark || !store.hasParkedWakeEvent(parkKey)) && !covered) {
         const movedPullNumber = match.pullNumber ?? producer.number;
         const message = match.terminalState === 'head-moved' && match.currentHeadSha && movedPullNumber
           ? safeMovedHeadWakeText(movedPullNumber, match.currentHeadSha)
           : safeUnitWakeText(match.label, match.terminalState, match.evidence);
-        const wakeText = message ?? 'Wake: matching producer event landed - re-check it yourself before continuing';
-        const shared: SharedWakeMarks | undefined = sharedMarks.length > 0
-          ? { reserve: sharedMarks, ...(producer.kind === 'gpt' ? { suppressIfMarked: sharedMarks } : {}) }
-          : undefined;
-        // Exact GPT and PID waits re-prove the native pane and its own final park,
-        // not the current Task/Dispatch of the same pane.
-        const selected = gptPark || producer.kind === 'process' ? () => parkedOwner(true, false)
-          : decision.manager ? stillBoundManager(decision.manager, decision.recheck) : stillParkedOwner;
-        if (await sendMarkedUnitMessage(store, eventKey, pane, 'unit', wakeText,
+        const wakeText = match.text ?? message ?? 'Wake: matching producer event landed - re-check it yourself before continuing';
+        const shared: SharedWakeMarks | undefined = gptPark
+          ? (sharedMarks.length > 0 ? { reserve: sharedMarks,
+            ...(producer.kind === 'gpt' ? { suppressIfMarked: sharedMarks } : {}) } : undefined)
+          : { reserve: [parkKey], suppressIfMarked: [parkKey] };
+        // All exact named completions use the same native pane and own-final-park guard.
+        // The PR recheck protects the producer identity, not its ownership.
+        const selected = (): boolean => {
+          if (!pane.incarnationId || !parkedOwner(true, false)) return false;
+          try {
+            if (decision.kind === 'wake' && decision.recheck && !decision.recheck()) {
+              log('named PR Wake withheld for ' + pane.handle + ': re-check the own PR and its exact current head');
+              return false;
+            }
+            return true;
+          } catch { return false; }
+        };
+        if (await sendMarkedUnitMessage(store, deliveryKey, pane, 'unit', wakeText,
           executor, sleepMs, log, counts, selected, match.eventId, shared)) {
           if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
           store.clearPaneWait?.(pane.handle);
