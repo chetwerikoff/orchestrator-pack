@@ -258,9 +258,8 @@ async function tick(input: {
     ...(input.readUnitState ? { readUnitState: input.readUnitState } : {}),
     ...(input.reconcilePackReview ? { reconcilePackReview: input.reconcilePackReview } : {}),
     ...(input.now ? { now: input.now } : {}),
-    // Hermetic defaults: no real private index or Git witness is ever read.
+    // Hermetic default: no real private index is ever read.
     readInvocationLocator: () => { throw new Error('fixture_no_invocation_index'); },
-    readGitCommonDir: () => undefined,
     ...input.extra,
   });
   return { result, calls, logs, sleeps, store };
@@ -361,8 +360,6 @@ function parkFixture(managers: readonly ManagerSpec[], repository = 'test/projec
       readCurrentAssignments: () => assignments,
       readInvocationLocator: ((input) => readPredecessorReceiptLocator({ ...input, terminalEnvelopeRoot: root })) as
         FleetAlarmTickOptions['readInvocationLocator'],
-      // Selected linked worktrees share the primary common dir; anything else is foreign.
-      readGitCommonDir: (path: string) => path === primary || path.startsWith(workerBase + '/') ? primary + '/.git' : undefined,
     } satisfies Partial<FleetAlarmTickOptions>,
   };
   return fixture;
@@ -3627,7 +3624,6 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
     launcher: manager.handle, terminal: event.path });
   const ownerSeams: Partial<FleetAlarmTickOptions> = {
     readInvocationLocator: ownerFixture.options.readInvocationLocator,
-    readGitCommonDir: ownerFixture.options.readGitCommonDir,
   };
   const indexedCompletion = ownerFixture.envelope('inv-mgr334');
   const executorFor = (
@@ -4641,10 +4637,11 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
       expect(rows[0]?.ownParkObservation).toBeUndefined();
       const routed = await scenario(screen);
       expect(texts(routed.calls, manager.handle)).toHaveLength(0);
+      expect(sendsTo(routed.calls, coordinator.handle)).toHaveLength(0);
       expect(routed.logs.join(' ')).not.toContain('unknown parked producer');
     }
     const own = await scenario('PARKED on unknown-producer');
-    expect(sendsTo(own.calls, 'coord')).toHaveLength(0);
+    expect(sendsTo(own.calls, 'coord')).toHaveLength(1);
     expect(own.logs.join(' ')).toContain('unknown parked producer');
   });
 
@@ -4695,13 +4692,13 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     }
   });
 
-  it('Issue #2840: a standalone-clone child remains unverified; an exact foreign launcher completion wakes (#2939 r02)', async () => {
+  it('Issue #2840: exact standalone-clone and foreign-launcher completions wake (#2939 r02)', async () => {
     const parked = 'PARKED on GPT turn inv-a';
-    for (const [spec, reason] of [
+    for (const spec of [
       // AppliedIn PR 306: the child ran in a standalone clone outside every selected linked worktree.
-      [{ childCwd: '/tmp/opencode/appliedin-301-pr306-author' }, 'child cwd is not a selected-project linked worktree'],
+      { childCwd: '/tmp/opencode/appliedin-301-pr306-author' },
       // Issue 2772: the long-run launcher ran in its own Orca tab, which is not the parking manager's terminal.
-      [{ launcher: 'term_launcher_tab_exited' }, undefined],
+      { launcher: 'term_launcher_tab_exited' },
     ] as const) {
       const fixture = parkFixture([{ pane: manager, issue: 42 }], repository);
       fixture.own('inv-a', 0, spec);
@@ -4709,9 +4706,8 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
       const run = () => scenario(parked, { extra: fixture.options,
         listTerminalEnvelopes: () => [fixture.envelope('inv-a')] }, store);
       const first = await run();
-      expect(texts(first.calls, manager.handle)).toEqual(reason ? [] : [expect.stringContaining('ended state ok')]);
+      expect(texts(first.calls, manager.handle)).toEqual([expect.stringContaining('ended state ok')]);
       expect(texts(first.calls, coordinator.handle)).toHaveLength(0);
-      if (reason) expect(first.logs.join(' ')).toContain(reason);
       expect(sends((await run()).calls)).toHaveLength(0);
     }
   });
@@ -5138,7 +5134,6 @@ describe('Issue #2687: original receipt association never replaces GPT completio
   }
   const ownerSeams: Partial<FleetAlarmTickOptions> = {
     readInvocationLocator: ownerFixture.options.readInvocationLocator,
-    readGitCommonDir: ownerFixture.options.readGitCommonDir,
   };
   const executor = (): OrcaExecutor => {
     const terminal = fakeOrca({ coord: 'idle', one: parked }, [], [coordinator, owner]);
@@ -6363,7 +6358,7 @@ describe('Issue #2840 named park producer ownership', () => {
 
   it.each([
     ['missing launching handle', { launcher: undefined }],
-    ['child cwd outside the selected linked worktrees', { childCwd: '/tmp/standalone-clone' }],
+    ['non-absolute child cwd', { childCwd: 'relative-child' }],
   ] as const)('AC2: matching owner pair with %s is unverified: no direct send, log-only exact-invocation observation', async (_name, overrides) => {
     const fixture = setup();
     fixture.own('inv-stale', 0, overrides);
@@ -6388,6 +6383,26 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(sendsTo(first.calls, 'one')).toHaveLength(0);
     expect(texts(first.calls, 'coord')).toHaveLength(0);
     expect(first.logs.join(' ')).not.toContain('not your own producer');
+  });
+
+  it('#2939 r02: exact indexed GPT completion does not require owner Task/Dispatch or the parking pane as launcher', async () => {
+    const fixture = setup();
+    fixture.index({ id: 'inv-ownerless', launcher: 'other-launcher', childCwd: '/tmp/standalone-child' });
+    const store = new MemoryWakeStore();
+    const screens = { one: 'PARKED on GPT turn inv-ownerless' };
+    const exact = fixture.envelope('inv-ownerless', { delivery: 'landed' });
+    const observe = (envelope: TerminalEnvelopeEvent) => run(fixture, screens, {
+      listTerminalEnvelopes: () => [envelope],
+      extra: { ...fixture.options, readCurrentAssignments: () => [] },
+    }, store);
+    for (const unrelated of [{ ...exact, terminalHandle: 'wrong-launcher' }, { ...exact, cwd: '/tmp/other-child' }]) {
+      expect(sends((await observe(unrelated)).calls)).toHaveLength(0);
+    }
+    const first = await observe(exact);
+    expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
+    expect(sendsTo(first.calls, 'two')).toHaveLength(0);
+    expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
+    expect(sends((await observe(exact)).calls)).toHaveLength(0);
   });
 
   it('AC2/r02: two panes that name the same exact settled invocation each receive completion', async () => {
@@ -6595,7 +6610,32 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(texts(first.calls, 'coord')[0]).not.toContain('unsupported-secret-phrase');
     expect(sendsTo(first.calls, 'one')).toHaveLength(0);
     expect(sends((await observe(wait)).calls)).toHaveLength(0);
-    expect(sends((await observe('User: quote this\n\n' + wait)).calls)).toHaveLength(0);
+    const quoted = await run(fixture, { one: 'User: quote this\n\n' + wait }, {
+      extra: { ...fixture.options, readCurrentAssignments: () => [] },
+    }, new MemoryWakeStore());
+    expect(sends(quoted.calls)).toHaveLength(0);
+  });
+
+  it('#2939 r02: a separately observed CI re-park can wake once, but a mismatched PR record cannot', async () => {
+    const fixture = setup();
+    const store = new MemoryWakeStore();
+    const wait = 'PARKED on CI PR #50 head ' + H0;
+    let now = 100;
+    let number = 51;
+    const observe = (screen: string) => run(fixture, { one: screen }, {
+      readNamedPull: () => closingPull(number, 643, H0),
+      checkRunsFinishedAt: () => 17, now: () => now,
+      extra: { ...fixture.options, readCurrentAssignments: () => [] },
+    }, store);
+    expect(sends((await observe(wait)).calls)).toHaveLength(0);
+    number = 50;
+    expect(texts((await observe(wait)).calls, 'one')).toEqual([expect.stringContaining('checks-completed')]);
+    now += 300_000;
+    expect(sends((await observe(wait)).calls)).toHaveLength(0);
+    expect(sends((await observe('working\nesc interrupt')).calls)).toHaveLength(0);
+    now += 300_000;
+    expect(texts((await observe(wait)).calls, 'one')).toEqual([expect.stringContaining('checks-completed')]);
+    expect(sends((await observe(wait)).calls)).toHaveLength(0);
   });
 
   it('AC3: H1 to H2 seen on the last pre-send read withholds the stale H1 advisory', async () => {
