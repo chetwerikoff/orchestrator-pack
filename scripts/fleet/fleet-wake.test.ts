@@ -6340,7 +6340,7 @@ describe('Issue #2840 named park producer ownership', () => {
     ...overrides,
   });
 
-  it('AC1/AC2: r02: another launcher's exact pending turn stays pending and a settled turn wakes', async () => {
+  it('AC1/AC2: r02: another launcher\'s exact pending turn stays pending and a settled turn wakes', async () => {
     const fixture = setup();
     fixture.own('inv-644', 1);
     fixture.own('inv-643', 0);
