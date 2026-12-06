@@ -6482,6 +6482,29 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(sendsTo((await observe([stale, current])).calls, 'one')).toHaveLength(0);
   });
 
+  it('#2939: an exact landed GPT envelope cannot wake a pane without native incarnation identity', async () => {
+    const fixture = setup();
+    const id = 'inv-no-native-identity';
+    fixture.own(id, 0);
+    const envelope = fixture.envelope(id, { delivery: 'landed' });
+    const pane = { ...m643, incarnationId: undefined };
+    const roster = [coordinator, pane, m644];
+    const screens = { one: 'PARKED on GPT turn ' + id };
+    const store = new MemoryWakeStore();
+    const observe = () => run(fixture, screens, {
+      terminals: roster,
+      executor: fixture.executor(fakeOrca({ coord: 'idle', ...screens }, [], roster)),
+      listTerminalEnvelopes: () => [envelope],
+    }, store);
+    const first = await observe();
+    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+    expect(first.logs.join(' ')).toContain('GPT launching pane incarnation unverified');
+    expect([...store.parkedWakeEvents].some((key) => key.startsWith('park-uncertain:'))).toBe(true);
+    const repeat = await observe();
+    expect(sendsTo(repeat.calls, 'one')).toHaveLength(0);
+    expect(repeat.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'))).toHaveLength(0);
+  });
+
   it('#2939: a Task/Dispatch age filter cannot retire an exact named landed envelope', async () => {
     const fixture = setup();
     fixture.own('inv-before-rebind', 0);
@@ -7244,6 +7267,26 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
     const unsupported = await run(fixture, { one: 'PARKED on ' + id }, undefined,
       { listTerminalEnvelopes: () => [fixture.envelope(id)] });
     expect(sendsTo(unsupported.calls, 'one')).toHaveLength(0);
+  });
+
+  it('#2939: a landed uncertain observation wakes only its matching original receipt-bound park', async () => {
+    const fixture = setup();
+    const id = 'inv-uncertain-original';
+    fixture.own(id, 0);
+    fixture.own('inv-other-park', 0);
+    const failed = fixture.envelope(id, {
+      lifecycleOutcome: 'incident', turnResultState: 'observation_uncertain', delivery: 'landed',
+    });
+    const overrides = { listTerminalEnvelopes: () => [failed],
+      extra: { ...fixture.options, readOriginalHandoffReceipt: readHandoffReceipt } };
+    const store = new MemoryWakeStore();
+    const matching = { one: 'PARKED on GPT turn ' + id };
+    const first = await run(fixture, matching, undefined, overrides, store);
+    expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('observation_uncertain/delivery-landed')]);
+    expect(store.readParkedWakeEventStatus('terminal-path:one:' + failed.path)).toBe('sent');
+    expect(sendsTo((await run(fixture, matching, undefined, overrides, store)).calls, 'one')).toHaveLength(0);
+    const different = await run(fixture, { one: 'PARKED on GPT turn inv-other-park' }, undefined, overrides);
+    expect(sendsTo(different.calls, 'one')).toHaveLength(0);
   });
 
   it('Seam 4: every default-sink fleet-wake line starts with an ISO-8601 UTC timestamp', async () => {
