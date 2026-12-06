@@ -2,7 +2,6 @@
   "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
   "issue_number": 2939,
   "declared_paths": [
-    "docs/declarations/2939.pr-scope.json",
     "scripts/fleet/fleet-wake.test.ts",
     "scripts/fleet/fleet-wake.ts"
   ],
@@ -14,9 +13,8 @@
     "vendor/"
   ],
   "allowed_roots": [
-    "docs/declarations/",
     "scripts/fleet/fleet-wake.test.ts",
     "scripts/fleet/fleet-wake.ts"
   ],
-  "source_revision": "a08a2af50be68ed800751ffc6150e7897bb9b8e4"
+  "source_revision": "49a2bf2787a87d3e084d6b194aa5b53c956d1264"
 }
