@@ -20,6 +20,7 @@ import {
   managerBannerMessage,
   ownFinalPark,
   parseNamedParkedProducer,
+  readNamedGptInvocation,
   runFleetAlarmTick,
   sendAdvisoryReceipt,
   resolveCoordinatorPane,
@@ -35,7 +36,7 @@ import {
 import { resolveWakeSupervisorStateRoot } from '../pr2-foundation/wake-supervisor-state-root.ts';
 import {
   HANDOFF_SCHEMA, COMPLETION_MODE, RECEIPT_LOCATOR_SCHEMA, TERMINAL_SCHEMA, invocationReceiptLocatorPath,
-  readHandoffReceipt, readPredecessorReceiptLocator, type HandoffReceipt,
+  readHandoffReceipt, type HandoffReceipt,
 } from '../flow-manager-long-running-child.ts';
 import {
   currentWorkerAssignment, listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath,
@@ -269,7 +270,7 @@ async function tick(input: {
  * Issue #2840 production-shaped owner evidence: selected-project manager
  * assignments answered by native `worker-show`, plus actual private
  * invocation-index/handoff files read by the production
- * `readPredecessorReceiptLocator` from a fixture root.
+ * `readNamedGptInvocation` from a fixture root.
  */
 interface ManagerSpec { readonly pane: FleetTerminal; readonly issue?: number; readonly key?: string }
 interface InvocationSpec {
@@ -358,7 +359,7 @@ function parkFixture(managers: readonly ManagerSpec[], repository = 'test/projec
     },
     options: {
       readCurrentAssignments: () => assignments,
-      readInvocationLocator: ((input) => readPredecessorReceiptLocator({ ...input, terminalEnvelopeRoot: root })) as
+      readInvocationLocator: ((input) => readNamedGptInvocation({ ...input, terminalEnvelopeRoot: root })) as
         FleetAlarmTickOptions['readInvocationLocator'],
     } satisfies Partial<FleetAlarmTickOptions>,
   };
@@ -2548,10 +2549,14 @@ describe('Issue #2485 / #2687: exact producer instead of ambiguous substring', (
     const docs = readFileSync(new URL('../../docs/fleet-alarm.md', import.meta.url), 'utf8');
     for (const removed of ['indexedGptResolution', 'freshIndexedGptOwner',
       'exactParkedTask', 'probeIndexedLauncherPid', 'invocationReceiptLocatorPath',
-      'readInvocationReceiptLocator', 'owner_generation_unproven',
+      'owner_generation_unproven',
       'vetoLegacyKey', 'claimedLegacy', 'park on unresolvable producer']) {
       expect(source).not.toContain(removed);
     }
+    // r02 permits the existing private locator reader only as an owner-neutral
+    // evidence lookup: the previously deleted Task/Dispatch proof must not return.
+    expect([...source.matchAll(/\breadInvocationReceiptLocator\(([^)]*)\)/gu)].map((match) => match[1]))
+      .toEqual(['{ invocationId, runIdentity, attemptIdentity, terminalEnvelopeRoot }']);
     expect(docs).not.toContain('park on unresolvable producer');
     expect(source).toContain('suspected_bare_shell');
     expect(docs).toContain('per-project');
@@ -6051,6 +6056,8 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     const foreign = sentText((await run(999)).calls);
     expect(foreign).toHaveLength(1);
     expect(foreign[0]).toContain('names no exact PR head');
+    expect(sentText((await run(999)).calls)).toHaveLength(0);
+    expect(sentText((await run()).calls)).toHaveLength(0);
     expect([...store.parkedWakeEvents].some((key) => key.includes('pack-review:'))).toBe(false);
   });
 
@@ -6401,14 +6408,19 @@ describe('Issue #2840 named park producer ownership', () => {
     const store = new MemoryWakeStore();
     const screens = { one: 'PARKED on GPT turn inv-ownerless' };
     const exact = fixture.envelope('inv-ownerless', { delivery: 'landed' });
-    const observe = (envelope: TerminalEnvelopeEvent) => run(fixture, screens, {
-      listTerminalEnvelopes: () => [envelope],
+    const observe = (envelope: TerminalEnvelopeEvent, ...others: TerminalEnvelopeEvent[]) => run(fixture, screens, {
+      listTerminalEnvelopes: () => [envelope, ...others],
       extra: { ...fixture.options, readCurrentAssignments: () => [] },
     }, store);
-    for (const unrelated of [{ ...exact, terminalHandle: 'wrong-launcher' }, { ...exact, cwd: '/tmp/other-child' }]) {
-      expect(sends((await observe(unrelated)).calls)).toHaveLength(0);
+    const unrelated = [
+      { ...exact, terminalHandle: 'wrong-launcher' }, { ...exact, cwd: '/tmp/other-child' },
+      { ...exact, runIdentity: 'wrong-run' }, { ...exact, attemptIdentity: 'wrong-attempt' },
+      { ...exact, handoffReceiptPath: '/tmp/other-handoff.json' }, { ...exact, path: exact.path + '.other' },
+    ];
+    for (const wrong of unrelated) {
+      expect(sends((await observe(wrong)).calls)).toHaveLength(0);
     }
-    const first = await observe(exact);
+    const first = await observe(unrelated[2]!, ...unrelated.filter((_, i) => i !== 2), exact);
     expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
     expect(sendsTo(first.calls, 'two')).toHaveLength(0);
     expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
