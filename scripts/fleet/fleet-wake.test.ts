@@ -6461,6 +6461,27 @@ describe('Issue #2840 named park producer ownership', () => {
     },
   );
 
+  it('#2939: a landed incident for an older invocation cannot wake a different named GPT park', async () => {
+    const fixture = setup();
+    fixture.own('inv-older-incident', 0);
+    fixture.own('inv-current-wait', 0);
+    const stale = fixture.envelope('inv-older-incident', {
+      lifecycleOutcome: 'incident', turnResultState: 'driver_error', delivery: 'landed',
+    });
+    const current = fixture.envelope('inv-current-wait', { delivery: 'landed' });
+    const screens = { one: 'PARKED on GPT turn inv-current-wait' };
+    const store = new MemoryWakeStore();
+    const observe = (events: readonly TerminalEnvelopeEvent[]) => run(fixture, screens, {
+      listTerminalEnvelopes: () => events,
+      extra: { ...fixture.options, readOriginalHandoffReceipt: readHandoffReceipt },
+    }, store);
+    expect(sendsTo((await observe([stale])).calls, 'one')).toHaveLength(0);
+    expect(texts((await observe([stale, current])).calls, 'one')).toEqual([
+      expect.stringContaining('ended state ok'),
+    ]);
+    expect(sendsTo((await observe([stale, current])).calls, 'one')).toHaveLength(0);
+  });
+
   it('#2939: a Task/Dispatch age filter cannot retire an exact named landed envelope', async () => {
     const fixture = setup();
     fixture.own('inv-before-rebind', 0);
