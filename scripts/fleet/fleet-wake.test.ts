@@ -4856,7 +4856,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     }
   });
 
-  it('F5 PID parks are unverified, never wake and log once per episode without a coordinator send (#2840)', async () => {
+  it('F5/#2939 r01: live PID stays pending, unverified probes log once, and an exact exit wakes only the pane once', async () => {
     const parked = 'PARKED on process pid 2612721 startticks 123456789';
     const live = { state: 'live' as const, startticks: '123456789', namespace: 'pid:[12]' };
     const missing = { state: 'absent' as const, namespace: 'pid:[12]' };
@@ -4866,9 +4866,18 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     const first = await run();
     expect(texts(first.calls, manager.handle)).toHaveLength(0);
     expect(texts(first.calls, coordinator.handle)).toHaveLength(0);
-    expect(first.logs.join(' ')).toContain('UNTRUSTED PANE OBSERVATION');
-    expect(first.logs.join(' ')).toContain('process pid park has no Task-bound producer selector');
-    // Whatever the local witness later says (live, gone, zombie, reused or unverified), no pane Wake and no repeat alarm.
+    expect(first.logs.join(' ')).not.toContain('UNTRUSTED PANE OBSERVATION');
+    seen = { state: 'unverified' };
+    const uncertain = await run();
+    expect(sends(uncertain.calls)).toHaveLength(0);
+    expect(uncertain.logs.join(' ')).toContain('process pid park observation unverified');
+    const repeated = await run();
+    expect(sends(repeated.calls)).toHaveLength(0);
+    expect(repeated.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'))).toHaveLength(0);
+    seen = missing;
+    const ended = await run();
+    expect(texts(ended.calls, manager.handle)).toEqual([expect.stringContaining('process-exited')]);
+    expect(sendsTo(ended.calls, coordinator.handle)).toHaveLength(0);
     for (const observation of [live, missing,
       { state: 'exited' as const, startticks: '123456789', namespace: 'pid:[12]' },
       { state: 'live' as const, startticks: '987654321', namespace: 'pid:[12]' },
@@ -4884,7 +4893,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     ['absent', { state: 'absent' as const, namespace: 'pid:[12]' }],
     ['exited', { state: 'exited' as const, startticks: '123456789', namespace: 'pid:[12]' }],
     ['reused', { state: 'live' as const, startticks: '987654321', namespace: 'pid:[12]' }],
-  ])('#2896: an own PID wait lost after a retained live probe is one coordinator-only STOPPED per pid episode: %s', async (_name, later) => {
+  ])('#2896/#2939 r01: an own PID wait lost after a retained live probe wakes that pane once: %s', async (_name, later) => {
     const wait = 'PARKED on process pid 2612721 startticks 123456789';
     const screen = nativeManagerFinalPark(wait);
     const live = { state: 'live' as const, startticks: '123456789', namespace: 'pid:[12]' };
@@ -4892,36 +4901,29 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     let seen: ReturnType<NonNullable<FleetAlarmTickOptions['probePid']>> = live;
     const run = () => scenario(screen, { probePid: () => seen }, store);
     const first = await run();
-    // The first (uncertain, no retained earlier observation) mark is the only message before the loss.
+    expect(texts(first.calls, manager.handle)).toHaveLength(0);
     expect(texts(first.calls, coordinator.handle)).toHaveLength(0);
     const before = store.epochs.get(manager.handle)?.liveProcess;
     expect(before).toMatchObject({ pid: 2612721, startticks: '123456789', namespace: 'pid:[12]' });
     seen = later;
     const lost = await run();
-    expect(sendsTo(lost.calls, manager.handle)).toHaveLength(0);
-    // The exact pid episode already notified is never retyped by promotion.
+    expect(texts(lost.calls, manager.handle)).toEqual([expect.stringContaining('process-exited')]);
     expect(texts(lost.calls, coordinator.handle)).toHaveLength(0);
+    expect(sends((await run()).calls)).toHaveLength(0);
     seen = live;
     expect(sends((await run()).calls)).toHaveLength(0);
   });
 
-  it('#2896: a lost PID wait without any prior notification promotes to one STOPPED log observation', async () => {
+  it('#2896/#2939 r01: a lost PID wait without any prior notification wakes once without a STOPPED claim', async () => {
     const wait = 'PARKED on process pid 2612721 startticks 123456789';
     const screen = nativeManagerFinalPark(wait);
-    const live = { state: 'live' as const, startticks: '123456789', namespace: 'pid:[12]' };
     const store = new MemoryWakeStore();
-    let seen: ReturnType<NonNullable<FleetAlarmTickOptions['probePid']>> = live;
-    const run = () => scenario(screen, { probePid: () => seen }, store);
-    await run();
-    for (const key of [...store.parkedWakeEvents]) store.clearParkedWakeEvent(key);
-    seen = { state: 'absent', namespace: 'pid:[12]' };
+    const run = () => scenario(screen, { probePid: () => ({ state: 'absent', namespace: 'pid:[12]' }) }, store);
     const lost = await run();
-    const text = lost.logs.filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'));
     expect(texts(lost.calls, coordinator.handle)).toHaveLength(0);
-    expect(text).toHaveLength(1);
-    expect(text[0]).toContain('gone or reused since an earlier matching observation');
-    expect(sendsTo(lost.calls, manager.handle)).toHaveLength(0);
-    expect(texts((await run()).calls, coordinator.handle)).toHaveLength(0);
+    expect(lost.logs.join(' ')).not.toContain('gone or reused since an earlier matching observation');
+    expect(texts(lost.calls, manager.handle)).toEqual([expect.stringContaining('process-exited')]);
+    expect(sends((await run()).calls)).toHaveLength(0);
   });
 });
 
@@ -6085,7 +6087,7 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     expect(sentText((await run()).calls)).toHaveLength(0);
   });
 
-  it('never wakes the same PID when its witnessed process exits; only the coordinator hears it once (#2840)', async () => {
+  it('#2840/#2939 r01: wakes the pane once when its witnessed process exits', async () => {
     const wait = 'PARKED on process pid 7654 startticks 123456';
     let alive = true;
     const store = new MemoryWakeStore();
@@ -6098,10 +6100,10 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     const first = await run();
     expect(sentText(first.calls)).toHaveLength(0);
     expect(sentText(first.calls, 'coord')).toHaveLength(0);
-    expect(first.logs.join(' ')).toContain('process pid park has no Task-bound producer selector');
+    expect(first.logs.join(' ')).not.toContain('UNTRUSTED PANE OBSERVATION');
     alive = false;
     const exited = await run();
-    expect(sentText(exited.calls)).toHaveLength(0);
+    expect(sentText(exited.calls)).toEqual([expect.stringContaining('process-exited')]);
     expect(sentText(exited.calls, 'coord')).toHaveLength(0);
     expect(sentText((await run()).calls)).toHaveLength(0);
   });
@@ -6683,21 +6685,43 @@ describe('Issue #2840 named park producer ownership', () => {
   });
 
   it.each([
-    ['exited own-looking', { state: 'exited', startticks: '77', namespace: 'pid:[1]' }],
-    ['absent', { state: 'absent', namespace: 'pid:[1]' }],
-    ['live long-lived server', { state: 'live', startticks: '77', namespace: 'pid:[1]' }],
-    ['reused', { state: 'live', startticks: '78', namespace: 'pid:[1]' }],
-  ] as const)('AC5: a generic PID park (%s) never produces a process-exited Wake', async (_name, observation) => {
+    ['exited', { state: 'exited', startticks: '77', namespace: 'pid:[1]' }, 1],
+    ['absent', { state: 'absent', namespace: 'pid:[1]' }, 1],
+    ['live matching', { state: 'live', startticks: '77', namespace: 'pid:[1]' }, 0],
+    ['reused', { state: 'live', startticks: '78', namespace: 'pid:[1]' }, 1],
+    ['unverified', { state: 'unverified' }, 0],
+  ] as const)('#2939 r01 criterion 4: exact PID park (%s) wakes only on exit without Task/Dispatch', async (_name, observation, count) => {
     const fixture = setup();
     const store = new MemoryWakeStore();
     const wait = 'PARKED on process pid 4242 startticks 77';
-    const probePid = () => observation as never;
-    const first = await run(fixture, { one: wait }, { probePid }, store);
-    const second = await run(fixture, { one: wait }, { probePid }, store);
-    expect([...sendsTo(first.calls, 'one'), ...sendsTo(second.calls, 'one')]).toHaveLength(0);
-    expect([...texts(first.calls, 'coord'), ...texts(second.calls, 'coord')]).toHaveLength(0);
-    expect([...first.logs, ...second.logs].filter((line) => line.includes('UNTRUSTED PANE OBSERVATION')))
-      .toEqual([expect.stringContaining('process pid park has no Task-bound producer selector')]);
+    const probePid = () => observation;
+    const overrides = { probePid, extra: { ...fixture.options, readCurrentAssignments: () => [] } };
+    const first = await run(fixture, { one: wait }, overrides, store);
+    expect(texts(first.calls, 'one')).toEqual(count ? [expect.stringContaining('process-exited')] : []);
+    expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
+    expect(sendsTo(first.calls, 'two')).toHaveLength(0);
+    const second = await run(fixture, { one: wait }, overrides, store);
+    expect(sends(second.calls)).toHaveLength(0);
+    const uncertainty = [...first.logs, ...second.logs].filter((line) => line.includes('UNTRUSTED PANE OBSERVATION'));
+    expect(uncertainty).toEqual(observation.state === 'unverified'
+      ? [expect.stringContaining('process pid park observation unverified')] : []);
+  });
+
+  it('#2939 r01: a quoted PID park or a pane without incarnation identity never receives an exit Wake', async () => {
+    const fixture = setup();
+    const wait = 'PARKED on process pid 4242 startticks 77';
+    const probePid = () => ({ state: 'absent' as const, namespace: 'pid:[1]' });
+    for (const screen of ['Tool: inspected\n\n' + wait, 'User: quote this\n\n' + wait]) {
+      const first = await run(fixture, { one: screen }, { probePid });
+      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+    }
+    const roster = [coordinator, { ...m643, incarnationId: undefined }, m644];
+    const screens = { one: wait };
+    const first = await run(fixture, screens, {
+      probePid, terminals: roster,
+      executor: fixture.executor(fakeOrca({ coord: 'idle', ...screens }, [], roster)),
+    });
+    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
   });
 
   it('(a) a plain final PARKED after Tool/User context gets no manager correction or Wake', async () => {
@@ -7933,7 +7957,7 @@ describe('Issue #2896 STOPPED projection: lost own PARKED-on-process wait', () =
     expect(JSON.stringify(sendsTo(outcome.calls, 'coord'))).not.toContain('gone or reused since an earlier matching observation');
   });
 
-  it('keeps a live pid silent and never wakes the pane on a later absent or reused observation', async () => {
+  it('#2939 r01: keeps live PID silent, rejects changed namespace, and wakes once on exact exit', async () => {
     const store = new MemoryWakeStore();
     const owned = parkFixture([{ pane: fixtureManager }]);
     let seen: ReturnType<NonNullable<FleetAlarmTickOptions['probePid']>> = live;
@@ -7945,13 +7969,17 @@ describe('Issue #2896 STOPPED projection: lost own PARKED-on-process wait', () =
     expect(sendsTo(first.calls, 'one')).toHaveLength(0);
     expect(store.epochs.get('one')?.liveProcess).toEqual({ pid: 4242, startticks: '77', namespace: 'pid:[1]' });
     for (const observation of [
-      { state: 'absent' as const, namespace: 'pid:[1]' },
       { state: 'absent' as const, namespace: 'pid:[2]' },
       { state: 'unverified' as const },
     ]) {
       seen = observation;
       expect(sendsTo((await run()).calls, 'one'), JSON.stringify(observation)).toHaveLength(0);
     }
+    seen = { state: 'absent', namespace: 'pid:[1]' };
+    const ended = await run();
+    expect(sendsTo(ended.calls, 'one')).toHaveLength(1);
+    expect(sendsTo(ended.calls, 'coord')).toHaveLength(0);
+    expect(sendsTo((await run()).calls, 'one')).toHaveLength(0);
   });
 });
 
