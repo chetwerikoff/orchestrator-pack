@@ -5220,9 +5220,9 @@ describe('Issue #2687: original receipt association never replaces GPT completio
     const noRow = { readCurrentAssignments: () => [] as WorkerAssignmentRecord[] };
     const one = await perform(failure, unowned, noRow);
     expect(sendsTo(one.calls, owner.handle)).toHaveLength(0);
-    // With no assignment row the GPT park itself is only a coordinator-only unverified alarm (#2840).
+    // The independent failure route still requires its original owner. The
+    // named triplet has no exact indexed completion, so it remains pending.
     expect(textTo(one.calls, coordinator.handle)).toHaveLength(0);
-    expect(one.logs.join(' ')).toContain('parking manager Task/Dispatch unverified');
     expect(one.logs.filter((line) => line.startsWith('no bindable owner for terminal envelope'))).toHaveLength(1);
     const again = await perform(failure, unowned, noRow);
     expect(again.logs.filter((line) => line.startsWith('no bindable owner'))).toHaveLength(0);
@@ -5966,30 +5966,27 @@ describe('Issue #2749 B9-6: exact primary-root near-effect Dispatch admission', 
   });
 
   it.each(['rebind-before-text', 'rebind-before-enter'] as const)(
-    'B9-6: same-native A-to-B Dispatch/Run rebind refuses stale Wake %s', async (phase) => {
+    '#2939: same-native A-to-B Dispatch/Run rebind preserves exact GPT park Wake %s', async (phase) => {
       const store = new MemoryWakeStore();
       const observed = await exercise(phase, store);
-      const beforeText = phase === 'rebind-before-text';
-      expect(deliveredText(observed.calls)).toHaveLength(beforeText ? 0 : 1);
+      expect(deliveredText(observed.calls)).toHaveLength(1);
       expect(sendsTo(observed.calls, rootAgent.handle).filter((row) => !row.includes('--text')))
         .toHaveLength(0);
       const mark = 'terminal-path:' + rootAgent.handle + ':' + envelope.path;
-      expect(store.hasParkedWakeEvent(mark)).toBe(!beforeText);
-      if (!beforeText) expect(deliveredText((await exercise('stable', store)).calls)).toHaveLength(0);
+      expect(store.hasParkedWakeEvent(mark)).toBe(true);
+      expect(deliveredText((await exercise('stable', store)).calls)).toHaveLength(0);
     },
   );
 
-  it('rejects revocation before either native effect without replaying already attempted text', async () => {
+  it('#2939: losing the Dispatch binding after pane admission does not withhold or replay its exact GPT Wake', async () => {
     for (const phase of ['before-text', 'before-enter'] as const) {
       const store = new MemoryWakeStore();
       const observed = await exercise(phase, store);
-      expect(deliveredText(observed.calls)).toHaveLength(phase === 'before-text' ? 0 : 1);
+      expect(deliveredText(observed.calls)).toHaveLength(1);
       expect(sendsTo(observed.calls, rootAgent.handle).filter((row) => !row.includes('--text'))).toHaveLength(0);
       const mark = 'terminal-path:' + rootAgent.handle + ':' + envelope.path;
-      expect(store.hasParkedWakeEvent(mark)).toBe(phase === 'before-enter');
-      if (phase === 'before-enter') {
-        expect(deliveredText((await exercise('stable', store)).calls)).toHaveLength(0);
-      }
+      expect(store.hasParkedWakeEvent(mark)).toBe(true);
+      expect(deliveredText((await exercise('stable', store)).calls)).toHaveLength(0);
     }
   });
 });
@@ -6415,25 +6412,70 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(texts(all.calls, 'one')).toEqual([expect.stringContaining('terminal-envelope-settled')]);
   });
 
-  it('AC1: a same-pane worker replacement before the single native call withholds the direct send', async () => {
+  it.each(['rebound', 'missing', 'ambiguous'] as const)(
+    '#2939: %s Task/Dispatch cannot withhold the exact landed GPT park wake', async (binding) => {
+      for (const multiple of [false, true]) {
+        const launched = parkFixture([{ pane: m643, key: 'old-task' }, { pane: m644, key: 'other-task' }]);
+        const rebound = parkFixture([
+          ...(binding === 'missing' ? [] : [{ pane: m643, key: 'new-task' }]),
+          ...(binding === 'ambiguous' ? [{ pane: m643, key: 'another-task' }] : []),
+          { pane: m644, key: 'other-task' },
+        ]);
+        const ids = multiple ? ['current-a', 'current-b', 'current-c'] : ['current-a'];
+        const staleIds = ['old-a', 'old-b', 'old-c'];
+        for (const id of [...ids, ...staleIds]) launched.own(id, 0);
+        launched.own('other-wait', 1);
+        const stale = staleIds.map((id) => launched.envelope(id, { delivery: 'landed' }));
+        const landed = ids.map((id) => launched.envelope(id, { delivery: 'landed' }));
+        const screens = {
+          one: multiple ? 'PARKED on GPT turns ' + ids.join(', ') : 'PARKED on GPT turn ' + ids[0],
+          two: 'PARKED on GPT turn other-wait',
+        };
+        const store = new MemoryWakeStore();
+        const tickWith = (events: readonly TerminalEnvelopeEvent[]) => run(launched, screens, {
+          executor: rebound.executor(fakeOrca({ coord: 'idle', ...screens }, [], [coordinator, m643, m644])),
+          extra: { ...launched.options, readCurrentAssignments: () => rebound.assignments },
+          listTerminalEnvelopes: () => events,
+        }, store);
+
+        // Older invocations were launched on this very pane; none names its current park.
+        const pending = await tickWith(stale);
+        expect(sendsTo(pending.calls, 'one')).toHaveLength(0);
+        expect(sendsTo(pending.calls, 'two')).toHaveLength(0);
+        if (multiple) {
+          const partial = await tickWith([...stale, ...landed.slice(0, 2)]);
+          expect(sendsTo(partial.calls, 'one')).toHaveLength(0);
+        }
+
+        const complete = await tickWith([...stale, ...landed]);
+        expect(texts(complete.calls, 'one')).toEqual([
+          expect.stringContaining(multiple ? 'terminal-envelope-settled' : 'ended state ok'),
+        ]);
+        expect(sendsTo(complete.calls, 'one')).toHaveLength(1);
+        expect(sendsTo(complete.calls, 'two')).toHaveLength(0);
+        for (const envelope of landed) {
+          expect(store.readParkedWakeEventStatus('terminal-path:one:' + envelope.path)).toBe('sent');
+        }
+        expect(sendsTo((await tickWith([...stale, ...landed])).calls, 'one')).toHaveLength(0);
+      }
+    },
+  );
+
+  it('#2939: a Task/Dispatch age filter cannot retire an exact named landed envelope', async () => {
     const fixture = setup();
-    fixture.own('inv-rebind', 0);
-    const screens = { one: 'PARKED on GPT turn inv-rebind' };
-    const base = fixture.executor(fakeOrca({ coord: 'idle', ...screens }, [], [coordinator, m643, m644]));
-    let shows = 0;
-    const executor: OrcaExecutor = (args) => {
-      const response = base(args);
-      if (args[1] !== 'worker-show' || args[args.indexOf('--dispatch') + 1] !== fixture.assignments[0]!.bindingKey
-        || shows++ === 0) return response;
-      // The Dispatch now reports a replacement worker incarnation on the same handle.
-      const body = JSON.parse(response.stdout) as { result: { terminal: Record<string, unknown> } };
-      body.result.terminal.incarnationId = 'inc-643-replacement';
-      return commandResult(JSON.stringify(body));
-    };
-    const first = await run(fixture, screens, { executor,
-      listTerminalEnvelopes: () => [fixture.envelope('inv-rebind')] });
-    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
-    expect(first.logs.join('\n')).toContain('manager Task/Dispatch, assignment or pane changed');
+    fixture.own('inv-before-rebind', 0);
+    const envelope = fixture.envelope('inv-before-rebind', {
+      delivery: 'landed', terminalAt: '2026-11-15T00:00:00.000Z',
+    });
+    const store = new MemoryWakeStore();
+    const screens = { one: 'PARKED on GPT turn inv-before-rebind' };
+    const observe = () => run(fixture, screens, {
+      listTerminalEnvelopes: () => [envelope],
+      extra: { ...fixture.options, readOriginalHandoffReceipt: readHandoffReceipt },
+    }, store);
+    const first = await observe();
+    expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
+    expect(sendsTo((await observe()).calls, 'one')).toHaveLength(0);
   });
 
   it('AC1: an unverified native receipt for a correction stays attempted_unverified', async () => {
