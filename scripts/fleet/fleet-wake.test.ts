@@ -1490,6 +1490,16 @@ describe('Issue #2463 parked-producer compatibility with r05', () => {
     expect(textTo(review.calls)[0]).toContain('review-submitted');
   });
 
+  it('r02: a completed named unit stays quiet even after the reminder interval', async () => {
+    const store = new MemoryWakeStore();
+    const owned = parkFixture([{ pane: manager }]);
+    const screens = { coord: 'idle', one: 'PARKED on systemd unit sample.service' };
+    const step = (now: number) => ownedTick(owned, screens, { store, now: () => now,
+      readUnitState: () => ({ activeState: 'inactive', result: 'success' }) });
+    expect(textTo((await step(100)).calls)).toEqual([expect.stringContaining('unit-inactive')]);
+    expect(sends((await step(1_800_100)).calls)).toHaveLength(0);
+    expect(sends((await step(3_600_100)).calls)).toHaveLength(0);
+  });
   it('keeps unmatched PARKED quiet and direct reminders at elapsed 30/60 minutes', async () => {
     const store = new MemoryWakeStore(), screens = { coord: 'idle', one: 'PARKED on GPT turn missing-event' };
     // Own indexed invocation without an envelope is pending: silent, with the unchanged reminder.
@@ -7285,7 +7295,7 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
       expect(sendsTo((await run(fixture, ciPark, () => response(), {}, store)).calls, 'one')).toHaveLength(1);
     }));
 
-  it('AC2: an accepted unobserved Wake to a census pane without incarnation identity is never upgraded to sent',
+  it('AC2: a named completion without native incarnation identity never attempts a send',
     async () => withClock(async (advance) => {
       const bare: FleetTerminal = { handle: 'one', title: 'OpenCode manager one', worktreePath: workerBase + '/one',
         agentIdentity: 'opencode', incarnationId: undefined } as unknown as FleetTerminal;
@@ -7296,13 +7306,12 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
         executor: (args) => args[1] === 'send' ? unobserved(target(args)) : base(args) });
       const first = await run();
       expect(base(['terminal', 'list', '--json']).stdout).not.toContain('incarnationId');
-      expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('UTC-time-due')]);
-      expect(first.logs.join('\n')).toContain('reason=submission_observation_unavailable');
+      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
       expect(first.logs.join('\n')).not.toContain('sent re-check to one');
       expect([...store.eventStatus].filter(([key]) => key.startsWith('event:one:')).map(([, status]) => status))
-        .toEqual(['attempted_unverified']);
+        .toEqual([]);
       advance(5 * 60_000 + 1);
-      expect(sendsTo((await run()).calls, 'one')).toHaveLength(1);
+      expect(sendsTo((await run()).calls, 'one')).toHaveLength(0);
     }));
 
   it('AC5: completed check-runs, whatever their conclusion, are an advisory completion; a pending sibling is not', async () => {
