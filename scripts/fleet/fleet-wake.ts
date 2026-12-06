@@ -1634,13 +1634,14 @@ type GptOwnership =
   | { readonly kind: 'unverified'; readonly reason: string };
 
 /**
- * The private invocation index and its original handoff are the only GPT owner
- * authority. Only a coherent different (Task, Dispatch) pair is foreign; the
- * launching handle is a routing hint that can confirm own pending, never
- * foreignness.
+ * For a named GPT completion, the indexed invocation and its original launching
+ * handle identify the recipient independently of subsequent Task/Dispatch
+ * admission. A different launcher can still receive the existing foreign-park
+ * correction only through a verified manager.
  */
 function classifyGptInvocation(
   id: string,
+  pane: FleetPaneObservation,
   manager: ParkingManager | undefined,
   options: FleetAlarmTickOptions,
 ): GptOwnership {
@@ -1649,16 +1650,18 @@ function classifyGptInvocation(
   try { bound = (options.readInvocationLocator ?? readPredecessorReceiptLocator)({ invocationId: id }); }
   catch { return unverified('GPT invocation index missing or unreadable'); }
   const { locator, receipt } = bound;
-  const task = receipt.owner_task_id, dispatch = receipt.owner_dispatch_id;
   if (locator.invocation_id !== id || receipt.invocation_id !== id
-    || receipt.run_identity !== locator.run_identity || receipt.attempt_identity !== locator.attempt_identity
-    || typeof task !== 'string' || !task.trim() || task.trim() !== task
-    || typeof dispatch !== 'string' || !dispatch.trim() || dispatch.trim() !== dispatch) {
-    return unverified('GPT owner Task+Dispatch pair incomplete or incoherent');
+    || receipt.run_identity !== locator.run_identity || receipt.attempt_identity !== locator.attempt_identity) {
+    return unverified('GPT invocation index or original handoff incoherent');
   }
-  if (!manager) return unverified('parking manager Task/Dispatch unverified');
-  if (task !== manager.assignment.taskId || dispatch !== manager.assignment.bindingKey) return { kind: 'foreign' };
-  if (receipt.launching_terminal_handle !== manager.handle) {
+  if (receipt.launching_terminal_handle !== pane.handle) {
+    // Preserve the existing foreign-park correction, not a completion route.
+    const task = receipt.owner_task_id, dispatch = receipt.owner_dispatch_id;
+    if (manager && typeof task === 'string' && task.trim() && task.trim() === task
+      && typeof dispatch === 'string' && dispatch.trim() && dispatch.trim() === dispatch
+      && (task !== manager.assignment.taskId || dispatch !== manager.assignment.bindingKey)) {
+      return { kind: 'foreign' };
+    }
     return unverified('GPT launch handle does not join the current manager terminal');
   }
   const childCwd = receipt.child_cwd;
@@ -1667,7 +1670,7 @@ function classifyGptInvocation(
   }
   return { kind: 'own', runIdentity: locator.run_identity, attemptIdentity: locator.attempt_identity,
     handoffReceiptPath: locator.handoff_receipt_path, terminalEnvelopePath: locator.terminal_envelope_path,
-    childCwd, launcher: manager.handle };
+    childCwd, launcher: pane.handle };
 }
 
 type PullOwnership =
@@ -1850,25 +1853,25 @@ function decideNamedParkCore(
     case 'gpt':
     case 'gpt-multi': {
       const ids = producer.kind === 'gpt-multi' ? producer.ids ?? [] : [producer.id ?? ''];
-      if (ids.length === 0 || ids.some((id) => !id)) return PENDING;
+      if (ids.length === 0 || ids.some((id) => !id) || !pane.incarnationId) return PENDING;
       const owned = new Map<string, Extract<GptOwnership, { kind: 'own' }>>();
       let unverified: string | undefined;
       let foreign = false;
       for (const id of ids) {
-        const ownership = classifyGptInvocation(id, manager, options);
+        const ownership = classifyGptInvocation(id, pane, manager, options);
         if (ownership.kind === 'own') owned.set(id, ownership);
         else if (ownership.kind === 'foreign') foreign = true;
         else unverified ??= ownership.reason;
       }
       if (foreign && manager) return foreignCorrection(producer.label, manager);
-      if (unverified || owned.size !== ids.length || !manager) {
+      if (unverified || owned.size !== ids.length) {
         return { kind: 'unverified', reason: (unverified ?? 'GPT producer ownership unverified')
           + ' - reconcile this manager Task/Dispatch for the exact own GPT invocation '
           + ids.map(inertInvocationId).join(',') };
       }
       const result = gptTerminalResolution(producer, ids, owned, envelopes);
       if (result.deficient) return { kind: 'unverified', reason: 'GPT producer evidence uncertain' };
-      return result.match ? { kind: 'wake', match: result.match, manager } : PENDING;
+      return result.match ? { kind: 'wake', match: result.match } : PENDING;
     }
     default:
       break;
@@ -2593,7 +2596,7 @@ async function wakeNamedParkedProducers(
     // Re-observe this same native pane and its final PARKED line
     // immediately before the single native text+Enter call. A recycled
     // handle or newly bare shell cannot receive a stale parked event/reminder.
-    const parkedOwner = (strict: boolean): boolean => {
+    const parkedOwner = (strict: boolean, requirePrimaryBinding = true): boolean => {
       try {
         const census = listFleetTerminals(executor);
         const candidates = census.filter((row) => row.handle === pane.handle);
@@ -2602,7 +2605,7 @@ async function wakeNamedParkedProducers(
         if (terminalsIdentity(current) !== terminalsIdentity(pane)
           || current.title !== pane.title || current.agentIdentity !== pane.agentIdentity
           || current.status?.toLowerCase() === 'exited') return false;
-        if (samePath(current.worktreePath, options.config.primary)
+        if (requirePrimaryBinding && samePath(current.worktreePath, options.config.primary)
           && !freshSendSafePane(pane, census, options, executor, store)) {
           log('named Wake withheld for ' + pane.handle
             + ': re-check selected coordinator and current worker-list/worker-show/run-show Dispatch binding');
@@ -2638,12 +2641,20 @@ async function wakeNamedParkedProducers(
       } catch { return false; }
     };
     let manager: ParkingManager | undefined;
+    const gptPark = producer?.kind === 'gpt' || producer?.kind === 'gpt-multi';
     const needsManager = producer !== undefined && producer.kind !== 'time' && producer.kind !== 'unit'
       && producer.kind !== 'process' && producer.kind !== 'terminal';
     if (producer) {
-      manager = needsManager
-        ? parkingManager(pane, options, terminals, executor, tickAssignments(), workerShows) : undefined;
-      decision = decideNamedPark(producer, pane, manager, envelopes, terminals, options, log, now);
+      // A named GPT completion does not consult the mutable assignment census.
+      // The incumbent manager join still owns pending reminders and corrections.
+      if (gptPark) decision = decideNamedPark(producer, pane, undefined, envelopes, terminals, options, log, now);
+      if (!gptPark || decision.kind !== 'wake') {
+        manager = needsManager
+          ? parkingManager(pane, options, terminals, executor, tickAssignments(), workerShows) : undefined;
+        if (!gptPark || manager) {
+          decision = decideNamedPark(producer, pane, manager, envelopes, terminals, options, log, now);
+        }
+      }
     }
     let episodeIdentity: string | undefined;
     if (producer?.kind === 'process' && producer.pid !== undefined && producer.startticks && epoch) {
@@ -2722,7 +2733,10 @@ async function wakeNamedParkedProducers(
         const shared: SharedWakeMarks | undefined = sharedMarks.length > 0
           ? { reserve: sharedMarks, ...(producer.kind === 'gpt' ? { suppressIfMarked: sharedMarks } : {}) }
           : undefined;
-        const selected = decision.manager ? stillBoundManager(decision.manager, decision.recheck) : stillParkedOwner;
+        // For GPT completion re-prove the native pane and its own final park,
+        // not the current Task/Dispatch of the same pane.
+        const selected = gptPark ? () => parkedOwner(true, false)
+          : decision.manager ? stillBoundManager(decision.manager, decision.recheck) : stillParkedOwner;
         if (await sendMarkedUnitMessage(store, eventKey, pane, 'unit', wakeText,
           executor, sleepMs, log, counts, selected, match.eventId, shared)) {
           if (epoch) store.writeParkedEpoch?.(pane.handle, { ...epoch, since: now });
@@ -3631,10 +3645,13 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
       // panes are already excluded from agent selection by the sweep.
       log('DIAG state=unverified reason=diagnostic_unreadable evidence=read_only_projection_failure');
     }
-    const envelopes = excludeAgedTerminalEnvelopes(
-      (options.listTerminalEnvelopes ?? (() => listTerminalEnvelopes(undefined, log)))(), options, store, log);
-    const tickOptions: FleetAlarmTickOptions = { ...options, listTerminalEnvelopes: () => envelopes };
-    await wakeNamedParkedProducers(tickOptions, observations, terminals, store, executor, sleepMs, log, bareShellHandles, wakeCounts, unreadableSelected);
+    const envelopes = (options.listTerminalEnvelopes ?? (() => listTerminalEnvelopes(undefined, log)))();
+    // Exact named GPT parks already select their invocation, so assignment age
+    // cannot retire the matching completion before the named wake sees it.
+    await wakeNamedParkedProducers({ ...options, listTerminalEnvelopes: () => envelopes },
+      observations, terminals, store, executor, sleepMs, log, bareShellHandles, wakeCounts, unreadableSelected);
+    const unagedEnvelopes = excludeAgedTerminalEnvelopes(envelopes, options, store, log);
+    const tickOptions: FleetAlarmTickOptions = { ...options, listTerminalEnvelopes: () => unagedEnvelopes };
     await wakeOriginalTerminalFailures(tickOptions, observations, terminals, executor, store, sleepMs, log, bareShellHandles, wakeCounts);
     await wakeAssignedIssueManagers(tickOptions, observations, terminals, executor, store, sleepMs, log, bareShellHandles, wakeCounts);
     await alarmGoneIssueOwners(tickOptions, coordinator, terminals, executor, store, sleepMs, log, wakeCounts);
