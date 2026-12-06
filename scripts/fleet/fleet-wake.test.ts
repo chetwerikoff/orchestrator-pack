@@ -6707,6 +6707,23 @@ describe('Issue #2840 named park producer ownership', () => {
       ? [expect.stringContaining('process pid park observation unverified')] : []);
   });
 
+  it('#2939 r01: a new park episode on the same exited PID can wake once again', async () => {
+    const fixture = setup();
+    const store = new MemoryWakeStore();
+    const wait = 'PARKED on process pid 4242 startticks 77';
+    let now = 100;
+    const overrides = { now: () => now, probePid: () => ({ state: 'absent' as const, namespace: 'pid:[1]' }),
+      extra: { ...fixture.options, readCurrentAssignments: () => [] } };
+    const observe = (screen: string) => run(fixture, { one: screen }, overrides, store);
+    expect(texts((await observe(wait)).calls, 'one')).toEqual([expect.stringContaining('process-exited')]);
+    now += 300_000;
+    expect(sendsTo((await observe(wait)).calls, 'one')).toHaveLength(0);
+    expect(sendsTo((await observe('working\nesc interrupt')).calls, 'one')).toHaveLength(0);
+    now += 300_000;
+    expect(texts((await observe(wait)).calls, 'one')).toEqual([expect.stringContaining('process-exited')]);
+    expect(sendsTo((await observe(wait)).calls, 'one')).toHaveLength(0);
+  });
+
   it('#2939 r01: a quoted PID park or a pane without incarnation identity never receives an exit Wake', async () => {
     const fixture = setup();
     const wait = 'PARKED on process pid 4242 startticks 77';
