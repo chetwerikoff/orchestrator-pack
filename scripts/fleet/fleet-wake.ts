@@ -1840,10 +1840,8 @@ function decideNamedParkCore(
           'unit:' + producer.unit + ':' + fact.activeState + ':' + fact.result) } : PENDING;
     }
     case 'process':
-      // PID, startticks and liveness never prove a bounded own Task producer.
-      return { kind: 'unverified', reason: 'process pid park has no Task-bound producer selector'
-        + ' - re-park on the exact indexed own GPT invocation or a supported named unit,'
-        + ' otherwise reconcile the bounded command' };
+      // The caller resolves this exact local wait using its parked epoch and one PID probe.
+      return PENDING;
     case 'terminal': {
       const exited = terminals.some((term) => term.handle === producer.handle
         && term.incarnationId === producer.incarnation && term.status?.toLowerCase() === 'exited');
@@ -2671,27 +2669,26 @@ async function wakeNamedParkedProducers(
     }
     let episodeIdentity: string | undefined;
     if (producer?.kind === 'process' && producer.pid !== undefined && producer.startticks && epoch) {
-      // One coordinator mark per exact wait reference, so promoting an already notified
-      // uncertainty to STOPPED does not retype it.
       episodeIdentity = 'pid:' + producer.pid + ':' + producer.startticks;
       const probe = (options.probePid ?? readLinuxProcess)(producer.pid);
       const prior = epoch.liveProcess;
-      if (probe.state === 'live' && probe.startticks === producer.startticks) {
-        // Positive earlier observation in the notifier namespace; retained in the existing pane history.
-        if (prior?.pid !== producer.pid || prior.startticks !== probe.startticks || prior.namespace !== probe.namespace) {
+      if (probe.state === 'unverified' || (prior && probe.namespace !== prior.namespace)) {
+        decision = { kind: 'unverified', reason: 'process pid park observation unverified' };
+      } else if (probe.state === 'live' && probe.startticks === producer.startticks) {
+        // Retain the existing namespace witness; a matching live process stays pending.
+        if (prior?.pid !== producer.pid || prior.startticks !== probe.startticks) {
           epoch = { ...epoch, liveProcess: { pid: producer.pid, startticks: probe.startticks, namespace: probe.namespace } };
-          try { store.writeParkedEpoch?.(pane.handle, epoch); } catch { /* A lost observation only withholds STOPPED. */ }
+          try { store.writeParkedEpoch?.(pane.handle, epoch); } catch { /* A lost observation does not prove exit. */ }
         }
-      } else if (prior && prior.pid === producer.pid && prior.startticks === producer.startticks
-        && probe.state !== 'unverified' && probe.namespace === prior.namespace
-        && (probe.state === 'absent' || probe.state === 'exited'
-          || (probe.state === 'live' && probe.startticks !== producer.startticks))
-        && witnessedOwnPark(pane, executor)
-        && parkingManager(pane, options, terminals, executor, tickAssignments(), workerShows)) {
-        // A bounded observation about the local wait reference only: not Task-owned producer
-        // death, not absence of an external wake, not worker-namespace equivalence.
-        decision = { kind: 'unverified', reason: 'STOPPED: observed local wait reference pid ' + producer.pid
-          + ' gone or reused since an earlier matching observation - reconcile this unit; no producer death or missing wake is proved' };
+      } else if (!pane.incarnationId) {
+        decision = { kind: 'unverified', reason: 'process pid park pane incarnation unverified' };
+      } else {
+        // The exact local wait reference ended (absent, exited or PID reused).
+        // This is an advisory re-check, not proof of the Task or command result.
+        decision = { kind: 'wake', match: {
+          label: producer.label, terminalState: 'process-exited',
+          evidence: episodeIdentity, eventId: episodeIdentity + ':' + episode,
+        } };
       }
     }
     if (decision.kind === 'unverified') {
@@ -2730,7 +2727,8 @@ async function wakeNamedParkedProducers(
     if (decision.kind === 'wake' && producer) {
       const match = decision.match;
       const eventKey = 'event:' + pane.handle + ':' + match.eventId
-        + (producer.kind === 'time' ? ':episode:' + (epoch?.started ?? epoch?.since ?? now) : '');
+        + (producer.kind === 'time' || producer.kind === 'process'
+          ? ':episode:' + (epoch?.started ?? epoch?.since ?? now) : '');
       // A terminal-envelope event also owns the shared (handle, path) mark; a gpt-multi
       // group reserves every member path so no member is later woken again as a single.
       // A group whose every member path was already woken elsewhere has nothing new to say.
@@ -2746,9 +2744,9 @@ async function wakeNamedParkedProducers(
         const shared: SharedWakeMarks | undefined = sharedMarks.length > 0
           ? { reserve: sharedMarks, ...(producer.kind === 'gpt' ? { suppressIfMarked: sharedMarks } : {}) }
           : undefined;
-        // For GPT completion re-prove the native pane and its own final park,
+        // Exact GPT and PID waits re-prove the native pane and its own final park,
         // not the current Task/Dispatch of the same pane.
-        const selected = gptPark ? () => parkedOwner(true, false)
+        const selected = gptPark || producer.kind === 'process' ? () => parkedOwner(true, false)
           : decision.manager ? stillBoundManager(decision.manager, decision.recheck) : stillParkedOwner;
         if (await sendMarkedUnitMessage(store, eventKey, pane, 'unit', wakeText,
           executor, sleepMs, log, counts, selected, match.eventId, shared)) {
@@ -2761,8 +2759,8 @@ async function wakeNamedParkedProducers(
     // PARKED stays silent until its own elapsed 30-minute Reminder. An unverified
     // or corrected park keeps only the coordinator route; a task-owned producer
     // reminds only a verified parking manager on its own pending park.
-    // A bare terminal or PID park has no Task-bound producer origin, live or
-    // exited, so it never gets a direct Reminder; only UTC time and shared units do.
+    // Bare terminal and PID parks never get a direct Reminder; a PID park
+    // wakes only on its exact local wait ending.
     const reminderGate = decision.kind === 'unverified' || decision.kind === 'correct'
       || producer?.kind === 'terminal' || producer?.kind === 'process' ? undefined
       : needsManager ? (decision.kind === 'pending' && manager ? stillBoundManager(manager) : undefined)
