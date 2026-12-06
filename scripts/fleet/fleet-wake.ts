@@ -412,8 +412,6 @@ export interface FleetAlarmTickOptions {
   readonly readPackReviewStage?: (repository: string, sha: string) => PackReviewStageFact | undefined;
   /** Offline fixtures; production revalidates the selected registered card. */
   readonly resolveSelectedReviewProject?: () => Pick<TargetContext, 'projectId' | 'repository' | 'primaryRoot'>;
-  /** Read-only Git witness for selected-project linked-worktree membership; offline test seam. */
-  readonly readGitCommonDir?: (path: string) => string | undefined;
   /** Exact private invocation index reader; tests bind the production reader to a fixture root. */
   readonly readInvocationLocator?: typeof readPredecessorReceiptLocator;
   /** Read-only fake Linux proc/namespace observation; never starts a child. */
@@ -1608,25 +1606,6 @@ function sameParkingManager(left: ParkingManager | undefined, right: ParkingMana
     && left.worktreePath === right.worktreePath && left.branch === right.branch);
 }
 
-function readGitCommonDir(path: string): string | undefined {
-  const result = runProcessSync({
-    command: 'git', args: ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-    cwd: path, timeoutMs: 5_000, inheritParentEnv: true,
-  });
-  const dir = result.ok ? result.stdout.trim() : '';
-  return dir && isAbsolute(dir) ? resolve(dir) : undefined;
-}
-
-/** A child cwd is own only inside a linked worktree of the selected primary repository. */
-function selectedLinkedWorktree(cwd: string | undefined, options: FleetAlarmTickOptions): boolean {
-  if (!cwd || !isAbsolute(cwd)) return false;
-  const read = options.readGitCommonDir ?? readGitCommonDir;
-  try {
-    const child = read(cwd), selected = read(options.config.primary);
-    return Boolean(child && selected && child === selected);
-  } catch { return false; }
-}
-
 type GptOwnership =
   | { readonly kind: 'own'; readonly runIdentity: string; readonly attemptIdentity: string;
     readonly handoffReceiptPath: string; readonly terminalEnvelopePath: string;
@@ -1653,9 +1632,7 @@ function classifyGptInvocation(
   if (!pane.incarnationId) return unverified('GPT launching pane incarnation unverified');
   if (!receipt.launching_terminal_handle) return unverified('GPT original launch handle missing');
   const childCwd = receipt.child_cwd;
-  if (!childCwd || !selectedLinkedWorktree(childCwd, options)) {
-    return unverified('GPT child cwd is not a selected-project linked worktree');
-  }
+  if (!childCwd || !isAbsolute(childCwd)) return unverified('GPT original child cwd missing or non-absolute');
   return { kind: 'own', runIdentity: locator.run_identity, attemptIdentity: locator.attempt_identity,
     handoffReceiptPath: locator.handoff_receipt_path, terminalEnvelopePath: locator.terminal_envelope_path,
     childCwd, launcher: receipt.launching_terminal_handle };
@@ -1703,8 +1680,11 @@ function decidePullPark(
   options: FleetAlarmTickOptions,
   atHead: (pull: NativePull) => ParkDecision,
 ): ParkDecision {
-  const pull = namedPull(repository, number, options);
+  const pull = (options.readNamedPull ?? readNativePull)(repository, number);
   if (!pull) return { kind: 'unverified', reason: 'PR #' + number + ' head unreadable' + UNVERIFIED_NEXT };
+  if (pull.number !== number || !SHA40.test(pull.headSha)) {
+    return { kind: 'unverified', reason: 'named PR identity or head incoherent' };
+  }
   if (parkedHead && pull.headSha !== parkedHead) {
     // H0 status never transfers to H1; a closed or merged changed head has no moved-head advisory.
     if (pull.state !== 'open' || pull.merged) {
@@ -2539,9 +2519,8 @@ async function wakeNamedParkedProducers(
       } catch { return false; }
     };
     const stillParkedOwner = (): boolean => parkedOwner(false);
-    // A direct manager send additionally re-proves the exact Task/Dispatch,
-    // assignment generation, native incarnation, worktree and own final park,
-    // plus the decision's own PR/head, for every worktree.
+    // The existing pending Reminder additionally re-proves the current manager
+    // Task/Dispatch, assignment generation, native incarnation and final park.
     const stillBoundManager = (manager: ParkingManager) => (): boolean => {
       try {
         if (!parkedOwner(true)) return false;
@@ -2605,7 +2584,8 @@ async function wakeNamedParkedProducers(
           'unknown parked producer', excerpt,
         ])).digest('hex').slice(0, 32);
         const historical = 'park-uncertain:' + pane.handle + ':' + digest;
-        const alarmKey = historical + ':unknown-alarm';
+        const alarmKey = 'park-uncertain:' + pane.handle + ':' + episode + ':'
+          + (epoch?.started ?? epoch?.since ?? now) + ':unknown-alarm';
         const alreadyDelivered = store.readParkedWakeEventStatus?.(historical) === 'sent'
           || store.hasParkedWakeEventPrefix?.(historical + ':');
         logParkUncertainty('unknown parked producer', pane, excerpt, epoch, store, log);
@@ -2638,14 +2618,22 @@ async function wakeNamedParkedProducers(
       const gptPark = producer.kind === 'gpt' || producer.kind === 'gpt-multi';
       const eventKey = 'event:' + pane.handle + ':' + match.eventId;
       const parkKey = 'event-park:' + pane.handle + ':' + episode + ':' + (epoch?.started ?? epoch?.since ?? now);
-      const deliveryKey = gptPark ? eventKey : eventKey + ':episode:' + episode + ':' + (epoch?.started ?? epoch?.since ?? now);
+      // Preserve the r00 GPT and r01 PID/time event-key formats exactly.
+      const start = epoch?.started ?? epoch?.since ?? now;
+      const deliveryKey = gptPark ? eventKey
+        : eventKey + ':episode:' + (producer.kind === 'time' || producer.kind === 'process' ? '' : episode + ':') + start;
+      // Old non-episode marks cannot be treated as a fresh producer fact on upgrade.
+      const legacyMarked = !gptPark && producer.kind !== 'time' && producer.kind !== 'process'
+        && (store.hasParkedWakeEvent(eventKey)
+          || (producer.sha && (producer.kind === 'ci' || producer.kind === 'pack-review')
+            && store.hasParkedWakeEvent('event:' + pane.handle + ':advisory-' + producer.kind + ':' + pane.incarnationId + ':' + producer.sha)));
       // A terminal-envelope event also owns the shared (handle, path) mark; a gpt-multi
       // group reserves every member path so no member is later woken again as a single.
       // A group whose every member path was already woken elsewhere has nothing new to say.
       const sharedMarks = (match.paths ?? []).map((path) => sharedTerminalMark(pane.handle, path));
       const covered = producer.kind === 'gpt-multi' && sharedMarks.length > 0
         && sharedMarks.every((mark) => store.hasParkedWakeEvent(mark));
-      if (!store.hasParkedWakeEvent(deliveryKey) && (gptPark || !store.hasParkedWakeEvent(parkKey)) && !covered) {
+      if (!legacyMarked && !store.hasParkedWakeEvent(deliveryKey) && (gptPark || !store.hasParkedWakeEvent(parkKey)) && !covered) {
         const movedPullNumber = match.pullNumber ?? producer.number;
         const message = match.terminalState === 'head-moved' && match.currentHeadSha && movedPullNumber
           ? safeMovedHeadWakeText(movedPullNumber, match.currentHeadSha)
