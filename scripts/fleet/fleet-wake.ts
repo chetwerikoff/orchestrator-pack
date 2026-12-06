@@ -1654,6 +1654,9 @@ function classifyGptInvocation(
     || receipt.run_identity !== locator.run_identity || receipt.attempt_identity !== locator.attempt_identity) {
     return unverified('GPT invocation index or original handoff incoherent');
   }
+  // Missing native identity is uncertainty, not ordinary pending. Read the
+  // index first so the original missing-index diagnostic and mark survive.
+  if (!pane.incarnationId) return unverified('GPT launching pane incarnation unverified');
   if (receipt.launching_terminal_handle !== pane.handle) {
     // Preserve the existing foreign-park correction, not a completion route.
     const task = receipt.owner_task_id, dispatch = receipt.owner_dispatch_id;
@@ -1853,7 +1856,7 @@ function decideNamedParkCore(
     case 'gpt':
     case 'gpt-multi': {
       const ids = producer.kind === 'gpt-multi' ? producer.ids ?? [] : [producer.id ?? ''];
-      if (ids.length === 0 || ids.some((id) => !id) || !pane.incarnationId) return PENDING;
+      if (ids.length === 0 || ids.some((id) => !id)) return PENDING;
       const owned = new Map<string, Extract<GptOwnership, { kind: 'own' }>>();
       let unverified: string | undefined;
       let foreign = false;
@@ -2174,11 +2177,16 @@ async function wakeOriginalTerminalFailures(
       continue;
     }
     if (bareShellHandles.has(owner.pane.handle)) continue;
-    // A landed outcome on a named GPT park belongs to its exact invocation
-    // decision above, not the independent receipt-owner failure wake.
+    // Settled landed outcomes belong to the named invocation decision above.
+    // An uncertain observation still needs the original receipt-owner failure
+    // route; on a named GPT park it must refer to that very invocation.
     const park = owner.pane.wait && parseNamedParkedProducer(owner.pane.wait);
     if (owner.pane.state === 'PARKED' && event.delivery === 'landed'
-      && (park && (park.kind === 'gpt' || park.kind === 'gpt-multi'))) continue;
+      && park && (park.kind === 'gpt' || park.kind === 'gpt-multi')) {
+      const namesInvocation = park.kind === 'gpt'
+        ? park.id === owner.invocationId : park.ids?.includes(owner.invocationId);
+      if (event.turnResultState !== 'observation_uncertain' || !namesInvocation) continue;
+    }
     const key = `failure:${owner.pane.handle}:${owner.pane.incarnationId}:${event.attemptIdentity}:${owner.invocationId}:${event.path}`;
     const shared = sharedTerminalMark(owner.pane.handle, event.path);
     const delivery = event.delivery ? safeUnitAtom(event.delivery) : undefined;
@@ -2265,7 +2273,7 @@ function gptTerminalResolution(
     const contradicts = (event.lifecycleOutcome === 'success' && failureTerminalEnvelope(event))
       || (event.lifecycleOutcome === 'incident' && event.turnResultState === 'ok')
       || (typeof event.turnResultState === 'string'
-        && /^(?:pending|running|in_progress|unknown|unverified)$/iu.test(event.turnResultState))
+        && /^(?:pending|running|in_progress|unknown|unverified|observation_uncertain)$/iu.test(event.turnResultState))
       // Success never infers an ok result from a missing recorded turn-result state.
       || (event.lifecycleOutcome === 'success' && !event.turnResultState);
     if (!settledOutcome || contradicts) { deficient = true; continue; }
