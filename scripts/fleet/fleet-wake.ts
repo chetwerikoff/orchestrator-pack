@@ -65,7 +65,8 @@ import { readChatBinding } from '../chatgpt-browser-turn/chat-bindings.ts';
 import { CONVERSATION_LENGTH_LIMIT_TEXT_RE } from '../chatgpt-browser-turn/ui-adapter.ts';
 import { listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath, type WorkerAssignmentRecord } from '../lib/worker-assignment-store.ts';
 import {
-  TERMINAL_SCHEMA, isWakeableTerminalEnvelopePath, readHandoffReceipt, readPredecessorReceiptLocator, resolveDurableArtifactRoot,
+  TERMINAL_SCHEMA, isWakeableTerminalEnvelopePath, readHandoffReceipt, readInvocationReceiptLocator,
+  readPredecessorReceiptLocator, resolveDurableArtifactRoot,
 } from '../flow-manager-long-running-child.ts';
 
 export interface FleetWakeConfig {
@@ -413,7 +414,7 @@ export interface FleetAlarmTickOptions {
   /** Offline fixtures; production revalidates the selected registered card. */
   readonly resolveSelectedReviewProject?: () => Pick<TargetContext, 'projectId' | 'repository' | 'primaryRoot'>;
   /** Exact private invocation index reader; tests bind the production reader to a fixture root. */
-  readonly readInvocationLocator?: typeof readPredecessorReceiptLocator;
+  readonly readInvocationLocator?: typeof readNamedGptInvocation;
   /** Read-only fake Linux proc/namespace observation; never starts a child. */
   readonly probePid?: (pid: number) => ProcessObservation;
   readonly readPackReviewRuns?: () => readonly PackReviewRunRecord[];
@@ -1612,16 +1613,48 @@ type GptOwnership =
     readonly childCwd: string; readonly launcher: string }
   | { readonly kind: 'unverified'; readonly reason: string };
 
+/**
+ * An observed envelope supplies the run/attempt expectation, not owner authority.
+ * The existing locator reader validates the private index, paths and receipt
+ * against that expectation without requiring a Task or Dispatch. For pending
+ * turns without envelope evidence, retain the incumbent predecessor observation.
+ */
+export function readNamedGptInvocation(input: {
+  readonly invocationId: string;
+  readonly runIdentity?: string;
+  readonly attemptIdentity?: string;
+  readonly terminalEnvelopeRoot?: string;
+}): ReturnType<typeof readPredecessorReceiptLocator> {
+  const { invocationId, runIdentity, attemptIdentity, terminalEnvelopeRoot } = input;
+  return runIdentity && attemptIdentity
+    ? readInvocationReceiptLocator({ invocationId, runIdentity, attemptIdentity, terminalEnvelopeRoot })
+    : readPredecessorReceiptLocator({ invocationId, terminalEnvelopeRoot });
+}
+
 /** The indexed invocation/receipt identifies the producer, not the wake recipient. */
 function classifyGptInvocation(
   id: string,
   pane: FleetPaneObservation,
   options: FleetAlarmTickOptions,
+  envelopes: readonly TerminalEnvelopeEvent[],
 ): GptOwnership {
   const unverified = (reason: string): GptOwnership => ({ kind: 'unverified', reason });
-  let bound: ReturnType<typeof readPredecessorReceiptLocator>;
-  try { bound = (options.readInvocationLocator ?? readPredecessorReceiptLocator)({ invocationId: id }); }
-  catch { return unverified('GPT invocation index missing or unreadable'); }
+  const read = options.readInvocationLocator ?? readNamedGptInvocation;
+  let bound: ReturnType<typeof readPredecessorReceiptLocator> | undefined;
+  // A stale/forged run or attempt cannot select another receipt or prevent a
+  // later exact candidate from resolving. Final envelope association stays
+  // in gptTerminalResolution, including path, handoff, cwd and launcher.
+  for (const event of envelopes) {
+    if (event.observedInvocationId !== id || !event.runIdentity || !event.attemptIdentity) continue;
+    try {
+      bound = read({ invocationId: id, runIdentity: event.runIdentity, attemptIdentity: event.attemptIdentity });
+      break;
+    } catch { /* Not the indexed invocation's run/attempt. */ }
+  }
+  if (!bound) {
+    try { bound = read({ invocationId: id }); }
+    catch { return unverified('GPT invocation index missing or unreadable'); }
+  }
   const { locator, receipt } = bound;
   if (locator.invocation_id !== id || receipt.invocation_id !== id
     || receipt.run_identity !== locator.run_identity || receipt.attempt_identity !== locator.attempt_identity) {
@@ -1646,9 +1679,11 @@ type ParkDecision =
 
 const PENDING: ParkDecision = { kind: 'pending' };
 
-function reparseCorrection(label: string): ParkDecision {
+function reparseCorrection(label: string, closer?: number): ParkDecision {
   const atom = safeUnitAtom(label) ?? 'named-producer';
-  return { kind: 'correct', eventId: 'reparse:' + label,
+  // A different observed closer is a distinct correction context, not a
+  // completion or ownership gate. A repeated context is still deduplicated.
+  return { kind: 'correct', eventId: 'reparse:' + label + (closer === undefined ? '' : ':closer:' + closer),
     text: 'Wake: ' + atom + ' names no exact PR head - re-read your own PR and re-park as'
       + ' CI PR #N head SHA40 or pack-review PR #N head SHA40' };
 }
@@ -1759,7 +1794,7 @@ function decideNamedParkCore(
       const owned = new Map<string, Extract<GptOwnership, { kind: 'own' }>>();
       let unverified: string | undefined;
       for (const id of ids) {
-        const ownership = classifyGptInvocation(id, pane, options);
+        const ownership = classifyGptInvocation(id, pane, options, envelopes);
         if (ownership.kind === 'own') owned.set(id, ownership);
         else unverified ??= ownership.reason;
       }
@@ -1778,7 +1813,10 @@ function decideNamedParkCore(
   const repo = namedRepository(options.config);
   if (!repo) return PENDING;
   if (producer.kind === 'ci' && !producer.number) return exactCommitPark(producer, repo, options);
-  if (producer.kind === 'pack-review' && !producer.sha) return reparseCorrection(producer.label);
+  if (producer.kind === 'pack-review' && !producer.sha) {
+    const pull = namedPull(repo, producer.number!, options);
+    return reparseCorrection(producer.label, typeof pull?.body === 'string' ? uniqueClosingIssue(pull.body) : undefined);
+  }
   if (producer.kind === 'ci' || producer.kind === 'pack-review') {
     const decision = decidePullPark(producer, repo, producer.number!, producer.sha, options, (pull) => {
       const recheck = namedPullStill(repo, producer.number!, options, pull.headSha, false);
