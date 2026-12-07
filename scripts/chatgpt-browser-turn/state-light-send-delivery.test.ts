@@ -71,6 +71,7 @@ import * as recoveryModule from './state-light-turn-recovery.ts';
 import { configuredProfileKey, profileDirs } from './storage-common.ts';
 import { deriveDelivery, readTerminalEnvelope, runLaunch } from '../flow-manager-long-running-child.ts';
 import { authoritativePreSend } from '../pack-review-no-review-reconcile.ts';
+import { classifyExecuteIssueManagerRecord } from '../lib/execute-issue-manager-boundary.ts';
 
 const MARKER = `OPKTURNV1${'ab'.repeat(16)}`;
 const MARKED_PROMPT = `${MARKER}\n\nPROMPT`;
@@ -422,11 +423,12 @@ describe('Issue #2596 production recovery caller boundaries', () => {
       const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
       const invocationId = randomUUID();
       const output = join(root, invocationId + '.txt');
-      const { result } = await runStateLightTurnWithStdoutCapture(runStateLightTurn, [
+      const originalArgv = [
         '--profile', join(root, 'profile'), '--cdp', 'http://127.0.0.1:9222', '--input', join(root, 'input'),
         '--output', output, '--invocation-id', invocationId, '--timeout-ms', '90000', '--poll-ms', '1',
-        ...(known ? ['--chat-url', url] : ['--new-chat', '--project-url', project]),
-      ]);
+        ...(known ? ['--chat-url', url] : ['--new-chat', '--project-url', project, '--bound-issue', 'acme/widgets#42']),
+      ];
+      const { result } = await runStateLightTurnWithStdoutCapture(runStateLightTurn, originalArgv);
       expect(send).toHaveBeenCalledTimes(1);
       expect(retry).not.toHaveBeenCalled();
       expect(original.close).not.toHaveBeenCalled();
@@ -455,22 +457,26 @@ describe('Issue #2596 production recovery caller boundaries', () => {
         await runLaunch({
           runIdentity: `run-${invocationId}`, attemptIdentity: invocationId, cwd: root,
           handoffReceiptPath: join(root, `${invocationId}-handoff.json`), terminalEnvelopePath: envelopePath,
-          terminalEnvelopeRoot: root, browserOutputPath: join(root, `${invocationId}-output.txt`),
-          childCommand: process.execPath, childArgs: ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(result) + '\n')})`],
+          terminalEnvelopeRoot: root, browserOutputPath: output,
+          childCommand: process.execPath, childArgs: ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(result) + '\n')})`, '--', ...originalArgv],
         });
         const envelope = readTerminalEnvelope(envelopePath)!;
-        expect(envelope).toMatchObject({ delivery: 'POSSIBLY_DELIVERED', send_count: 1,
-          turn_result_state: result.state, turn_result_cause: result.cause, next_action: result.next_action });
+        expect(envelope).toMatchObject({ lifecycle_outcome: 'incident', delivery: 'POSSIBLY_DELIVERED', send_count: 1,
+          turn_result_state: result.state, turn_result_cause: result.cause, next_action: result.next_action, recovery_available: false });
+        expect(envelope).not.toHaveProperty('conversation_locator');
         for (const emitted of [result, envelope]) {
-          expect(emitted.next_action).toContain('Only if owner confirms relevant effect');
-          expect(emitted.next_action).toContain('original reported Send time with at least 20 minutes elapsed');
-          expect(emitted.next_action).toContain('current Task+Dispatch/send admission');
-          expect(emitted.next_action).toContain('neither --predecessor-invocation-id nor --predecessor-attempt-identity');
-          expect(emitted.next_action).toContain('POSSIBLY_DELIVERED: preserve the original Page');
-          expect(emitted.next_action).toContain('no resend or replacement of a possibly delivered request');
-          expect(emitted.next_action).toContain('page-probe is diagnostic, not physical Send proof');
-          expect(emitted.next_action).not.toContain('must reconcile the original locator/receipt/Page');
+          expect(emitted.next_action).toContain('fresh-execution-invocation: existing stage owner prepares one fresh new-chat turn for acme/widgets#42 (issue) from the live GitHub baseline');
+          expect(emitted.next_action).toContain('adopt already-published work');
+          expect(emitted.next_action).toContain('do not replay old input');
+          expect(emitted.next_action).not.toMatch(/20 minutes|Task\+Dispatch\/send admission|--predecessor|--input/u);
         }
+        expect(classifyExecuteIssueManagerRecord(result, {
+          repository: 'acme/widgets', issueNumber: 42, sourceRevision: 'r02', phase: 'implementation',
+          productionArgv: ['npm', 'run', '--silent', 'flow-manager-browser-gpt-long-run', '--', ...originalArgv],
+          profile: join(root, 'profile'), cdp: 'http://127.0.0.1:9222', invocationId,
+        })).toMatchObject({ exitCode: 3, result: { ok: false, nextAction: {
+          kind: 'fresh-execution-invocation', chat: 'new', baseline: 'github-reconciled', resend_allowed: false,
+        } } });
       }
     },
   );
@@ -1139,12 +1145,9 @@ describe('production attempted-send result and durable envelope', () => {
         });
         expect(result.incidents).toContain('send_transport_error');
         expect(result.incidents).not.toContain('helper_failure_before_send');
-        expect(result.next_action).toContain('still-current owner must identify and inspect the live GitHub target');
-        expect(result.next_action).toContain('Only if owner confirms relevant effect');
-        expect(result.next_action).toContain('original reported Send time');
-        expect(result.next_action).toContain('at least 20 minutes elapsed');
-        expect(result.next_action).toContain('current Task+Dispatch/send admission');
-        expect(result.next_action).toContain('neither --predecessor-invocation-id nor --predecessor-attempt-identity');
+        expect(result.conversation_id).toBe(chatUrl);
+        expect(result.next_action).toBe('npm run --silent browser-gpt-page-probe -- harvest --cdp ' + cdp
+          + ' --profile ' + profile + ' --invocation-id ' + invocationId + ' --output ' + join(root, `${invocationId}.txt`));
       }
 
       // Consume the real finalized production result through the unchanged
@@ -1154,9 +1157,11 @@ describe('production attempted-send result and durable envelope', () => {
         runIdentity: `run-${invocationId}`, attemptIdentity: invocationId, cwd: root,
         handoffReceiptPath: join(root, `${invocationId}-handoff.json`), terminalEnvelopePath: envelopePath,
         terminalEnvelopeRoot: root,
-        browserOutputPath: join(root, `${invocationId}-output.txt`),
+        browserOutputPath: join(root, `${invocationId}.txt`),
         conversationLocator: chatUrl,
-        childCommand: process.execPath, childArgs: ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(result) + '\n')})`],
+        childCommand: process.execPath, childArgs: ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(result) + '\n')})`,
+          '--', '--profile', profile, '--cdp', cdp, '--invocation-id', invocationId, '--chat-url', chatUrl,
+          '--output', join(root, `${invocationId}.txt`)],
       });
       if (witnessed) {
         // The exception does not undo the unique original-Page user marker.
@@ -1168,6 +1173,17 @@ describe('production attempted-send result and durable envelope', () => {
         send_count: witnessed ? 1 : 0, observed_invocation_id: invocationId,
         ...(preDispatch ? {} : { recovery_available: true, conversation_locator: chatUrl }),
       });
+      if (result.state === 'observation_uncertain' && result.cause === 'post_send_absolute_deadline_elapsed') {
+        const terminal = readTerminalEnvelope(envelopePath)!;
+        expect(terminal.next_action).toBe(result.next_action);
+        expect(terminal).toMatchObject({ lifecycle_outcome: witnessed ? 'recoverable' : 'incident',
+          recovery_available: true, conversation_locator: chatUrl });
+        if (witnessed) {
+          expect(terminal).not.toHaveProperty('incident');
+          expect(result.incidents).not.toContain('post_send_observation_error');
+        }
+        expect(existsSync(join(root, `${invocationId}.txt`))).toBe(false);
+      }
       for (const terminalResult of [result, readTerminalEnvelope(envelopePath)!]) {
         expect(authoritativePreSend({
           slotId: 'source-01', ordinal: 1, lifecycle: 'terminal', invocationId,

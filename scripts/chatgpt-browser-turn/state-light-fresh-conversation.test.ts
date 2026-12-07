@@ -3990,9 +3990,7 @@ describe('state-light fresh conversation collision recovery', () => {
       cause: 'fresh_conversation_owner_unproven', send_count: 1, cleanup: 'unconfirmed',
     });
     expect(outcome.result).not.toHaveProperty('conversation_id');
-    expect(outcome.result.next_action).toContain('POSSIBLY_DELIVERED');
-    expect(outcome.result.next_action).toContain('read-only first');
-    expect(outcome.result.next_action).toContain('no resend or replacement of a possibly delivered request');
+    expect(outcome.result.next_action).toBe('Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.');
     expect(mocks.nowMs - start).toBeLessThan(90_000);
     expect(fixture.getSends()).toBe(1);
     expect(fixture.page.goto).toHaveBeenCalledTimes(fixture.gotoAtSend());
@@ -6871,7 +6869,13 @@ describe('Issue #1283 production runStateLightTurn recovery integration', () => 
       state: 'observation_uncertain', cause: 'post_send_absolute_deadline_elapsed',
       send_count: 1, cleanup: 'unconfirmed',
     });
-    expect(outcome.result.incidents).toContain('post_send_observation_error');
+    // A proven physical Send suppresses only the deadline observation incident;
+    // the independent guarded-cleanup diagnostic remains.
+    if (outcome.result.owned_marker_confirmed || outcome.result.send_witness === 'owned_marker') {
+      expect(outcome.result.incidents).not.toContain('post_send_observation_error');
+    } else {
+      expect(outcome.result.incidents).toContain('post_send_observation_error');
+    }
     expect(outcome.result.incidents).toContain('owned_tab_cleanup_unconfirmed');
     expect(ownedStop, JSON.stringify(outcome)).not.toHaveBeenCalled();
     // Same-last-marker Stop does not prove who owns the current generation.

@@ -4400,7 +4400,7 @@ function returnOwnedConversationIdentityMismatch(
     ownershipForfeited: true,
     cleanupAction: 'preserve',
     result: compactResult(
-      'ui_contract_mismatch',
+      redirected && afterSend ? 'observation_uncertain' : 'ui_contract_mismatch',
       'invocation',
       redirected ? 'conversation_unavailable' : 'owned_conversation_identity_mismatch',
       invocationId,
@@ -11478,6 +11478,52 @@ function admitFreshResultConversationId(
   };
 }
 
+/** Select one recovery operation after the existing fresh-result ownership admission.
+ * No URL observed on an unbound Page can authorize a harvest. */
+function projectObservationRecovery(args: ParsedTurnArgs, outcome: TurnRunOutcome): TurnRunOutcome {
+  const result = outcome.result;
+  if (result.state !== 'observation_uncertain' || !isObservationRecoveryCause(result.cause)) return outcome;
+  let locator: string | undefined;
+  const profile = stringOption(args, 'profile');
+  const cdp = stringOption(args, 'cdp');
+  const output = stringOption(args, 'output');
+  const invocationId = result.invocation_id;
+  if (profile && cdp && output && !outcome.ownershipForfeited && result.cause !== 'conversation_unavailable') {
+    try {
+      const original = readStateLightTurnObservation(result.configured_profile_key, invocationId);
+      const candidate = hasFlag(args, 'new-chat')
+        ? result.conversation_id : stringOption(args, 'chat-url');
+      // Fresh result URL has already passed the exact project and owner fence.
+      // Existing chat uses its original selected URL, never a current foreign URL.
+      if (candidate && isSupportedChatGptConversationUrl(candidate)
+        && (original.phase === 'dispatching' || original.phase === 'sent_unharvested' || original.phase === 'sent_unbound')
+        && (!original.conversation_url || ownedConversationIdentityMatches(candidate, original.conversation_url))
+        && !browserOrPageDefinitelyLost(outcome.page, outcome.browser)
+        && readOwnedConversationIdentity(outcome.page, candidate).matched) {
+        locator = normalizeConversationUrl(candidate);
+      }
+    } catch { /* No original observation or recoverable route: no harvest. */ }
+  }
+  let target: BoundGithubTarget | undefined;
+  try {
+    const pair = parsePrAuthorBindingPair(stringOption(args, 'repo'), stringOption(args, 'pr'));
+    const bound = parseBoundIssueSelector(stringOption(args, 'bound-issue'));
+    if (pair.binding && !bound) target = { kind: 'pr', repo: pair.binding.repo, number: pair.binding.pr };
+    else if (!pair.error && bound && !pair.binding) target = { kind: 'issue', repo: bound.repo, number: bound.issue };
+  } catch { /* Never guess the stage target. */ }
+  const { conversation_id: _unprovenLocator, ...withoutLocator } = result;
+  return {
+    ...outcome,
+    result: {
+      ...withoutLocator,
+      ...(locator ? { conversation_id: locator } : {}),
+      next_action: locator && profile && cdp && output
+        ? renderObservationHarvest(originalInvocationHarvestArgv(cdp, profile, invocationId, resolve(output)))
+        : freshObservationRecoveryAction(target),
+    },
+  };
+}
+
 export async function runStateLightTurn(
   argv: readonly string[],
   dependencies: StateLightTurnDependencies = {},
@@ -11537,7 +11583,7 @@ export async function runStateLightTurn(
         && freshCleanup.projectUrl
         ? { ownedFreshProjectUrl: freshCleanup.projectUrl } : {}),
     };
-    const finalizing = finalizeTurn(admitFreshResultConversationId(args, {
+    const finalizing = finalizeTurn(projectObservationRecovery(args, admitFreshResultConversationId(args, {
       ...augmented,
       ...(freshCleanup.originalCreatedPage ? { originalCreatedPage: freshCleanup.originalCreatedPage } : {}),
       ...(freshCleanup.ownedDeadLocalPage ? {
@@ -11546,7 +11592,7 @@ export async function runStateLightTurn(
         ownedDeadLocalConversationUrl: freshCleanup.ownedDeadLocalConversationUrl,
         ownedDeadLocalTimeoutMs: freshCleanup.ownedDeadLocalTimeoutMs,
       } : {}),
-    }), stringOption(args, 'cdp') ?? '');
+    })), stringOption(args, 'cdp') ?? '');
     signal.finalizer.finalizing = finalizing;
     const result = await finalizing;
     if (signal.finalizer.emitted) return await signal.finalizer.done!;

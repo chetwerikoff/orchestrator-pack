@@ -458,8 +458,11 @@ function observationRecovery(
     || (context.profile !== profile && context.profile !== profileKey)) return null;
   const url = text(value.conversation_id);
   const argv = originalInvocationHarvestArgv(cdp, profile, invocation, output);
-  if (value.cause !== 'conversation_unavailable' && isSupportedChatGptConversationUrl(url)
-    && value.next_action === renderObservationHarvest(argv)) {
+  if (value.cause !== 'conversation_unavailable' && isSupportedChatGptConversationUrl(url)) {
+    if (value.next_action !== renderObservationHarvest(argv)) {
+      return pause(context, producer, 'external:content_authority_conflict', value,
+        'restore the original invocation harvest inputs without guessing');
+    }
     return recoverable(context, producer, 'execute_owned_turn_harvest', managerNextAction({
       kind: 'execute-harvest-owned-turn', binding: actionBinding(context), argv,
     }));
