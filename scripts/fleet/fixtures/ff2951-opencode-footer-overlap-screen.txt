@@ -1,0 +1,12 @@
+     PR #2952 is open at 0ef87924324e29dd33297e5685210a387e8d81fa. Its diff is limited to
+     the coordinator CI-wake change, the exact-once regression test, and the scope
+     declaration; completed checks are green, but three Vitest checks are still running.
+     PARKED on CI on 0ef87924324e29dd33297e5685210a387e8d81fa
+     ▣  Pack-Opk-Dc522a5b93e8493ca19c73a36c370f94 · GPT-6 Luna · 1m 52s
+  ┃
+  ┃                                                                                              ~/orca/workspaces/orchestrator-pack/
+  ┃                                                                                              orchestrator-pack-ff-2951e-4:
+  ┃  Pack-Opk-Dc522a5b93e8493ca19c73a36c370f94 · GPT-6 Luna OpenAI · medium                      chetwerikoff/orchestrator-pack-ff-
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀    2951e-4
+   /home/che/orca/workspaces/orchestrator-pack/orchestrator-pack-ff-05.6K (39% ctrl+p
+   2951e-4                                                                     commands          • OpenCode 1.19.3
