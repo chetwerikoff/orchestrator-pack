@@ -116,7 +116,7 @@ export interface SessionPayloadRecord {
   readonly state?: TurnState;
   readonly scope?: FailureScope;
   readonly cause?: string;
-  /** #2907: the one same-chat continuation step of a reply_incomplete payload. */
+  /** Decisive payload action; generic uncertain sessions return to their existing caller. */
   readonly next_action?: string;
   readonly output?: SessionDigest;
 }
@@ -146,7 +146,7 @@ export interface SessionResultV1 {
   readonly state: TurnState;
   readonly scope: FailureScope;
   readonly cause: string;
-  /** #2907: the same-chat continuation step when the decisive payload ended reply_incomplete. */
+  /** The decisive payload's action, when one can be selected. */
   readonly next_action?: string;
   readonly attach_attempts?: number;
   readonly exit_code: number;
@@ -668,11 +668,7 @@ function activeTerminalRecord(payload: MutablePayloadState): SessionPayloadRecor
       ? { next_action: replyIncompleteNextAction() }
       : payload.terminal?.state === 'observation_uncertain'
         && isObservationRecoveryCause(payload.terminal.cause)
-        ? { next_action: payload.ownedCarrierKey && payload.conversationId
-          && payload.terminal.cause !== 'transcript_continuity_unproven'
-          ? 'Return decisive payload ' + payload.item.ordinal + ' to its caller for an attributable same-chat continuation in '
-            + payload.conversationId + ' with newly prepared input and a distinct invocation/output; do not replay the session.'
-          : freshObservationRecoveryAction(undefined) }
+        ? { next_action: freshObservationRecoveryAction(undefined) }
         : {}),
     ...(payload.output ? { output: payload.output } : {}),
   };
@@ -1334,7 +1330,11 @@ async function runActivePayload(
   const observed = await observeAndPublish(state, payload, baseline.messages.length, sessionObservationSnapshot(baseline), deps);
   if (observed.markerCount !== undefined) payload.markerMatchCount = observed.markerCount;
   if (observed.output) payload.output = observed.output;
-  payload.conversationId = state.conversationId;
+  // The generic session has no per-turn harvest identity or fresh continuation
+  // input. A carrier/continuity-uncertain result cannot authorize a same-chat
+  // Send merely because an earlier poll supplied a conversation URL.
+  payload.conversationId = observed.terminal.state === 'observation_uncertain'
+    && isObservationRecoveryCause(observed.terminal.cause) ? undefined : state.conversationId;
   return observed.terminal;
 }
 
@@ -1371,7 +1371,8 @@ function buildSessionResult(
     payload_count: terminals.length,
     attempted_payload_count: terminals.filter((record) => record.delivery_state !== 'not_attempted').length,
     total_send_count: terminals.reduce((sum, record) => sum + record.send_count, 0),
-    ...(state.conversationId ? { conversation_id: state.conversationId } : {}),
+    ...(state.conversationId && !(aggregateTuple.state === 'observation_uncertain'
+      && isObservationRecoveryCause(aggregateTuple.cause)) ? { conversation_id: state.conversationId } : {}),
     terminal_stop_ordinal: decisiveOrdinal,
     decisive_payload_ordinal: decisiveOrdinal,
     state: aggregateTuple.state,

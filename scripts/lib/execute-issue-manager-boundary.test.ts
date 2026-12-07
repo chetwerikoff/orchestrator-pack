@@ -23,7 +23,7 @@ import {
   type ExecuteIssueManagerBoundaryContext,
 } from './execute-issue-manager-boundary.ts';
 import { runExecuteIssueManagerBoundaryCli } from '../execute-issue-manager-boundary.ts';
-import { classifyBrowserGptPageTurnStatus, originalInvocationHarvestArgv, renderObservationHarvest } from '../chatgpt-browser-turn/state-light-turn-base.ts';
+import { classifyBrowserGptPageTurnStatus, freshObservationRecoveryAction, originalInvocationHarvestArgv, renderObservationHarvest } from '../chatgpt-browser-turn/state-light-turn-base.ts';
 import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
 import {
   COMPLETION_MODE, HANDOFF_SCHEMA, RECEIPT_LOCATOR_SCHEMA, TERMINAL_SCHEMA,
@@ -1483,7 +1483,11 @@ describe('#2942 selected observation operation', () => {
       exitCode: 3, result: { ok: false, nextAction: { kind: 'execute-harvest-owned-turn', argv } },
     });
     expect(isExecuteIssueReadOnlyArgv(argv)).toBe(false);
-    expect(classifyExecuteIssueManagerRecord({ ...raw, conversation_id: undefined, next_action: undefined }, bound))
+    expect(classifyExecuteIssueManagerRecord({ ...raw, next_action: 'npm run arbitrary' }, bound))
+      .toMatchObject({ exitCode: 4, result: { ok: false, nextAction: null } });
+    const fresh = { ...raw, conversation_id: undefined,
+      next_action: freshObservationRecoveryAction({ kind: 'issue', repo: context.repository, number: context.issueNumber }) };
+    expect(classifyExecuteIssueManagerRecord(fresh, bound))
       .toMatchObject({ exitCode: 3, result: { ok: false, nextAction: {
         kind: 'fresh-execution-invocation', chat: 'new', baseline: 'github-reconciled', resend_allowed: false,
       } } });

@@ -990,7 +990,10 @@ the manager-facing producer result through
 `scripts/execute-issue-manager-boundary.ts`. On `recoverable`, execute only
 the returned operation and then resume the owning runbook. For the named
 observation-uncertain exception, pass the retained original launch argv as
-`--production-argv-json` and retain its profile/CDP/invocation identity; consume
+`--production-argv-json` and retain its profile/CDP/invocation identity. For
+a named terminal returned by launcher `wait`, pass its exact nested
+`envelope` record, with the original absolute handoff-receipt path and
+Run/attempt/invocation flags retained. Consume
 `execute-harvest-owned-turn` as the exact original harvest argv or
 `fresh-execution-invocation` (`chat: new`, `baseline: github-reconciled`) as
 the existing stage's live-baseline prompt preparation and ordinary launch,

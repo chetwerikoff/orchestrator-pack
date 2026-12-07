@@ -69,7 +69,8 @@ import { CONVERSATION_LOAD_ERROR_HEADING_SELECTOR, heldPage429Diagnostic, observ
 import { runPostSendRecovery, takeRecoveryCensus, type PostSendRecoveryAdapter, type PostSendRecoveryState } from './state-light-turn-recovery.ts';
 import * as recoveryModule from './state-light-turn-recovery.ts';
 import { configuredProfileKey, profileDirs } from './storage-common.ts';
-import { deriveDelivery, readTerminalEnvelope, runLaunch } from '../flow-manager-long-running-child.ts';
+import { deriveDelivery, readTerminalEnvelope, runLaunch, runWait } from '../flow-manager-long-running-child.ts';
+import { originalInvocationHarvestArgv } from './state-light-turn-base.ts';
 import { authoritativePreSend } from '../pack-review-no-review-reconcile.ts';
 import { classifyExecuteIssueManagerRecord } from '../lib/execute-issue-manager-boundary.ts';
 
@@ -1112,11 +1113,13 @@ describe('production attempted-send result and durable envelope', () => {
       enqueueBrowserForTurn(mocks, page);
       if (scenario === 'pre_dispatch') mocks.verifyProfile.mockImplementationOnce(async () => ({ state: 'mismatch', cause: 'profile_mismatch' }));
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
-      const { result } = await runStateLightTurnWithStdoutCapture(runStateLightTurn, [
+      const originalArgv = [
         '--profile', profile, '--cdp', cdp, '--input', join(root, 'synthetic-input'),
         '--output', join(root, `${invocationId}.txt`), '--chat-url', chatUrl,
         '--invocation-id', invocationId, '--timeout-ms', '1000',
-      ]);
+        ...(scenario === 'witness_then_throw' ? ['--bound-issue', 'acme/widgets#42'] : []),
+      ];
+      const { result } = await runStateLightTurnWithStdoutCapture(runStateLightTurn, originalArgv);
       clock.mockRestore();
       const observation = readStateLightTurnObservation(configuredProfileKey(profile, cdp), invocationId);
       const witnessed = scenario === 'witness_then_throw';
@@ -1153,15 +1156,15 @@ describe('production attempted-send result and durable envelope', () => {
       // Consume the real finalized production result through the unchanged
       // child settlement producer and the launcher's actual JSON parser.
       const envelopePath = join(root, `${invocationId}-terminal.json`);
+      const receiptPath = join(root, `${invocationId}-handoff.json`);
       await runLaunch({
         runIdentity: `run-${invocationId}`, attemptIdentity: invocationId, cwd: root,
-        handoffReceiptPath: join(root, `${invocationId}-handoff.json`), terminalEnvelopePath: envelopePath,
+        handoffReceiptPath: receiptPath, terminalEnvelopePath: envelopePath,
         terminalEnvelopeRoot: root,
         browserOutputPath: join(root, `${invocationId}.txt`),
         conversationLocator: chatUrl,
         childCommand: process.execPath, childArgs: ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(result) + '\n')})`,
-          '--', '--profile', profile, '--cdp', cdp, '--invocation-id', invocationId, '--chat-url', chatUrl,
-          '--output', join(root, `${invocationId}.txt`)],
+          '--', ...originalArgv],
       });
       if (witnessed) {
         // The exception does not undo the unique original-Page user marker.
@@ -1181,6 +1184,29 @@ describe('production attempted-send result and durable envelope', () => {
         if (witnessed) {
           expect(terminal).not.toHaveProperty('incident');
           expect(result.incidents).not.toContain('post_send_observation_error');
+          const lines: string[] = [];
+          const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+            lines.push(String(chunk)); return true;
+          }) as typeof process.stdout.write);
+          try {
+            await runWait({ runIdentity: `run-${invocationId}`, attemptIdentity: invocationId,
+              handoffReceiptPath: receiptPath, terminalEnvelopePath: envelopePath,
+              terminalEnvelopeRoot: root, deadlineMs: 100 });
+          } finally { stdout.mockRestore(); }
+          const waited = JSON.parse(lines.at(-1)!);
+          expect(waited).toMatchObject({ terminal: true, no_success_authority: true,
+            no_retry_authority: true, envelope: terminal });
+          const bound = { repository: 'acme/widgets', issueNumber: 42, sourceRevision: 'r02',
+            phase: 'implementation' as const, profile, cdp, invocationId,
+            productionArgv: ['npm', 'run', '--silent', 'flow-manager-browser-gpt-long-run', '--',
+              '--run-identity', `run-${invocationId}`, '--attempt-identity', invocationId,
+              '--handoff-receipt', receiptPath, '--terminal-envelope', envelopePath, ...originalArgv] };
+          const argv = originalInvocationHarvestArgv(cdp, profile, invocationId, join(root, `${invocationId}.txt`));
+          expect(classifyExecuteIssueManagerRecord(waited.envelope, bound)).toMatchObject({
+            exitCode: 3, result: { ok: false, nextAction: { kind: 'execute-harvest-owned-turn', argv } },
+          });
+          expect(classifyExecuteIssueManagerRecord({ ...waited.envelope, observed_invocation_id: 'foreign' }, bound))
+            .toMatchObject({ exitCode: 5, result: { ok: false, cause: 'producer_contract_defect' } });
         }
         expect(existsSync(join(root, `${invocationId}.txt`))).toBe(false);
       }
