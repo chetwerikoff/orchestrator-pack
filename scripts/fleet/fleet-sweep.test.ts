@@ -1246,12 +1246,6 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(sweep(screen)?.state).toBe('STOPPED');
   });
 
-  it('a right column that does not name the footer worktree is not stripped', () => {
-    const screen = frame('     ' + gate).replace('~/orca/workspaces/project/leopoker-', '~/orca/workspaces/project/other-');
-    expect(lastFleetParkedLine(screen)).not.toBe(gate);
-    expect(sweep(screen)?.ownParkObservation).toBeUndefined();
-  });
-
   it('an unsent composer draft is not stripped as chrome', () => {
     const screen = frame('     ' + gate).replace('  ┃' + ' '.repeat(92) + '~/orca', '  ┃  approve merge' + ' '.repeat(77) + '~/orca');
     expect(lastFleetParkedLine(screen)).toBeUndefined();

@@ -545,8 +545,10 @@ function verifiedPrimaryBindings(
   return verified;
 }
 
-// OpenCode's composer is the contiguous gutter block immediately above its bottom-most
-// input border. The footer can be overwritten by status text, so it is not path proof.
+// OpenCode's idle composer is the final gutter block closed by its `╹▀▀▀` border. On a
+// wide pane its right column wraps `<worktree path>:<branch>`. The block is stripped only
+// when that column is proven; the footer below the border can be overwritten by status
+// text, so its content is never read. Any other gutter text stays an incoming message.
 function withoutOpenCodeComposer(screen: string): string {
   const lines = screen.split(/\r?\n/u);
   let border = lines.length - 1;
@@ -554,7 +556,22 @@ function withoutOpenCodeComposer(screen: string): string {
   while (border >= 0 && !borderRe.test(lines[border]!)) border -= 1;
   if (border < 0) return screen;
   let start = border;
-  while (start > 0 && /^\s*┃/u.test(lines[start - 1]!)) start -= 1;
+  let indent: number | undefined;
+  const borderTail = borderRe.exec(lines[border]!)?.[1];
+  const column: string[] = borderTail ? [borderTail] : [];
+  while (start > 0 && /^\s*┃/u.test(lines[start - 1]!)) {
+    // A narrow pane wraps the column onto the model status row: `┃  <model · …>   <fragment>`.
+    const modelRow = /^(\s*┃\s+(\S.*?)\s{2,})(\S+)\s*$/u.exec(lines[start - 1]!);
+    const right = /^(\s*┃\s{20,})(\S+)\s*$/u.exec(lines[start - 1]!)
+      ?? (modelRow && TUI_STATUS_LINE_RE.test(modelRow[2]!) ? [modelRow[0], modelRow[1], modelRow[3]] : null);
+    if (right && (indent === undefined || right[1]!.length === indent)) {
+      indent = right[1]!.length;
+      column.unshift(right[2]!);
+    } else if (right || contentLines(lines[start - 1]!).length > 0) break;
+    start -= 1;
+  }
+  const path = /^(~?\/[^\s:]+):[^\s:]+$/u.exec(column.join(''))?.[1];
+  if (!path) return screen;
   return lines.slice(0, start).join('\n');
 }
 
