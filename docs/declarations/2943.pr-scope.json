@@ -1,0 +1,19 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2943,
+  "declared_paths": [
+    "scripts/lib/operator-primary-target.test.ts"
+  ],
+  "denylist": [
+    ".orchestrator-pack/",
+    "credentials/",
+    "packages/core/",
+    "scripts/lib/operator-primary-target.ts",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    "scripts/lib/operator-primary-target.test.ts"
+  ],
+  "source_revision": "02c10eb8972f967eaeeb7b7d8d3f18c81e102da6"
+}
