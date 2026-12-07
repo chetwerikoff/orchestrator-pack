@@ -847,6 +847,36 @@ describe('fleet alarm', () => {
     expect(sendsTo(repeated.calls, 'one')).toHaveLength(0);
   });
 
+  it('Issue #2947: wakes a PARKED pane by terminal handle despite a different GPT invocation id', async () => {
+    const store = new MemoryWakeStore();
+    const invocationId = 'inv_example_arch_task_123';
+    const parkId = 'inv_examplearch_task123';
+    const envelope: TerminalEnvelopeEvent = {
+      path: '/tmp/opencode/2947-terminal.json', invocationId,
+      observedInvocationId: invocationId, terminalHandle: 'one',
+      lifecycleOutcome: 'success', turnResultState: 'ok',
+      cwd: workerBase + '/one/scripts',
+    };
+    const exactPane = { ...terminals[1]!, incarnationId: 'parked-2947-inc' };
+    const selected = {
+      terminals: [terminals[0]!, exactPane, terminals[2]!],
+      config: config({ selectedRepository: 'test/project' }),
+      readPackReviewRuns: () => [], readCurrentAssignments: () => [], listOpenPulls: () => [],
+      resolveSelectedReviewProject: () => ({
+        projectId: 'orchestrator-pack', primaryRoot: primary, repository: 'test/project',
+      }),
+      screens: { coord: 'idle', one: 'PARKED on GPT turn ' + parkId, two: 'working\nesc interrupt' },
+      store, listTerminalEnvelopes: () => [envelope],
+    };
+    const first = await tick(selected);
+    expect(sendsTo(first.calls, 'one')).toEqual([
+      promptSendArgv('one', 'Wake: GPT turn ' + invocationId + ' ended, read ' + envelope.path),
+    ]);
+
+    const repeated = await tick(selected);
+    expect(sendsTo(repeated.calls, 'one')).toHaveLength(0);
+  });
+
   it('Issue #2773: legacy STOPPED envelope route wakes a standalone-clone cwd without Git worktree probes', async () => {
     const owner: FleetTerminal = { ...terminals[1]!, incarnationId: 'current-stop-owner', status: 'running' };
     const history: TerminalEnvelopeEvent[] = Array.from({ length: 12 }, (_, index) => ({
