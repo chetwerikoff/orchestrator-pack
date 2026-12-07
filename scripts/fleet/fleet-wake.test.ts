@@ -59,6 +59,18 @@ import { PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION } from '../pack-review-sta
 import { writeChatBinding } from '../chatgpt-browser-turn/chat-bindings.ts';
 import { admitStateLightTurnObservation, transitionStateLightTurnObservation } from '../chatgpt-browser-turn/state-light-turn-observation.ts';
 
+// Inject a deterministic read-time filesystem race/error only for a selected fixture mark.
+const parkedMarkReadFault = vi.hoisted(() => ({
+  beforeRead: undefined as ((path: unknown) => void) | undefined,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+    parkedMarkReadFault.beforeRead?.(args[0]);
+    return actual.readFileSync(...args);
+  } };
+});
+
 // Pass-through: only the Issue #2849 check-run reader regression overrides one call.
 vi.mock('../kernel/subprocess.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../kernel/subprocess.ts')>();
@@ -3819,6 +3831,81 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       expect(texts((await run(() => [githubFact('old-fact')], restarted)).calls)).toHaveLength(0);
       expect(texts((await run(() => [githubFact('old-fact'), githubFact('new-fact')], restarted)).calls)).toHaveLength(0);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2941 Issue-directed wake scans past an unrelated mark removed during read and preserves dedupe', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-mark-race-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const oldDigest = createHash('sha256').update(JSON.stringify(['issue-comment:old-fact'])).digest('hex');
+      const legacy = `issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${oldDigest}`;
+      store.markParkedWakeEvent(legacy);
+      const unrelated = 'permission:unrelated-mark';
+      store.markParkedWakeEvent(unrelated);
+      const name = 'parked-wake-' + createHash('sha256').update(unrelated).digest('hex').slice(0, 32) + '.mark';
+      const path = join(store.root, name);
+      let removed = false;
+      const facts = () => [githubFact('old-fact'), githubFact('new-fact')];
+      const fresh = await invoke({ store, listPublishedIssueFacts: () => {
+        parkedMarkReadFault.beforeRead = (candidate) => {
+          if (candidate === path && !removed) {
+            removed = true;
+            rmSync(path); // readdir already returned this regular file; readFileSync now gets ENOENT.
+          }
+        };
+        return facts();
+      } });
+      expect(removed).toBe(true);
+      expect(texts(fresh.calls)).toHaveLength(1);
+      expect(texts(fresh.calls)[0]!.join(' ')).toContain('published GitHub facts changed (2)');
+      expect(fresh.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: facts })).calls)).toHaveLength(0);
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: () => [githubFact('old-fact')] })).calls)).toHaveLength(0);
+    } finally {
+      parkedMarkReadFault.beforeRead = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('#2941 Issue-directed unreadable legacy mark is diagnosed without replay (matching=%s)', async (matching) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-mark-unreadable-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const digest = createHash('sha256').update(JSON.stringify(['issue-comment:comment-1', 'issue-comment:comment-2'])).digest('hex');
+      const key = matching
+        ? `issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${digest}`
+        : 'permission:unrelated-mark';
+      store.markParkedWakeEvent(key);
+      const name = 'parked-wake-' + createHash('sha256').update(key).digest('hex').slice(0, 32) + '.mark';
+      const path = join(store.root, name);
+      let failures = 0;
+      parkedMarkReadFault.beforeRead = (candidate) => {
+        if (candidate === path) {
+          failures += 1;
+          throw Object.assign(new Error('synthetic mark read failure'), { code: 'EACCES' });
+        }
+      };
+      for (let tickNumber = 0; tickNumber < 2; tickNumber += 1) {
+        const withheld = await invoke({ store });
+        expect(texts(withheld.calls)).toHaveLength(0);
+        expect(withheld.logs).toContain('Issue-directed Wake withheld: legacy mark unreadable; dedupe uncertain for #' + issue + ' (' + name + ')');
+      }
+      expect(failures).toBeGreaterThanOrEqual(2);
+      parkedMarkReadFault.beforeRead = undefined;
+      expect(store.readParkedWakeEventStatus(key)).toBe('sent');
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const recovered = await invoke({ store: restarted });
+      expect(texts(recovered.calls)).toHaveLength(matching ? 0 : 1);
+      expect(recovered.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      expect(texts((await invoke({ store: restarted })).calls)).toHaveLength(0);
+      const changedFacts = () => [githubFact('comment-1'), githubFact('comment-2'), githubFact('comment-3')];
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: changedFacts })).calls)).toHaveLength(1);
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: changedFacts })).calls)).toHaveLength(0);
+    } finally {
+      parkedMarkReadFault.beforeRead = undefined;
       rmSync(root, { recursive: true, force: true });
     }
   });

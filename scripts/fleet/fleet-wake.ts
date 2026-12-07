@@ -119,7 +119,7 @@ export interface FleetWakeStateStore extends FleetPollingStore {
   writeStalledSeen?(urls: string): void;
   hasParkedWakeEvent(key: string): boolean;
   /** Recognizes legacy marks, optionally matching their exact fact suffix and retry eligibility. */
-  hasParkedWakeEventPrefix?(prefix: string, suffix?: string): boolean;
+  hasParkedWakeEventPrefix?(prefix: string, suffix?: string, onUnreadable?: (name: string) => void): boolean;
   readParkedWakeEventStatus(key: string): 'sent' | 'attempted_unverified' | undefined;
   markParkedWakeEvent(key: string, status?: 'sent' | 'attempted_unverified'): void;
   /** Clear only a deterministically refused Wake, before its second Enter. */
@@ -297,30 +297,48 @@ export class FileFleetWakeStateStore extends FileFleetStateStore implements Flee
     return join(this.root, `parked-wake-${digest}.mark`);
   }
 
+  private parkedWakeEventBlocks(key: string, path: string, content: string): boolean {
+    const [storedKey, status, timestamp] = content.split(/\r?\n/u);
+    // Historical undated attempted marks use file mtime.
+    if (storedKey !== key || status !== 'attempted_unverified') return true;
+    if (STICKY_ATTEMPT_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
+    const recorded = timestamp?.trim() ? Number(timestamp) : statSync(path).mtimeMs;
+    return !Number.isFinite(recorded) || Date.now() - recorded < UNVERIFIED_WAKE_RETRY_MS;
+  }
+
   hasParkedWakeEvent(key: string): boolean {
     const path = this.parkedWakeEventPath(key);
     if (!existsSync(path)) return false;
     try {
-      const [storedKey, status, timestamp] = readFileSync(path, 'utf8').split(/\r?\n/u);
-      // Historical undated attempted marks use file mtime.
-      if (storedKey !== key || status !== 'attempted_unverified') return true;
-      if (STICKY_ATTEMPT_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
-      const recorded = timestamp?.trim() ? Number(timestamp) : statSync(path).mtimeMs;
-      return !Number.isFinite(recorded) || Date.now() - recorded < UNVERIFIED_WAKE_RETRY_MS;
+      return this.parkedWakeEventBlocks(key, path, readFileSync(path, 'utf8'));
     } catch { return true; }
   }
 
-  hasParkedWakeEventPrefix(prefix: string, suffix?: string): boolean {
+  hasParkedWakeEventPrefix(prefix: string, suffix?: string, onUnreadable?: (name: string) => void): boolean {
     let entries;
     try { entries = readdirSync(this.root, { withFileTypes: true }); }
     catch { return false; }
+    let unreadable: string | undefined;
     for (const entry of entries) {
       if (!entry.isFile() || !/^parked-wake-[0-9a-f]{32}\.mark$/u.test(entry.name)) continue;
+      const path = join(this.root, entry.name);
       try {
-        const key = readFileSync(join(this.root, entry.name), 'utf8').split(/\r?\n/u, 1)[0] ?? '';
+        const content = readFileSync(path, 'utf8');
+        const key = content.split(/\r?\n/u, 1)[0] ?? '';
         if (key.startsWith(prefix) && (suffix === undefined
-          || (key.endsWith(suffix) && this.hasParkedWakeEvent(key)))) return true;
-      } catch { return true; } // An unreadable mark is uncertain, never evidence of freshness.
+          || (key.endsWith(suffix) && path === this.parkedWakeEventPath(key)
+            && this.parkedWakeEventBlocks(key, path, content)))) return true;
+      } catch (error) {
+        // An entry removed after enumeration is no longer a persisted mark.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        // The filename hashes the full old key; without its content we cannot
+        // exclude a match. Keep scanning for positive evidence before reporting uncertainty.
+        unreadable ??= entry.name;
+      }
+    }
+    if (unreadable !== undefined) {
+      onUnreadable?.(unreadable);
+      return true;
     }
     return false;
   }
@@ -1424,7 +1442,8 @@ async function wakeAssignedIssueManagers(
     const key = prefix + digest;
     // Old marks included assignmentId and generation. Preserve their suppression
     // (including the existing attempted-mark retry window) on this same pane/fact.
-    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest)) continue;
+    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest,
+      (name) => log('Issue-directed Wake withheld: legacy mark unreadable; dedupe uncertain for #' + issue + ' (' + name + ')'))) continue;
     const freshOwner = (): boolean => {
       try { return freshOwnPark(bound.pane, listFleetTerminals(executor), executor); }
       catch { return false; }
