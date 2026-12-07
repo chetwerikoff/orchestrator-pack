@@ -703,9 +703,35 @@ function liveTaskBinding(terminal: FleetTerminal, projectId: string, executor: O
     || observed.worktreePath !== terminal.worktreePath || observed.branch !== terminal.branch) return undefined;
   return JSON.stringify([projectId, terminal.handle, terminal.incarnationId, terminal.worktreePath, terminal.branch, row.taskId, row.dispatchId]);
 }
-/** The final non-empty content line, not a Task/receipt, is park authority; a completion banner after it is not content. */
+// Claude Code's recap paragraph (`※ recap: ...` plus its indented continuation rows) is chrome like the
+// completion banner: it reports a summary, not a new outcome, and never replaces the final PARKED line.
+function withoutClaudeRecap(screen: string): string {
+  const kept: string[] = [];
+  let inRecap = false;
+  for (const raw of screen.split(/\r?\n/u)) {
+    if (/^\s*※\s*recap:/u.test(raw)) { inRecap = true; continue; }
+    if (inRecap && /^\s{2,}\S/u.test(raw)) continue;
+    inRecap = false;
+    kept.push(raw);
+  }
+  return kept.join('\n');
+}
+
+// Claude Code's input box (separator, `❯` prompt row, separator) and the status rows under it are
+// chrome. Dropped only when the box is the screen footer: at most 4 non-empty rows follow it.
+function withoutClaudeComposer(screen: string): string {
+  const lines = screen.split(/\r?\n/u);
+  const separator = /^\s*[─━═]{8,}\s*$/u;
+  for (let index = lines.length - 3; index >= 0 && index >= lines.length - 12; index -= 1) {
+    if (separator.test(lines[index]!) && /^\s*❯(?:\s.*)?$/u.test(lines[index + 1]!) && separator.test(lines[index + 2]!)
+      && lines.slice(index + 3).filter((row) => row.trim()).length <= 4) return lines.slice(0, index).join('\n');
+  }
+  return screen;
+}
+
+/** The final non-empty content line, not a Task/receipt, is park authority; a completion banner, recap or Claude Code input box after it is not content. */
 export function lastFleetParkedLine(screen: string): string | undefined {
-  const content = contentLines(withoutOpenCodeComposer(screen));
+  const content = contentLines(withoutClaudeComposer(withoutClaudeRecap(withoutOpenCodeComposer(screen))));
   while (content.length > 1 && !content.at(-1)!.running && COMPLETION_BANNER_RE.test(content.at(-1)!.text)) content.pop();
   const final = content.at(-1);
   const last = final?.text.trim() ?? '';

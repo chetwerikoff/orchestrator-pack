@@ -1256,6 +1256,32 @@ describe('fleet alarm', () => {
     expect(rerun.logs).toContain(`no owner pane for PR #160: CI finished on ${head}`);
   });
 
+  it('Issue #2955: wakes the coordinator once when a finished-CI PR has no owner pane', async () => {
+    const store = new MemoryWakeStore();
+    const head = 'e'.repeat(40);
+    const at = Date.parse('2026-12-07T12:00:00Z');
+    const input = {
+      store,
+      terminals: [terminals[0]!, terminals[1]!],
+      screens: { coord: 'idle', one: 'done' },
+      config: config({ chatScope: { projectUrl: 'https://chatgpt.com/g/g-p/project/test', repository: 'chetwerikoff/LeoPoker' } }),
+      listOpenPulls: () => [{ number: 899, ref: 'nobody-here', sha: head }],
+      readNamedPull: () => ({ number: 899, headSha: head, state: 'open' as const, merged: false }),
+      supervisedPullOwner: () => undefined,
+      checkRunsFinishedAt: () => at,
+    };
+    const first = await tick(input);
+    expect(first.logs).toContain(`no owner pane for PR #899: CI finished on ${head}`);
+    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+    const ciWake = (calls: readonly string[][]) => sendsTo(calls, 'coord')
+      .filter((call) => call[call.indexOf('--text') + 1]!.startsWith('Wake: CI on'));
+    const sent = ciWake(first.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![sent[0]!.indexOf('--text') + 1]).toBe(
+      `Wake: CI on ${head} finished for PR #899 (verdict: checks-completed); no owner pane, give it its next step.`);
+    expect(ciWake((await tick(input)).calls)).toHaveLength(0);
+  });
+
   it('does not wake a pane when CI check-runs remain pending regardless of later review status', async () => {
     const observed = await tick({
       terminals: [terminals[0]!, terminals[1]!],
@@ -6098,6 +6124,23 @@ describe('Issue #2731 B4: CI assignment precedence, per-effect recheck and unrea
       expect(sendsTo((await invoke({ readCurrentAssignments: () => census })).calls, 'mgr')).toHaveLength(0);
     }
     expect(sendsTo((await invoke({ readCurrentAssignments: () => null })).calls, 'mgr')).toHaveLength(0);
+  });
+
+  it('Issue #2955: wakes the coordinator once per CI finish when assignment rows match no pane', async () => {
+    const store = new MemoryWakeStore();
+    const input = { store, readCurrentAssignments: () => [row()] };
+    const first = await invoke(input);
+    expect(sendsTo(first.calls, 'mgr')).toHaveLength(0);
+    const ciWake = (calls: readonly string[][]) => text(calls, 'coord')
+      .filter((call) => call[call.indexOf('--text') + 1]!.startsWith('Wake: CI on'));
+    const sent = ciWake(first.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![sent[0]!.indexOf('--text') + 1]).toBe(
+      `Wake: CI on ${head} finished for PR #${pull.number} (verdict: checks-completed); no owner pane, give it its next step.`);
+    expect(store.readParkedWakeEventStatus(`event:coord:ci:${pull.number}:${head}:99`)).toBe('sent');
+    expect(ciWake((await invoke(input)).calls)).toHaveLength(0);
+    // A re-run of the checks on the same head is a new CI finish.
+    expect(ciWake((await invoke({ ...input, checkRunsFinishedAt: () => 100 })).calls)).toHaveLength(1);
   });
 
   it('wakes an Issue-less PR pane with the plain CI text', async () => {

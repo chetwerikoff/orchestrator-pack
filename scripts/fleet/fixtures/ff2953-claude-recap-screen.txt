@@ -1,0 +1,12 @@
+  Ran 1 shell command
+● Pushed 9f716ee2c, but CI has no check-runs on it yet. I'm parking until CI completes on that head.
+  PARKED on CI on 9f716ee2c6c771e0128850731252b1639ad2d8de
+✻ Churned for 1m 40s · done 8:42 PM
+※ recap: Goal: fix issue #2953 so fleet-sweep recognises OpenCode managers parked on CI. The fix is pushed as 9f716ee2c on PR #2954, and
+  local tests, type-check and lint pass. Next: wait for CI on that head, then run the smoke plan and hand back. (turn off recaps in
+  /config)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ jev-auto-mode: auto · 5✓ 0? 0✗
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents
