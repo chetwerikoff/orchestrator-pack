@@ -2987,7 +2987,7 @@ async function wakePanesOnEvents(
     pane: FleetTerminal | FleetPaneObservation; key: string; message: string;
     shared?: SharedWakeMarks;
     /** Finished-CI Wake: the live PR head is re-read at each effect; an Issue-linked fallback also re-reads the census. */
-    ci?: { readonly pull: OpenPullHead; readonly fallbackIssue?: number };
+    ci?: { readonly pull: OpenPullHead; readonly fallbackIssue?: number; readonly coordinatorPark?: string };
   }> = [];
   for (const envelope of (options.listTerminalEnvelopes ?? listTerminalEnvelopes)()) {
     // The legacy STOPPED route is also a direct GPT-completion Wake (§5).
@@ -3042,7 +3042,26 @@ async function wakePanesOnEvents(
     wakes.push({ pane: coordinator, key, message: `Wake: FLEET unit ${event.fromHandle} sent Run message: ${event.subject}` });
   }
   const repository = namedRepository(options.config);
-  if (repository && observations.some((pane) => pane.state === 'STOPPED')) {
+  const hasStopped = observations.some((pane) => pane.state === 'STOPPED');
+  // The selected coordinator is intentionally excluded from unit observations.
+  // Read only its own SHA-named CI park; do not admit it to other unit routes.
+  let coordinatorCiPark: string | undefined;
+  let coordinatorCiSha: string | undefined;
+  if (repository && coordinator) {
+    try {
+      const screen = readFleetScreen(coordinator.handle, executor);
+      const wait = ownPaneOutcome(screen).wait ?? lastFleetParkedLine(screen);
+      if (wait && ownFinalPark(screen, wait)) {
+        const producer = parseNamedParkedProducer(wait);
+        if (producer?.kind === 'ci' && producer.number === undefined
+          && producer.sha && SHA40.test(producer.sha)) {
+          coordinatorCiPark = wait;
+          coordinatorCiSha = producer.sha;
+        }
+      }
+    } catch { /* An unreadable coordinator must not suppress independent unit wakes. */ }
+  }
+  if (repository && (hasStopped || coordinatorCiSha)) {
     const finishedAt = options.checkRunsFinishedAt ?? checkRunsFinishedAt;
     // Prose-only Run objective / Task spec is never Issue ownership authority; the test-only seam
     // below is not an exact owner in production, the current assignment census is.
@@ -3053,9 +3072,22 @@ async function wakePanesOnEvents(
       if (!heads.has(worktreePath)) heads.set(worktreePath, readHead(worktreePath));
       return heads.get(worktreePath);
     };
-    for (const pull of (options.listOpenPulls ?? listOpenPullHeads)(repository)) {
+    const pulls = (options.listOpenPulls ?? listOpenPullHeads)(repository);
+    const coordinatorPull = pulls.find((pull) => pull.sha === coordinatorCiSha);
+    for (const pull of pulls) {
+      if (!hasStopped && pull !== coordinatorPull) continue;
       const at = finishedAt(repository, pull.sha);
       if (at === undefined) continue;
+      if (coordinator && coordinatorCiPark && pull === coordinatorPull) {
+        const key = `event:${coordinator.handle}:ci:${pull.number}:${pull.sha}:${at}`;
+        if (!store.hasParkedWakeEvent(key)) {
+          wakes.push({
+            pane: coordinator, key, ci: { pull, coordinatorPark: coordinatorCiPark },
+            message: `Wake: CI on ${pull.sha} finished for PR #${pull.number} (verdict: checks-completed)`,
+          });
+        }
+      }
+      if (!hasStopped) continue;
       // An exact supervised manager wins. Any current assignment row for the Issue (even unsafe or
       // unbound) or an unreadable census withholds the advisory PR-pane fallback; only a readable
       // census with zero matching rows lets the original branch/HEAD pullOwner answer.
@@ -3110,6 +3142,7 @@ async function wakePanesOnEvents(
           && freshSendSafePane(pane, latest, options, executor, store)
           && (!coordinator || pane.handle !== coordinator.handle
             || coordinatorStillSelected(coordinator, options.config, executor))
+          && (!ci?.coordinatorPark || ownFinalPark(readFleetScreen(pane.handle, executor), ci.coordinatorPark))
           && ciStillCurrent();
       } catch { return false; }
     };
