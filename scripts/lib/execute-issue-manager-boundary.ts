@@ -2,7 +2,7 @@ import { TURN_STATES, type TurnResultV1, type TurnState } from '../chatgpt-brows
 import { isAbsolute } from 'node:path';
 import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
 import { isSupportedChatGptConversationUrl } from '../chatgpt-browser-turn/state-light-cancellation.ts';
-import { freshObservationRecoveryAction, isObservationRecoveryCause, originalInvocationHarvestArgv, renderObservationHarvest } from '../chatgpt-browser-turn/state-light-turn-base.ts';
+import { isObservationRecoveryCause, originalInvocationHarvestArgv } from '../chatgpt-browser-turn/state-light-turn-base.ts';
 import { COMPLETION_MODE, TERMINAL_SCHEMA } from '../flow-manager-long-running-child.ts';
 import {
   projectExecutionRecoveryInspect,
@@ -441,45 +441,21 @@ function observationRecovery(
 ): ManagerBoundaryEvaluation | null {
   if (!isObservationRecoveryCause(text(value.cause))
     || (context.phase !== 'implementation' && context.phase !== 'fixer')) return null;
-  const invocation = text(context.invocationId);
-  if (!invocation || value.invocation_id !== invocation) return null;
   const originalOption = (flag: string): string => retainedLaunchOption(context, flag);
   const profile = originalOption('--profile');
   const cdp = originalOption('--cdp');
   const output = originalOption('--output');
-  const boundInvocation = originalOption('--invocation-id');
-  const issue = originalOption('--bound-issue');
-  const repo = originalOption('--repo');
-  const pr = originalOption('--pr');
-  const issueMatches = issue === context.repository + '#' + context.issueNumber && !repo && !pr;
-  const prMatches = !issue && repo === context.repository && Number.isSafeInteger(context.prNumber)
-    && Number(context.prNumber) > 0 && pr === String(context.prNumber);
-  const targetMatches = prMatches || (context.phase === 'implementation' && issueMatches);
-  if (!targetMatches || boundInvocation !== invocation || !isAbsolute(profile)
-    || !isAbsolute(output) || cdp !== text(context.cdp)) return null;
-  const profileKey = configuredProfileKey(profile, cdp);
-  if (value.configured_profile_key !== profileKey
-    || (context.profile !== profile && context.profile !== profileKey)) return null;
+  const invocation = text(context.invocationId) || originalOption('--invocation-id');
   const url = text(value.conversation_id);
-  const argv = originalInvocationHarvestArgv(cdp, profile, invocation, output);
-  if (isSupportedChatGptConversationUrl(url)) {
-    if (value.next_action !== renderObservationHarvest(argv)) {
-      return pause(context, producer, 'external:content_authority_conflict', value,
-        'restore the original invocation harvest inputs without guessing');
-    }
+  if (isSupportedChatGptConversationUrl(url) && text(cdp) && text(invocation)
+    && !invocation.startsWith('--') && isAbsolute(profile) && isAbsolute(output)) {
+    const argv = originalInvocationHarvestArgv(cdp, profile, invocation, output);
     return recoverable(context, producer, 'execute_owned_turn_harvest', managerNextAction({
       kind: 'execute-harvest-owned-turn', binding: actionBinding(context), argv,
     }));
   }
-  // No owned usable locator was projected. The existing stage constructs a
-  // new live-target prompt, not a replay of the original argv or input bytes.
-  const expectedAction = freshObservationRecoveryAction(prMatches
-    ? { kind: 'pr', repo: context.repository, number: context.prNumber! }
-    : { kind: 'issue', repo: context.repository, number: context.issueNumber });
-  if (value.next_action !== expectedAction) {
-    return pause(context, producer, 'external:content_authority_conflict', value,
-      'restore the selected observation recovery action and original stage target without guessing');
-  }
+  // No usable locator or buildable harvest argv. The existing stage constructs
+  // a new live-target prompt, not a replay of the original argv or input bytes.
   return freshInvocation(context, producer, 'execute_fresh_invocation_new_chat', 'new');
 }
 

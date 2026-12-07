@@ -1472,34 +1472,56 @@ describe('Issue #2544: unavailable observation and Task-owned receipt recovery',
 });
 
 describe('#2942 selected observation operation', () => {
-  it('consumes the exact retained harvest argv or selects the existing fresh stage, never a read-only audit', () => {
-    const profile = '/tmp/synthetic-profile';
-    const cdp = 'http://127.0.0.1:9222';
-    const invocationId = 'invocation-2942';
-    const output = '/tmp/synthetic-reply.txt';
-    const project = 'https://chatgpt.com/g/g-p-synthetic/project';
-    const bound = { ...context, phase: 'implementation' as const, profile, cdp, invocationId,
-      productionArgv: ['npm', 'run', '--silent', 'flow-manager-browser-gpt-long-run', '--',
-        '--profile', profile, '--cdp', cdp, '--invocation-id', invocationId, '--output', output,
-        '--input', '/tmp/synthetic-old-prompt.txt', '--new-chat', '--project-url', project,
-        '--bound-issue', context.repository + '#' + context.issueNumber] };
-    const argv = originalInvocationHarvestArgv(cdp, profile, invocationId, output);
-    const raw = turn('observation_uncertain', { cause: 'post_send_absolute_deadline_elapsed',
-      invocation_id: invocationId, configured_profile_key: configuredProfileKey(profile, cdp),
-      conversation_id: 'https://chatgpt.com/c/29422942-2942-4942-8942-294229422942',
-      next_action: renderObservationHarvest(argv), send_count: 1, owned_marker_confirmed: true });
-    expect(classifyExecuteIssueManagerRecord(raw, bound)).toMatchObject({
-      exitCode: 3, result: { ok: false, nextAction: { kind: 'execute-harvest-owned-turn', argv } },
-    });
+  const profile = '/tmp/synthetic-profile';
+  const cdp = 'http://127.0.0.1:9222';
+  const invocationId = 'invocation-2942';
+  const output = '/tmp/synthetic-reply.txt';
+  const project = 'https://chatgpt.com/g/g-p-synthetic/project';
+  const bound = { ...context, phase: 'implementation' as const, profile, cdp, invocationId,
+    productionArgv: ['npm', 'run', '--silent', 'flow-manager-browser-gpt-long-run', '--',
+      '--profile', profile, '--cdp', cdp, '--invocation-id', invocationId, '--output', output,
+      '--input', '/tmp/synthetic-old-prompt.txt', '--new-chat', '--project-url', project,
+      '--bound-issue', context.repository + '#' + context.issueNumber] };
+  const argv = originalInvocationHarvestArgv(cdp, profile, invocationId, output);
+  const raw = turn('observation_uncertain', { cause: 'post_send_absolute_deadline_elapsed',
+    invocation_id: invocationId, configured_profile_key: configuredProfileKey(profile, cdp),
+    conversation_id: 'https://chatgpt.com/c/29422942-2942-4942-8942-294229422942',
+    next_action: renderObservationHarvest(argv), send_count: 1, owned_marker_confirmed: true });
+  const fresh = { ...raw, conversation_id: undefined,
+    next_action: freshObservationRecoveryAction({ kind: 'issue', repo: context.repository, number: context.issueNumber }) };
+  const harvestExpected = {
+    exitCode: 3, result: { ok: false, cause: 'execute_owned_turn_harvest',
+      nextAction: { kind: 'execute-harvest-owned-turn', argv } },
+  };
+  const freshExpected = {
+    exitCode: 3, result: { ok: false, cause: 'execute_fresh_invocation_new_chat', nextAction: {
+      kind: 'fresh-execution-invocation', chat: 'new', baseline: 'github-reconciled', resend_allowed: false,
+    } },
+  };
+
+  it('selects the locally built harvest or fresh stage regardless of producer next_action prose', () => {
+    expect(classifyExecuteIssueManagerRecord(raw, bound)).toMatchObject(harvestExpected);
     expect(isExecuteIssueReadOnlyArgv(argv)).toBe(false);
     expect(classifyExecuteIssueManagerRecord({ ...raw, next_action: 'npm run arbitrary' }, bound))
-      .toMatchObject({ exitCode: 4, result: { ok: false, nextAction: null } });
-    const fresh = { ...raw, conversation_id: undefined,
-      next_action: freshObservationRecoveryAction({ kind: 'issue', repo: context.repository, number: context.issueNumber }) };
-    expect(classifyExecuteIssueManagerRecord(fresh, bound))
-      .toMatchObject({ exitCode: 3, result: { ok: false, nextAction: {
-        kind: 'fresh-execution-invocation', chat: 'new', baseline: 'github-reconciled', resend_allowed: false,
-      } } });
+      .toMatchObject(harvestExpected);
+    expect(classifyExecuteIssueManagerRecord(fresh, bound)).toMatchObject(freshExpected);
+    expect(classifyExecuteIssueManagerRecord({ ...fresh, next_action: 'manual audit' }, bound))
+      .toMatchObject(freshExpected);
+  });
+
+  it('uses buildable retained harvest inputs despite identity mismatches, otherwise selects the fresh stage', () => {
+    const mismatched = { ...raw, configured_profile_key: 'different-profile', invocation_id: 'different-invocation' };
+    const mismatchedLaunch = { ...bound, productionArgv: bound.productionArgv.map((arg) =>
+      arg === invocationId ? 'different-launch-invocation' : arg === context.repository + '#' + context.issueNumber
+        ? context.repository + '#9999' : arg) };
+    expect(classifyExecuteIssueManagerRecord(mismatched, mismatchedLaunch)).toMatchObject(harvestExpected);
+    expect(classifyExecuteIssueManagerRecord({ ...mismatched, conversation_id: undefined }, mismatchedLaunch))
+      .toMatchObject(freshExpected);
+    const absentOutput = { ...bound, productionArgv: bound.productionArgv.filter((arg) =>
+      arg !== '--output' && arg !== output) };
+    expect(classifyExecuteIssueManagerRecord(mismatched, absentOutput)).toMatchObject(freshExpected);
+    expect(classifyExecuteIssueManagerRecord(mismatched, { ...bound, productionArgv: context.productionArgv }))
+      .toMatchObject(freshExpected);
   });
 });
 
