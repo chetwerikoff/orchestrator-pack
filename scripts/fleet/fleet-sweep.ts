@@ -552,12 +552,15 @@ function verifiedPrimaryBindings(
 function withoutOpenCodeComposer(screen: string): string {
   const lines = screen.split(/\r?\n/u);
   let border = lines.length - 1;
-  while (border >= 0 && !/^\s*╹▀{8,}\s*$/u.test(lines[border]!)) border -= 1;
-  const footer = lines.slice(border + 1).join('\n');
-  if (border < 0 || contentLines(footer).length > 0) return screen;
+  const borderRe = /^\s*╹▀{8,}(?:\s+(\S+))?\s*$/u;
+  while (border >= 0 && !borderRe.test(lines[border]!)) border -= 1;
+  if (border < 0) return screen;
+  const footerRows = lines.slice(border + 1).filter((line) => line.trim());
+  const footer = footerRows.join('\n');
   let start = border;
   let indent: number | undefined;
-  const column: string[] = [];
+  const borderTail = borderRe.exec(lines[border]!)?.[1];
+  const column: string[] = borderTail ? [borderTail] : [];
   while (start > 0 && /^\s*┃/u.test(lines[start - 1]!)) {
     // A narrow pane wraps the column onto the model status row: `┃  <model · …>   <fragment>`.
     const modelRow = /^(\s*┃\s+(\S.*?)\s{2,})(\S+)\s*$/u.exec(lines[start - 1]!);
@@ -571,7 +574,14 @@ function withoutOpenCodeComposer(screen: string): string {
   }
   const path = /^(~?\/[^\s:]+):[^\s:]+$/u.exec(column.join(''))?.[1];
   const suffix = path?.replace(/^~/u, '');
-  if (!suffix || !footer.split(/\s+/u).some((token) => token.startsWith('/') && token.endsWith(suffix))) return screen;
+  if (!suffix) return screen;
+  // The footer's left path column can wrap independently of its status text.
+  const footerPath = footerRows.map((row) => row.trim().split(/\s+/u)[0]).join('');
+  const singleRowPath = contentLines(footer).length === 0
+    && footer.split(/\s+/u).some((token) => token.startsWith('/') && token.endsWith(suffix));
+  const wrappedPath = footerRows.length > 1 && footerPath.startsWith('/') && footerPath.endsWith(suffix)
+    && contentLines(footerRows.join(' ')).length === 0;
+  if (!singleRowPath && !wrappedPath) return screen;
   return lines.slice(0, start).join('\n');
 }
 
