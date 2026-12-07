@@ -2,7 +2,7 @@
 import '../toolchain/native-entrypoint-preflight.ts';
 import { createHash } from 'node:crypto';
 import { runProcessSync } from '../kernel/subprocess.ts';
-import { appendFileSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import {
   PACK_REVIEW_ACTIVE_STATUSES,
   PACK_REVIEW_TERMINAL_STATUSES,
   isPackReviewRunStale,
+  terminalizePackReviewStaleRun,
   packReviewRunGraceElapsed,
   listPackReviewRunRecordsRaw,
   resolvePackReviewRunStoreRoot,
@@ -117,8 +118,8 @@ export interface FleetWakeStateStore extends FleetPollingStore {
   readStalledSeen?(): string | null;
   writeStalledSeen?(urls: string): void;
   hasParkedWakeEvent(key: string): boolean;
-  /** Recognizes legacy marks that extended a key with a recipient suffix. */
-  hasParkedWakeEventPrefix?(prefix: string): boolean;
+  /** Recognizes legacy marks, optionally matching their exact fact suffix and retry eligibility. */
+  hasParkedWakeEventPrefix?(prefix: string, suffix?: string, onUnreadable?: (name: string) => void): boolean;
   readParkedWakeEventStatus(key: string): 'sent' | 'attempted_unverified' | undefined;
   markParkedWakeEvent(key: string, status?: 'sent' | 'attempted_unverified'): void;
   /** Clear only a deterministically refused Wake, before its second Enter. */
@@ -296,28 +297,51 @@ export class FileFleetWakeStateStore extends FileFleetStateStore implements Flee
     return join(this.root, `parked-wake-${digest}.mark`);
   }
 
+  private parkedWakeEventBlocks(key: string, path: string, content: string): boolean {
+    const [storedKey, status, timestamp] = content.split(/\r?\n/u);
+    // Historical undated attempted marks use file mtime.
+    if (storedKey !== key || status !== 'attempted_unverified') return true;
+    if (STICKY_ATTEMPT_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
+    const recorded = timestamp?.trim() ? Number(timestamp) : statSync(path).mtimeMs;
+    return !Number.isFinite(recorded) || Date.now() - recorded < UNVERIFIED_WAKE_RETRY_MS;
+  }
+
   hasParkedWakeEvent(key: string): boolean {
     const path = this.parkedWakeEventPath(key);
     if (!existsSync(path)) return false;
     try {
-      const [storedKey, status, timestamp] = readFileSync(path, 'utf8').split(/\r?\n/u);
-      // Historical undated attempted marks use file mtime.
-      if (storedKey !== key || status !== 'attempted_unverified') return true;
-      if (STICKY_ATTEMPT_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
-      const recorded = timestamp?.trim() ? Number(timestamp) : statSync(path).mtimeMs;
-      return !Number.isFinite(recorded) || Date.now() - recorded < UNVERIFIED_WAKE_RETRY_MS;
+      return this.parkedWakeEventBlocks(key, path, readFileSync(path, 'utf8'));
     } catch { return true; }
   }
 
-  hasParkedWakeEventPrefix(prefix: string): boolean {
+  hasParkedWakeEventPrefix(prefix: string, suffix?: string, onUnreadable?: (name: string) => void): boolean {
     let entries;
     try { entries = readdirSync(this.root, { withFileTypes: true }); }
     catch { return false; }
+    let unreadable: string | undefined;
     for (const entry of entries) {
       if (!entry.isFile() || !/^parked-wake-[0-9a-f]{32}\.mark$/u.test(entry.name)) continue;
+      const path = join(this.root, entry.name);
       try {
-        if ((readFileSync(join(this.root, entry.name), 'utf8').split('\n', 1)[0] ?? '').startsWith(prefix)) return true;
-      } catch { return true; } // An unreadable mark is uncertain, never evidence of freshness.
+        const content = readFileSync(path, 'utf8');
+        const key = content.split(/\r?\n/u, 1)[0] ?? '';
+        if (key.startsWith(prefix) && (suffix === undefined
+          || (key.endsWith(suffix) && path === this.parkedWakeEventPath(key)
+            && this.parkedWakeEventBlocks(key, path, content)))) return true;
+      } catch (error) {
+        // An entry removed after enumeration is no longer a persisted mark.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        // The filename hashes the full old key; without its content we cannot
+        // exclude a match. Keep scanning for positive evidence before reporting uncertainty.
+        unreadable ??= entry.name;
+      }
+    }
+    if (unreadable !== undefined) {
+      onUnreadable?.(unreadable);
+      // An unreadable legacy mark cannot establish that this Issue fact was
+      // already delivered. Let the current fact proceed; its current mark will
+      // suppress subsequent ticks even if the legacy file stays unreadable.
+      return false;
     }
     return false;
   }
@@ -1359,6 +1383,18 @@ function freshSendSafePane(
   } catch { return false; }
 }
 
+/** The already-selected parked recipient needs only its native pane and unchanged own park. */
+function freshOwnPark(pane: FleetPaneObservation, current: readonly FleetTerminal[], executor: OrcaExecutor): boolean {
+  if (!pane.incarnationId || !pane.wait) return false;
+  const matches = current.filter((row) => terminalsIdentity(row) === terminalsIdentity(pane)
+    && row.status?.toLowerCase() !== 'exited');
+  if (matches.length !== 1) return false;
+  const native = matches[0]!;
+  if (/^(?:bash|zsh|sh|fish|dash|ksh|shell)(?:\s|$|[-:])/iu.test(native.title.trim())
+    || /^(?:shell|non[-_ ]?agent|none|bash|zsh|sh)$/iu.test(native.agentIdentity?.trim() ?? '')) return false;
+  return ownFinalPark(readFleetScreen(pane.handle, executor), pane.wait);
+}
+
 /** Multiple landed facts for the same manager collapse to one re-check per tick. */
 async function wakeAssignedIssueManagers(
   options: FleetAlarmTickOptions,
@@ -1409,20 +1445,14 @@ async function wakeAssignedIssueManagers(
     const keys = [...new Set(validFacts.map((fact) => `${fact.kind}:${fact.id}`))].sort();
     if (keys.length === 0) continue;
     const digest = createHash('sha256').update(JSON.stringify(keys)).digest('hex');
-    const key = `issue:${issue}:${bound.pane.handle}:${bound.pane.incarnationId}:${bound.assignment.assignmentId}:${bound.assignment.generation}:${digest}`;
-    if (store.hasParkedWakeEvent(key)) continue;
+    const prefix = `issue:${issue}:${bound.pane.handle}:${bound.pane.incarnationId}:`;
+    const key = prefix + digest;
+    // Old marks included assignmentId and generation. Preserve their suppression
+    // (including the existing attempted-mark retry window) on this same pane/fact.
+    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest)) continue;
     const freshOwner = (): boolean => {
-      try {
-        const current = listFleetTerminals(executor);
-        const active = boundIssueManager(repository, options.config.projectId, issue, observations,
-          current, executor, assignmentsFrom());
-        return Boolean(active && active.pane.handle === bound.pane.handle
-          && active.pane.incarnationId === bound.pane.incarnationId
-          && active.assignment.assignmentId === bound.assignment.assignmentId
-          && active.assignment.generation === bound.assignment.generation
-          && active.assignment.bindingKey === bound.assignment.bindingKey
-          && freshSendSafePane(bound.pane, current, options, executor, store));
-      } catch { return false; }
+      try { return freshOwnPark(bound.pane, listFleetTerminals(executor), executor); }
+      catch { return false; }
     };
     const message = `Wake: Issue #${issue} published GitHub facts changed (${keys.length}) - re-check exact Issue, current PR/head and reviews; do not infer completion`;
     await sendMarkedUnitMessage(store, key, bound.pane, 'unit', message, executor, sleepMs, log, counts, freshOwner);
@@ -2127,6 +2157,7 @@ async function wakeOriginalTerminalFailures(
     const currentOwner = (): boolean => {
       try {
         const current = listFleetTerminals(executor);
+        if (owner.pane.state === 'PARKED') return freshOwnPark(owner.pane, current, executor);
         const updated = nativeReceiptLaunchingOwner(event, options, observations,
           current, executor, readAssignments());
         return updated?.pane.handle === owner.pane.handle
@@ -2566,24 +2597,6 @@ async function wakeNamedParkedProducers(
       } catch { return false; }
     };
     const stillParkedOwner = (): boolean => parkedOwner(false);
-    // The existing pending Reminder additionally re-proves the current manager
-    // Task/Dispatch, assignment generation, native incarnation and final park.
-    const stillBoundManager = (manager: ParkingManager) => (): boolean => {
-      try {
-        if (!parkedOwner(true)) return false;
-        const census = listFleetTerminals(executor);
-        let rows: readonly WorkerAssignmentRecord[] | null;
-        try { rows = readAssignments(); }
-        catch { rows = null; }
-        if (!sameParkingManager(parkingManager(pane, options, census, executor, rows), manager)
-          || !freshSendSafePane(pane, census, options, executor, store)) {
-          log('named Wake withheld for ' + pane.handle
-            + ': manager Task/Dispatch, assignment or pane changed - re-check it on the next tick');
-          return false;
-        }
-        return true;
-      } catch { return false; }
-    };
     let manager: ParkingManager | undefined;
     const needsManager = producer !== undefined && producer.kind !== 'time' && producer.kind !== 'unit'
       && producer.kind !== 'process' && producer.kind !== 'terminal';
@@ -2717,14 +2730,23 @@ async function wakeNamedParkedProducers(
     // wakes only on its exact local wait ending.
     const reminderGate = decision.kind !== 'pending'
       || producer?.kind === 'terminal' || producer?.kind === 'process' ? undefined
-      : needsManager ? (decision.kind === 'pending' && manager ? stillBoundManager(manager) : undefined)
+      : needsManager ? (decision.kind === 'pending' && manager ? () => parkedOwner(true) : undefined)
         : stillParkedOwner;
     if (reminderGate && epoch && Number.isFinite(now) && now >= epoch.since + REMINDER_INTERVAL_MS) {
       const slot = Math.floor((now - epoch.since) / REMINDER_INTERVAL_MS);
       const key = 'reminder:' + pane.handle + ':' + episode + ':' + epoch.since + ':' + slot;
       if (slot >= 1 && !store.hasParkedWakeEvent(key)) {
-        const message = safeUnitReminderText(pane.wait.slice('PARKED on '.length))
-          ?? 'Reminder: parked 30 min - re-check the named producer yourself before continuing';
+        let sameManager = false;
+        if (manager) {
+          try {
+            const current = parkingManager(pane, options, listFleetTerminals(executor), executor, readAssignments());
+            sameManager = sameParkingManager(current, manager);
+          } catch { /* Manager identity chooses reminder wording, never eligibility. */ }
+        }
+        const message = sameManager
+          ? safeUnitReminderText(pane.wait.slice('PARKED on '.length))
+            ?? 'Reminder: parked 30 min - re-check the named producer yourself before continuing'
+          : 'Reminder: parked 30 min - re-check the named producer yourself before continuing';
         await sendMarkedUnitMessage(store, key, pane, 'unit', message,
           executor, sleepMs, log, counts, reminderGate);
       }
@@ -2975,7 +2997,7 @@ async function wakePanesOnEvents(
       || !envelope.terminalHandle || !envelope.cwd
       || !(envelope.lifecycleOutcome === 'success' || envelope.turnResultState === 'ok')) continue;
     const matched = observations.filter((candidate) => candidate.handle === envelope.terminalHandle
-      && candidate.state === 'STOPPED' && Boolean(candidate.incarnationId)
+      && (candidate.state === 'STOPPED' || candidate.state === 'PARKED') && Boolean(candidate.incarnationId)
       && candidate.status?.toLowerCase() !== 'exited'
       && !bareShellHandles.has(candidate.handle));
     if (matched.length !== 1) continue;
@@ -3101,6 +3123,12 @@ async function wakePanesOnEvents(
  
 function defaultSleep(milliseconds: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
+}
+
+/** Bound systemd's actual append-open regular-file sink without replacing its inode. */
+export function capFleetWakeLog(fd: number, maxBytes = 16 * 1024 * 1024): void {
+  const stat = fstatSync(fd);
+  if (stat.isFile() && stat.size >= maxBytes) ftruncateSync(fd, 0);
 }
 
 /** Every fleet-wake journal line starts with its ISO-8601 UTC emission time. */
@@ -3346,7 +3374,7 @@ function readSelectedProjectReviewRuns(options: FleetAlarmTickOptions): {
 }
 
 async function reconcileSelectedProjectStaleReviews(
-  options: FleetAlarmTickOptions, store: FleetWakeStateStore, log: (line: string) => void,
+  options: FleetAlarmTickOptions, log: (line: string) => void,
 ): Promise<void> {
   const selected = readSelectedProjectReviewRuns(options);
   if (!selected) return;
@@ -3354,16 +3382,16 @@ async function reconcileSelectedProjectStaleReviews(
   const eligible = records.filter((record) => record.reviewRound?.reviewer === 'gpt'
     && isPackReviewRunStale(record));
   for (const run of eligible) {
-    const key = 'stale-review-settled:' + createHash('sha256').update(JSON.stringify([
-      target.projectId, target.repository.toLowerCase(), resolve(target.primaryRoot), run.prNumber, run.id,
-    ])).digest('hex');
-    if (store.hasParkedWakeEvent(key)) continue;
     let pull: NativePull | undefined;
     try { pull = (options.readNamedPull ?? readNativePull)(target.repository, run.prNumber); }
     catch { /* Unknown is not terminal evidence; retain incumbent reconciliation. */ }
     if (pull?.number === run.prNumber && (pull.state === 'closed' || pull.merged)) {
-      store.markParkedWakeEvent(key);
-      log('pack-review stale run settled PR #' + run.prNumber + ' (closed or merged)');
+      // Legacy fleet settlement marks are not a persisted run outcome. The
+      // canonical store rechecks staleness and settles unfinished source slots.
+      const settled = terminalizePackReviewStaleRun(run.id, { projectId: target.projectId, storeRoot });
+      if (settled.changed && PACK_REVIEW_TERMINAL_STATUSES.has(settled.run.status)) {
+        log('pack-review stale run settled PR #' + run.prNumber + ' (closed or merged)');
+      }
       continue;
     }
     // Reconcile will independently re-check stale PID + heartbeat grace,
@@ -3905,7 +3933,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     // Covers missing/unreadable coordinator and every early return, without
     // introducing a separate scheduler or an ahead-of-events network wait.
     try {
-      await reconcileSelectedProjectStaleReviews(options, store, log);
+      await reconcileSelectedProjectStaleReviews(options, log);
     } catch (error) {
       log(`pack-review stale reconcile unresolved: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -3982,6 +4010,14 @@ export async function runFleetWakeLoop(
 ): Promise<never> {
   const sleepMs = dependencies.sleepMs ?? defaultSleep;
   const log = dependencies.log ?? stdoutLog;
+  const capLogs = (): void => {
+    if (dependencies.log) return; // Injected loggers own their own sink.
+    for (const fd of [1, 2]) {
+      try { capFleetWakeLog(fd); }
+      catch { /* Logging must not stop fleet delivery if its sink is unavailable. */ }
+    }
+  };
+  capLogs();
   log(`start ${config.projectId} interval=${config.intervalSeconds}s`);
   let startupWakePending = true;
   while (true) {
@@ -4042,6 +4078,7 @@ export async function runFleetWakeLoop(
         if (startupEligible) recordFleetDefect({ ...dependencies, config }, log, 'coordinator_delivery_uncertain', 'startup_wake');
       }
     }
+    capLogs();
     await sleepMs(config.intervalSeconds * 1_000);
   }
 }

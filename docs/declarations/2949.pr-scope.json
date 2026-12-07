@@ -1,0 +1,24 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2949,
+  "declared_paths": [
+    "docs/declarations/2949.pr-scope.json",
+    "scripts/fleet/fixtures/b2-2942-opencode-footer-wrap-screen.txt",
+    "scripts/fleet/fleet-sweep.test.ts",
+    "scripts/fleet/fleet-sweep.ts"
+  ],
+  "denylist": [
+    ".env*",
+    "credentials/",
+    "packages/core/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    "docs/declarations/",
+    "scripts/fleet/fixtures/",
+    "scripts/fleet/fleet-sweep.test.ts",
+    "scripts/fleet/fleet-sweep.ts"
+  ],
+  "source_revision": "66b134f0eca10ab98ac6339c5aed2a9fca3ef186"
+}

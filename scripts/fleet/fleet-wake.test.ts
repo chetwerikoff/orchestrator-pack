@@ -1,7 +1,7 @@
 // @vitest-ci-lane light
 // @vitest-pre-topology-seconds 60
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -12,6 +12,7 @@ import { runProcessSync, type ProcessResult } from '../kernel/subprocess.ts';
 import {
   FileFleetWakeStateStore,
   bannerOwnerPane,
+  capFleetWakeLog,
   checkRunsFinishedAt,
   listTerminalEnvelopes,
   uniqueClosingIssue,
@@ -53,9 +54,22 @@ import type { ChatErrorBanner, ProjectChat } from './chat-error-banners.ts';
 import { FileFleetStateStore, formatFleetSweep, lastFleetParkedLine, runFleetSweep, visibleOpenCodePermission, type FleetPaneObservation, type FleetTerminal, type OrcaCommandResult, type OrcaExecutor } from './fleet-sweep.ts';
 import { runLaunch, readTerminalEnvelope } from '../flow-manager-long-running-child.ts';
 import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
-import { createPackReviewRun, type PackReviewRunRecord } from '../lib/pack-review-run-store.ts';
+import { createPackReviewRun, listPackReviewRunRecordsRaw, type PackReviewRunRecord } from '../lib/pack-review-run-store.ts';
+import { PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION } from '../pack-review-state.ts';
 import { writeChatBinding } from '../chatgpt-browser-turn/chat-bindings.ts';
 import { admitStateLightTurnObservation, transitionStateLightTurnObservation } from '../chatgpt-browser-turn/state-light-turn-observation.ts';
+
+// Inject a deterministic read-time filesystem race/error only for a selected fixture mark.
+const parkedMarkReadFault = vi.hoisted(() => ({
+  beforeRead: undefined as ((path: unknown) => void) | undefined,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+    parkedMarkReadFault.beforeRead?.(args[0]);
+    return actual.readFileSync(...args);
+  } };
+});
 
 // Pass-through: only the Issue #2849 check-run reader regression overrides one call.
 vi.mock('../kernel/subprocess.ts', async (importOriginal) => {
@@ -98,8 +112,9 @@ class MemoryWakeStore implements FleetWakeStateStore {
       || ['terminal-path:', 'gone-issue:', 'park-uncertain:', 'missing-project-key:'].some((prefix) => key.startsWith(prefix))
       || (this.attemptedAt.has(key) && Date.now() - this.attemptedAt.get(key)! < 5 * 60_000));
   }
-  hasParkedWakeEventPrefix(prefix: string): boolean {
-    return [...this.parkedWakeEvents].some((key) => key.startsWith(prefix));
+  hasParkedWakeEventPrefix(prefix: string, suffix?: string): boolean {
+    return [...this.parkedWakeEvents].some((key) => key.startsWith(prefix) && (suffix === undefined
+      || (key.endsWith(suffix) && this.hasParkedWakeEvent(key))));
   }
   readParkedWakeEventStatus(key: string): 'sent' | 'attempted_unverified' | undefined {
     return this.parkedWakeEvents.has(key) ? this.eventStatus.get(key) ?? 'sent' : undefined;
@@ -379,6 +394,11 @@ function sends(calls: readonly string[][]): string[][] {
 function sendsTo(calls: readonly string[][], handle: string): string[][] {
   return sends(calls).filter((call) => call[call.indexOf('--terminal') + 1] === handle);
 }
+/** Expected advisory text for the independent terminal-handle route (Issue #2947). */
+function directGptWakeText(envelope: TerminalEnvelopeEvent): string {
+  return 'Wake: GPT turn ' + envelope.observedInvocationId + ' ended, read ' + envelope.path;
+}
+
 
 // One owning shared prefix/footer; reconstruction preserves each observed UTF-8 byte.
 function realOpenCodePane(kind: 'ack' | 'tool'): string {
@@ -829,6 +849,36 @@ describe('fleet alarm', () => {
       ...selected, screens: { coord: 'idle', one: 'done and ready for new Task', two: 'working\nesc interrupt' },
       store, listTerminalEnvelopes,
     });
+    expect(sendsTo(repeated.calls, 'one')).toHaveLength(0);
+  });
+
+  it('Issue #2947: wakes a PARKED pane by terminal handle despite a different GPT invocation id', async () => {
+    const store = new MemoryWakeStore();
+    const invocationId = 'inv_example_arch_task_123';
+    const parkId = 'inv_examplearch_task123';
+    const envelope: TerminalEnvelopeEvent = {
+      path: '/tmp/opencode/2947-terminal.json', invocationId,
+      observedInvocationId: invocationId, terminalHandle: 'one',
+      lifecycleOutcome: 'success', turnResultState: 'ok',
+      cwd: workerBase + '/one/scripts',
+    };
+    const exactPane = { ...terminals[1]!, incarnationId: 'parked-2947-inc' };
+    const selected = {
+      terminals: [terminals[0]!, exactPane, terminals[2]!],
+      config: config({ selectedRepository: 'test/project' }),
+      readPackReviewRuns: () => [], readCurrentAssignments: () => [], listOpenPulls: () => [],
+      resolveSelectedReviewProject: () => ({
+        projectId: 'orchestrator-pack', primaryRoot: primary, repository: 'test/project',
+      }),
+      screens: { coord: 'idle', one: 'PARKED on GPT turn ' + parkId, two: 'working\nesc interrupt' },
+      store, listTerminalEnvelopes: () => [envelope],
+    };
+    const first = await tick(selected);
+    expect(sendsTo(first.calls, 'one')).toEqual([
+      promptSendArgv('one', 'Wake: GPT turn ' + invocationId + ' ended, read ' + envelope.path),
+    ]);
+
+    const repeated = await tick(selected);
     expect(sendsTo(repeated.calls, 'one')).toHaveLength(0);
   });
 
@@ -2355,22 +2405,22 @@ describe('Issue #2485 / #2687: exact producer instead of ambiguous substring', (
     }
   });
 
-  it('rejects filename-only, fallback invocation and missing owner completion without guessed Wake', async () => {
+  it('rejects filename-only and fallback invocation; a settled envelope wakes its named pane even without an index', async () => {
     const owned = fixture();
     owned.own(id);
     const loose = await simple({ coord: 'idle', one: parked, two: 'working\nesc interrupt' },
       new MemoryWakeStore(), [{ path: event.path, invocationId: id }], owned);
     expect(paneText(loose.calls, 'one')).toHaveLength(0);
     expect(paneText(loose.calls, 'coord')).toHaveLength(0);
-    // No private index at all: a missing owner is unverified, coordinator-only, never a pane Wake.
+    // No private index: the named park stays unverified, but the settled envelope independently wakes its handle.
     const unindexed = await simple({ coord: 'idle', one: parked, two: 'working\nesc interrupt' },
       new MemoryWakeStore(), [event]);
-    expect(paneText(unindexed.calls, 'one')).toHaveLength(0);
+    expect(paneText(unindexed.calls, 'one')).toEqual([directGptWakeText(event)]);
     expect(sendsTo(unindexed.calls, 'coord')).toHaveLength(0);
     expect(unindexed.logs.join(' ')).toContain('GPT invocation index missing or unreadable');
     const byName = await simple({ coord: 'idle', one: 'PARKED on 2485-r05-terminal.json',
       two: 'working\nesc interrupt' });
-    expect(paneText(byName.calls, 'one')).toHaveLength(0);
+    expect(paneText(byName.calls, 'one')).toEqual([directGptWakeText(event)]);
     expect(sendsTo(byName.calls, 'coord')).toHaveLength(1);
     expect(byName.logs.join(' ')).toContain('unknown parked producer');
     const unrelated = await simple({ coord: 'idle', one: parked, two: 'working\nesc interrupt' },
@@ -3205,34 +3255,99 @@ describe('Issue #2556 stale-only selected-project pack-review fleet backstop', (
     expect(calls).toHaveLength(1);
   });
 
-  it.each([false, true])('#2915 AC1 settles closed/merged stale review once across restart (merged=%s)', async (merged) => {
-    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-review-'));
+  it.each([false, true])('#2941 persists closed/merged stale review once across restart (merged=%s)', async (merged) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-review-'));
+    const storeRoot = join(root, 'review-runs');
+    vi.stubEnv('PACK_REVIEW_RUN_STORE_ROOT', storeRoot);
     try {
-      const run = makeRun();
-      const readNamedPull = vi.fn((_repository: string, number: number) => ({
-        number, headSha: run.targetSha, state: 'closed' as const, merged,
-      }));
-      const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
-        ok: true, results: [],
-      }));
-      const input = {
-        terminals: [] as readonly FleetTerminal[], screens: {},
-        config: config({ selectedRepository: repository }),
-        readPackReviewRuns: () => [run], resolveSelectedReviewProject: selected,
-        readCurrentAssignments: () => [], readNamedPull, reconcilePackReview,
-      };
       const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
-      const first = await tick({ ...input, store });
-      const second = await tick({ ...input, store });
-      const third = await tick({ ...input, store: new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root }) });
-      expect(readNamedPull).toHaveBeenCalledTimes(1);
-      expect(reconcilePackReview).not.toHaveBeenCalled();
-      expect(run.status).toBe('reviewing');
-      expect(first.logs.filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(1);
-      expect([...second.logs, ...third.logs].filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(0);
-      await tick({ ...input, store, readPackReviewRuns: () => [makeRun({ id: 'prr-2915-distinct' })] });
-      expect(readNamedPull).toHaveBeenCalledTimes(2);
+      for (const legacyMarked of [false, true]) {
+        const prNumber = legacyMarked ? 2557 : 2556;
+        const created = createPackReviewRun({
+          projectId: 'orchestrator-pack', storeRoot, prNumber, headSha: 'a'.repeat(40),
+          trustedPackRoot: primary, sourceRepoRoot: primary, canonicalRepository: repository,
+          resolvedReviewer: 'gpt',
+          accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+          reviewCycleId: `cycle-fixture-2941-${prNumber}`, logicalRoundOrdinal: 1, logicalRoundCap: 1,
+          boundIssueSnapshotDigest: 'a'.repeat(64),
+          reviewRound: {
+            schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T1', roundOrdinal: 1,
+            accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+            cardinality: 1, issueNumber: prNumber, boundIssueSnapshotDigest: 'a'.repeat(64),
+            sourceSlots: [{ slotId: 'source-01', ordinal: 1, lifecycle: 'planned' }],
+          },
+        });
+        const path = join(storeRoot, 'runs', created.run.id + '.json');
+        const raw = JSON.parse(readFileSync(path, 'utf8'));
+        Object.assign(raw, { status: 'reviewing', latestRunStatus: 'reviewing',
+          runnerPid: 2147483647, heartbeatAtUtc: staleHeartbeat() });
+        writeFileSync(path, JSON.stringify(raw));
+        if (legacyMarked) {
+          const key = 'stale-review-settled:' + createHash('sha256').update(JSON.stringify([
+            'orchestrator-pack', repository.toLowerCase(), resolve(primary), prNumber, created.run.id,
+          ])).digest('hex');
+          store.markParkedWakeEvent(key);
+        }
+        expect(listPackReviewRunRecordsRaw({ storeRoot }).find((run) => run.id === created.run.id)?.status).toBe('reviewing');
+        const readNamedPull = vi.fn((_repository: string, number: number) => ({
+          number, headSha: created.run.targetSha, state: 'closed' as const, merged,
+        }));
+        const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
+          ok: true, results: [],
+        }));
+        const input = {
+          terminals: [] as readonly FleetTerminal[], screens: {},
+          config: config({ selectedRepository: repository }),
+          resolveSelectedReviewProject: selected, readCurrentAssignments: () => [],
+          readNamedPull, reconcilePackReview,
+          readPackReviewRuns: () => listPackReviewRunRecordsRaw({ storeRoot }),
+        };
+        const first = await tick({ ...input, store });
+        const persisted = JSON.parse(readFileSync(path, 'utf8'));
+        expect(persisted).toMatchObject({ status: 'failed', latestRunStatus: 'failed',
+          failureReason: 'runner_disappeared_stale', stale: true,
+          reviewRound: { sourceSlots: [{ lifecycle: 'terminal', terminalClass: 'pre_launch_interrupted' }] },
+        });
+        const second = await tick({ ...input, store });
+        const third = await tick({ ...input, store: new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root }) });
+        expect(readNamedPull).toHaveBeenCalledTimes(1);
+        expect(reconcilePackReview).not.toHaveBeenCalled();
+        expect(first.logs.filter((line) => line.includes('pack-review stale run settled PR #' + prNumber))).toHaveLength(1);
+        expect([...second.logs, ...third.logs].filter((line) => line.includes('pack-review stale'))).toEqual([]);
+        expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(persisted);
+      }
     } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2941 caps the shared stdout/stderr append sink in place', () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-log-'));
+    const path = join(root, 'orchestrator-pack.fleet-wake.log');
+    const stdout = openSync(path, 'a');
+    const stderr = openSync(path, 'a');
+    try {
+      const before = fstatSync(stdout);
+      writeSync(stdout, 'a'.repeat(40));
+      writeSync(stderr, 'b'.repeat(40));
+      capFleetWakeLog(stdout, 64);
+      expect(fstatSync(stdout).size).toBe(0);
+      expect(fstatSync(stderr).ino).toBe(before.ino);
+      writeSync(stdout, 'stdout after cap\n');
+      writeSync(stderr, 'stderr after cap\n');
+      capFleetWakeLog(stderr, 64);
+      expect(readFileSync(path, 'utf8')).toBe('stdout after cap\nstderr after cap\n');
+      expect(fstatSync(stdout).ino).toBe(before.ino);
+      expect(readdirSync(root)).toEqual(['orchestrator-pack.fleet-wake.log']);
+      writeSync(stderr, 'c'.repeat(64));
+      capFleetWakeLog(stderr, 64);
+      expect(fstatSync(stdout).size).toBe(0);
+      writeSync(stdout, 'still append-open');
+      expect(readFileSync(path, 'utf8')).toBe('still append-open');
+    } finally {
+      closeSync(stderr);
+      closeSync(stdout);
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3707,6 +3822,165 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
     expect(sendsTo(changed.calls, 'foreign-stale-handle')).toHaveLength(0);
   });
 
+  it.each([false, true])('#2941 Issue-directed fact survives a rebind on the same merged-own-PR park (legacy mark=%s)', async (legacyMarked) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-issue-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const parked = 'PARKED on #' + issue + ' merged into orchestrator-pack main; resume step: merge agent adopts';
+      const screens = { [manager.handle]: parked };
+      const merged = closingPull(issue, issue, 'a'.repeat(40), 'closed', true);
+      let active = assignment;
+      const rebound = { ...assignment, taskId: 'task-rebound', bindingKey: 'dispatch-rebound',
+        assignmentId: 'assignment-rebound', generation: 2 };
+      const base = fakeOrca(screens, [], [manager]);
+      const executor: OrcaExecutor = (args) => args[0] === 'orchestration' && args[1] === 'worker-show'
+        ? commandResult(JSON.stringify({ ok: true, result: {
+          dispatch: { id: active.bindingKey, taskId: active.taskId, status: 'dispatched' },
+          terminal: manager, observation: { status: 'live', exactWorker: true },
+        } })) : base(args);
+      const run = (facts: () => readonly PublishedIssueFact[], currentStore = store) => invoke({
+        store: currentStore, screens, executor, readCurrentAssignments: () => [active],
+        listPublishedIssueFacts: facts, readNamedPull: () => merged, now: () => 0,
+      });
+      // Settle the separate named merge fact first. It is not the regression's Issue-directed Wake.
+      const mergeWake = await run(() => []);
+      expect(texts(mergeWake.calls)).toEqual([expect.arrayContaining([expect.stringContaining('ended state merged')])]);
+      if (legacyMarked) {
+        const digest = createHash('sha256').update(JSON.stringify(['issue-comment:old-fact'])).digest('hex');
+        store.markParkedWakeEvent(`issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${digest}`);
+      } else {
+        const first = await run(() => [githubFact('old-fact')]);
+        expect(texts(first.calls)).toHaveLength(1);
+        expect(texts(first.calls)[0]!.join(' ')).toContain('published GitHub facts changed');
+      }
+      // Initial selection has A, but when the already-selected Issue's facts are
+      // read, B becomes authoritative. Native pane/incarnation and park never move.
+      const landed = await run(() => {
+        active = rebound;
+        return [githubFact('old-fact'), githubFact('new-fact')];
+      });
+      expect(texts(landed.calls)).toHaveLength(1);
+      expect(texts(landed.calls)[0]!.join(' ')).toContain('published GitHub facts changed (2)');
+      expect(landed.result).toMatchObject({ paneWakeAttempts: 1, paneWakeConfirmed: 1 });
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      expect(texts((await run(() => [githubFact('old-fact')], restarted)).calls)).toHaveLength(0);
+      expect(texts((await run(() => [githubFact('old-fact'), githubFact('new-fact')], restarted)).calls)).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2941 Issue-directed wake scans past an unrelated mark removed during read and preserves dedupe', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-mark-race-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const oldDigest = createHash('sha256').update(JSON.stringify(['issue-comment:old-fact'])).digest('hex');
+      const legacy = `issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${oldDigest}`;
+      store.markParkedWakeEvent(legacy);
+      const unrelated = 'permission:unrelated-mark';
+      store.markParkedWakeEvent(unrelated);
+      const name = 'parked-wake-' + createHash('sha256').update(unrelated).digest('hex').slice(0, 32) + '.mark';
+      const path = join(store.root, name);
+      let removed = false;
+      const facts = () => [githubFact('old-fact'), githubFact('new-fact')];
+      const fresh = await invoke({ store, listPublishedIssueFacts: () => {
+        parkedMarkReadFault.beforeRead = (candidate) => {
+          if (candidate === path && !removed) {
+            removed = true;
+            rmSync(path); // readdir already returned this regular file; readFileSync now gets ENOENT.
+          }
+        };
+        return facts();
+      } });
+      expect(removed).toBe(true);
+      expect(texts(fresh.calls)).toHaveLength(1);
+      expect(texts(fresh.calls)[0]!.join(' ')).toContain('published GitHub facts changed (2)');
+      expect(fresh.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: facts })).calls)).toHaveLength(0);
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: () => [githubFact('old-fact')] })).calls)).toHaveLength(0);
+    } finally {
+      parkedMarkReadFault.beforeRead = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('#2941 Issue-directed unreadable legacy mark does not withhold the wake (matching=%s)', async (matching) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-mark-unreadable-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const digest = createHash('sha256').update(JSON.stringify(['issue-comment:comment-1', 'issue-comment:comment-2'])).digest('hex');
+      const key = matching
+        ? `issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${digest}`
+        : 'permission:unrelated-mark';
+      store.markParkedWakeEvent(key);
+      const name = 'parked-wake-' + createHash('sha256').update(key).digest('hex').slice(0, 32) + '.mark';
+      const path = join(store.root, name);
+      let failures = 0;
+      parkedMarkReadFault.beforeRead = (candidate) => {
+        if (candidate === path) {
+          failures += 1;
+          throw Object.assign(new Error('synthetic mark read failure'), { code: 'EACCES' });
+        }
+      };
+      const delivered = await invoke({ store });
+      expect(texts(delivered.calls)).toHaveLength(1);
+      expect(delivered.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      expect(texts((await invoke({ store })).calls)).toHaveLength(0);
+      expect(failures).toBeGreaterThanOrEqual(1);
+      parkedMarkReadFault.beforeRead = undefined;
+      expect(store.readParkedWakeEventStatus(key)).toBe('sent');
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const recovered = await invoke({ store: restarted });
+      expect(texts(recovered.calls)).toHaveLength(0);
+      expect(recovered.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      expect(texts((await invoke({ store: restarted })).calls)).toHaveLength(0);
+      const changedFacts = () => [githubFact('comment-1'), githubFact('comment-2'), githubFact('comment-3')];
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: changedFacts })).calls)).toHaveLength(1);
+      expect(texts((await invoke({ store: restarted, listPublishedIssueFacts: changedFacts })).calls)).toHaveLength(0);
+    } finally {
+      parkedMarkReadFault.beforeRead = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2941 pending manager Reminder survives an assignment rebind while the same pane remains parked', async () => {
+    const store = new MemoryWakeStore();
+    const rebound = { ...assignment, taskId: 'task-2661-rebound', bindingKey: 'dispatch-2661-rebound',
+      assignmentId: 'assignment-2661-rebound', generation: assignment.generation + 1 };
+    let workerShowCount = 0;
+    let switchAfterSelection = false;
+    let active = assignment;
+    const screens = { [manager.handle]: 'PARKED on GPT turn inv-mgr334' };
+    const base = fakeOrca(screens, [], [manager]);
+    const executor: OrcaExecutor = (args) => {
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        const result = commandResult(JSON.stringify({ ok: true, result: {
+          dispatch: { id: active.bindingKey, taskId: active.taskId, status: 'dispatched' },
+          terminal: manager, observation: { status: 'live', exactWorker: true },
+        } }));
+        if (switchAfterSelection && ++workerShowCount === 1) active = rebound;
+        return result;
+      }
+      return base(args);
+    };
+    const run = (now: number) => invoke({ store, screens, executor, now: () => now,
+      readCurrentAssignments: () => [active],
+      listPublishedIssueFacts: () => [],
+      listTerminalEnvelopes: () => [],
+    });
+
+    expect(texts((await run(0)).calls)).toHaveLength(0);
+    switchAfterSelection = true;
+    workerShowCount = 0;
+    const reminder = await run(1_800_000);
+    expect(active).toBe(rebound);
+    expect(texts(reminder.calls)).toHaveLength(1);
+    expect(texts(reminder.calls)[0]!.join(' ')).toContain('Reminder: parked 30 min');
+    expect(texts(reminder.calls)[0]!.join(' ')).toContain('re-check the named producer');
+    expect(texts((await run(1_800_000)).calls)).toHaveLength(0);
+  });
+
   it('rejects other Issue, duplicate assignment and mismatched native incarnation even if titles look related', async () => {
     const foreignFact = await invoke({ listPublishedIssueFacts: () => [githubFact('other') && {
       issueNumber: 2662, kind: 'issue-comment', id: 'other',
@@ -4070,9 +4344,11 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       const initial = route === 'issue-PARKED' ? parked : 'done';
       const base = executorFor({ [manager.handle]: initial });
       let reads = 0;
+      let issueSelected = false;
       const staleScreen: OrcaExecutor = (args) => {
         if (args[0] === 'terminal' && args[1] === 'read'
-          && args[args.indexOf('--terminal') + 1] === manager.handle && ++reads >= 3) {
+          && args[args.indexOf('--terminal') + 1] === manager.handle
+          && (++reads >= 3 || issueSelected)) {
           return commandResult('zsh prompt');
         }
         return base(args);
@@ -4080,11 +4356,14 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       const store = new MemoryWakeStore();
       const result = await invoke({
         store, screens: { [manager.handle]: initial }, executor: staleScreen,
-        listPublishedIssueFacts: () => route === 'issue-PARKED' ? [githubFact('published-fact')] : [],
+        listPublishedIssueFacts: () => {
+          issueSelected = route === 'issue-PARKED';
+          return issueSelected ? [githubFact('published-fact')] : [];
+        },
         listTerminalEnvelopes: () => route === 'envelope-STOPPED' ? [event] : [],
         readOriginalHandoffReceipt: () => receipt,
       });
-      expect(reads).toBeGreaterThanOrEqual(3);
+      expect(reads).toBeGreaterThanOrEqual(route === 'issue-PARKED' ? 2 : 3);
       expect(texts(result.calls)).toHaveLength(0);
       expect(result.result).toMatchObject({ paneWakeAttempts: 0 });
       expect([...store.parkedWakeEvents].filter((key) =>
@@ -4437,7 +4716,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(text).not.toContain('execute');
   });
 
-  it('B9-3: final-line GPT parks following Tool/User context never reach the manager; the bare own park wakes once (#2840 review)', async () => {
+  it('B9-3: final-line GPT parks following Tool/User context wake by envelope handle; the bare own park wakes once (#2840 review)', async () => {
     for (const prefix of ['Tool: foreign pane', 'User: please quote this', '']) {
       for (const ids of [['inv-a'], ['inv-a', 'inv-b', 'inv-c']]) {
         const park = ids.length === 1 ? 'PARKED on GPT turn inv-a'
@@ -4457,9 +4736,10 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
           expect(initial?.ownParkObservation).toBeDefined();
           expect(texts((await run()).calls, manager.handle)).toHaveLength(1);
         } else {
-          // A final PARKED after foreign Tool/User context is not positively the pane's own outcome.
+          // Foreign Tool/User context is not an own outcome; only the independent envelope route can wake here.
           expect(initial?.ownParkObservation).toBeUndefined();
-          expect(sendsTo((await run()).calls, manager.handle)).toHaveLength(0);
+          expect(sendsTo((await run()).calls, manager.handle)).toEqual(landed.map((row) =>
+            promptSendArgv(manager.handle, directGptWakeText(row))));
         }
         expect(texts((await run()).calls, manager.handle)).toHaveLength(0);
       }
@@ -4573,7 +4853,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     }
   });
 
-  it('B9-4: GPT first token with prose, punctuation, em dash and self-wake correlates only its producer', async () => {
+  it('B9-4: GPT first token with prose, punctuation, em dash and self-wake parses its producer independently of handle Wake', async () => {
     for (const wait of ['PARKED on GPT turn inv-b9-parser waiting for terminal',
       'PARKED on GPT turn inv-b9-parser.', 'PARKED on GPT turn inv-b9-parser,',
       'PARKED on GPT turn inv-b9-parser — waiting',
@@ -4581,8 +4861,9 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
       expect(parseNamedParkedProducer(wait)?.id).toBe('inv-b9-parser');
       const landed = await scenario(wait, { listTerminalEnvelopes: () => [event('inv-b9-parser')] });
       expect(texts(landed.calls, manager.handle)).toHaveLength(1);
-      const foreign = await scenario(wait, { listTerminalEnvelopes: () => [event('inv-b9-parser-suffix')] });
-      expect(texts(foreign.calls, manager.handle)).toHaveLength(0);
+      const other = event('inv-b9-parser-suffix');
+      const foreign = await scenario(wait, { listTerminalEnvelopes: () => [other] });
+      expect(texts(foreign.calls, manager.handle)).toEqual([directGptWakeText(other)]);
     }
     expect(parseNamedParkedProducer('PARKED on GPT turns a, b, c')?.kind).toBe('gpt-multi');
   });
@@ -4660,7 +4941,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(own.logs.join(' ')).toContain('unknown parked producer');
   });
 
-  it('F3 single and triplet require exact settled observed IDs and allow child cwd in alternate linked worktree', async () => {
+  it('F3 single and triplet accept settled handle Wakes and allow child cwd in alternate linked worktree', async () => {
     const single = 'PARKED on GPT turn inv-a. (self-wake armed)';
     const one = await scenario(single, { listTerminalEnvelopes: () => [event('inv-a')] });
     expect(texts(one.calls, manager.handle)).toHaveLength(1);
@@ -4678,9 +4959,9 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     const run = () => scenario(parked, { listTerminalEnvelopes: () => envelopes }, store);
     expect(sends((await run()).calls)).toHaveLength(0);
     envelopes = [event('inv-a')];
-    expect(sends((await run()).calls)).toHaveLength(0);
+    expect(sends((await run()).calls)).toEqual([promptSendArgv(manager.handle, directGptWakeText(envelopes[0]!))]);
     envelopes = [event('inv-a'), event('inv-b')];
-    expect(sends((await run()).calls)).toHaveLength(0);
+    expect(sends((await run()).calls)).toEqual([promptSendArgv(manager.handle, directGptWakeText(envelopes[1]!))]);
     envelopes = [event('inv-a'), event('inv-b'), event('inv-c')];
     const landed = await run();
     expect(texts(landed.calls, manager.handle)).toHaveLength(1);
@@ -4688,7 +4969,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(sends((await run()).calls)).toHaveLength(0);
   });
 
-  it('Issue #2773: an envelope copy must report the indexed child cwd and launcher handle to wake (#2840 review 2)', async () => {
+  it('Issue #2773: an envelope copy may differ in indexed child cwd but needs cwd and a matching handle for direct Wake (#2840 review 2)', async () => {
     const parked = 'PARKED on GPT turn inv-a';
     // Positive control: matching indexed cwd and launcher handle wakes once.
     const matching = new MemoryWakeStore();
@@ -4703,7 +4984,8 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
       event('inv-a', { terminalHandle: undefined }),
     ]) {
       const observed = await scenario(parked, { listTerminalEnvelopes: () => [landed] }, new MemoryWakeStore());
-      expect(sendsTo(observed.calls, manager.handle)).toHaveLength(0);
+      expect(sendsTo(observed.calls, manager.handle)).toEqual(landed.cwd && landed.terminalHandle === manager.handle
+        ? [promptSendArgv(manager.handle, directGptWakeText(landed))] : []);
     }
   });
 
@@ -4739,7 +5021,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     } finally { foreignInvocations.delete('inv-foreign'); }
   });
 
-  it('Issue #2773: an uncertain GPT park gets only a log observation, never a pane Reminder (#2840 review)', async () => {
+  it('Issue #2773: an uncertain GPT park gets a log observation and one deduplicated handle Wake, never a pane Reminder (#2840 review)', async () => {
     const parked = 'PARKED on GPT turn inv-a';
     const store = new MemoryWakeStore();
     const start = Date.parse('2026-11-03T00:00:00Z');
@@ -4749,7 +5031,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     const first = await run(start);
     expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
     expect(first.logs.join(' ')).toContain('GPT producer evidence uncertain');
-    expect(texts(first.calls, manager.handle)).toHaveLength(0);
+    expect(texts(first.calls, manager.handle)).toEqual([directGptWakeText(deficient[0]!)]);
     expect(texts((await run(start + 29 * 60_000)).calls, manager.handle)).toHaveLength(0);
     const due = await run(start + 30 * 60_000);
     expect(sendsTo(due.calls, manager.handle)).toHaveLength(0);
@@ -4772,7 +5054,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(texts(partly.calls, manager.handle)).toHaveLength(1);
   });
 
-  it('F3 unassociated foreign/filename-only are pending; associated incomplete or conflicting events alarm once', async () => {
+  it('F3 unassociated foreign/filename-only are pending; associated incomplete or conflicting events remain uncertain; duplicate settled envelopes wake once', async () => {
     const parked = 'PARKED on GPT turns inv-a, inv-b, inv-c';
     const unrelated = await scenario(parked, { listTerminalEnvelopes: () => [
       event('inv-a', { terminalHandle: 'foreign' }),
@@ -4796,7 +5078,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     ] });
     expect(sendsTo(duplicated.calls, 'coord')).toHaveLength(0);
     expect(duplicated.logs.join(' ')).toContain('GPT producer evidence uncertain');
-    expect(texts(duplicated.calls, manager.handle)).toHaveLength(0);
+    expect(texts(duplicated.calls, manager.handle)).toEqual([directGptWakeText(event('inv-a'))]);
     const mixed = await scenario(parked, { listTerminalEnvelopes: () => [
       event('inv-a'), event('inv-b'), event('inv-c', { turnResultState: 'no_reply',
         lifecycleOutcome: 'incident' }),
@@ -4804,7 +5086,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(texts(mixed.calls, manager.handle)).toHaveLength(1);
   });
 
-  it('F3 rejects incident+ok as contradictory associated evidence for both single and completed triplets', async () => {
+  it('F3 rejects incident+ok as contradictory associated evidence but wakes other settled triplet envelopes', async () => {
     const contradictory = event('inv-a', { lifecycleOutcome: 'incident', turnResultState: 'ok' });
     for (const parked of ['PARKED on GPT turn inv-a', 'PARKED on GPT turns inv-a, inv-b, inv-c']) {
       const events = parked.includes('turns') ? [contradictory, event('inv-b'), event('inv-c')]
@@ -4812,7 +5094,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
       const store = new MemoryWakeStore();
       const run = () => scenario(parked, { listTerminalEnvelopes: () => events }, store);
       const first = await run();
-      expect(texts(first.calls, manager.handle)).toHaveLength(0);
+      expect(texts(first.calls, manager.handle)).toEqual(events.filter((row) => row !== contradictory).map(directGptWakeText));
       expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
       expect(first.logs.join(' ')).toContain('GPT producer evidence uncertain');
       expect(sends((await run()).calls)).toHaveLength(0);
@@ -6120,7 +6402,7 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     expect(sentText((await run()).calls)).toHaveLength(0);
   });
 
-  it('an attempt-id-only GPT park is unverified and never wakes; the distinct observed invocation id does (#2840)', async () => {
+  it('an attempt-id-only GPT park is unverified but the settled envelope wakes its handle; the distinct observed invocation id also wakes (#2840)', async () => {
     owned.own('i-author-2833');
     const envelope: TerminalEnvelopeEvent = owned.envelope('i-author-2833');
     const attemptWait = 'PARKED on GPT turn a-author-2833';
@@ -6128,7 +6410,7 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     const rows = [terminals[0]!, unit];
     const unverified = await tick({ ...common, terminals: rows, screens, store: new MemoryWakeStore(),
       executor: native(screens, rows), listTerminalEnvelopes: () => [{ ...envelope, attemptIdentity: 'a-author-2833' }] });
-    expect(sentText(unverified.calls)).toHaveLength(0);
+    expect(sentText(unverified.calls)).toEqual([directGptWakeText(envelope)]);
     expect(sendsTo(unverified.calls, 'coord')).toHaveLength(0);
     expect(unverified.logs.join(' ')).toContain('GPT invocation index missing or unreadable');
     const wait = 'PARKED on GPT turn i-author-2833';
@@ -6138,7 +6420,7 @@ describe('Issue #2833 firefighter parked-producer and submit regressions', () =>
     expect(sentText((await run(store)).calls)[0]).toContain('ended state ok');
     expect(sentText((await run(store)).calls)).toHaveLength(0);
     const foreign = await run(new MemoryWakeStore(), { ...envelope, attemptIdentity: 'a-foreign' });
-    expect(sentText(foreign.calls)).toHaveLength(0);
+    expect(sentText(foreign.calls)).toEqual([directGptWakeText(envelope)]);
   });
 
   it('rejects foreign-terminal and filename-only attempt-id envelopes without an attributable wake', async () => {
@@ -6376,12 +6658,13 @@ describe('Issue #2840 named park producer ownership', () => {
   it.each([
     ['missing launching handle', { launcher: undefined }],
     ['non-absolute child cwd', { childCwd: 'relative-child' }],
-  ] as const)('AC2: matching owner pair with %s is unverified: no direct send, log-only exact-invocation observation', async (_name, overrides) => {
+  ] as const)('AC2: matching owner pair with %s is unverified for named park observation; a settled envelope with its handle still wakes', async (_name, overrides) => {
     const fixture = setup();
     fixture.own('inv-stale', 0, overrides);
     const landed = fixture.envelope('inv-stale');
     const first = await run(fixture, { one: 'PARKED on GPT turn inv-stale' }, { listTerminalEnvelopes: () => [landed] });
-    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+    expect(sendsTo(first.calls, 'one')).toEqual(landed.terminalHandle === 'one'
+      ? [promptSendArgv('one', directGptWakeText(landed))] : []);
     // The coordinator sees only an inert digest of the invocation id, never the id itself.
     const digest = 'sha256:' + createHash('sha256').update('inv-stale').digest('hex').slice(0, 16);
     expect(texts(first.calls, 'coord')).toHaveLength(0);
@@ -6436,14 +6719,15 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(texts(first.calls, 'two')).toEqual([expect.stringContaining('ended state ok')]);
   });
 
-  it('AC2: an own triplet with two settled members stays pending; the third settles one aggregate Wake', async () => {
+  it('AC2: an own triplet with two settled members wakes each by handle; the third settles one aggregate Wake', async () => {
     const fixture = setup();
     for (const id of ['t-a', 't-b', 't-c']) fixture.own(id, 0);
     const screens = { one: 'PARKED on GPT turns t-a, t-b, t-c' };
     const store = new MemoryWakeStore();
     const partial = await run(fixture, screens,
       { listTerminalEnvelopes: () => [fixture.envelope('t-a'), fixture.envelope('t-b')] }, store);
-    expect(sends(partial.calls)).toHaveLength(0);
+    expect(sends(partial.calls)).toEqual(['t-a', 't-b'].map((id) =>
+      promptSendArgv('one', directGptWakeText(fixture.envelope(id)))));
     const all = await run(fixture, screens, { listTerminalEnvelopes: () => ['t-a', 't-b', 't-c'].map((id) => fixture.envelope(id)) }, store);
     expect(texts(all.calls, 'one')).toEqual([expect.stringContaining('terminal-envelope-settled')]);
   });
@@ -6474,13 +6758,14 @@ describe('Issue #2840 named park producer ownership', () => {
           listTerminalEnvelopes: () => events,
         }, store);
 
-        // Older invocations were launched on this very pane; none names its current park.
+        // Older invocations on this pane do not settle its current named park, but each envelope wakes its handle.
         const pending = await tickWith(stale);
-        expect(sendsTo(pending.calls, 'one')).toHaveLength(0);
+        expect(sendsTo(pending.calls, 'one')).toEqual(stale.map((row) => promptSendArgv('one', directGptWakeText(row))));
         expect(sendsTo(pending.calls, 'two')).toHaveLength(0);
         if (multiple) {
           const partial = await tickWith([...stale, ...landed.slice(0, 2)]);
-          expect(sendsTo(partial.calls, 'one')).toHaveLength(0);
+          expect(sendsTo(partial.calls, 'one')).toEqual(landed.slice(0, 2).map((row) =>
+            promptSendArgv('one', directGptWakeText(row))));
         }
 
         const complete = await tickWith([...stale, ...landed]);
@@ -6842,7 +7127,7 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(sendsTo(first.calls, 'one')).toHaveLength(0);
   });
 
-  it('(a) a plain final PARKED after Tool/User context gets no manager correction or Wake', async () => {
+  it('(a) a plain final PARKED after Tool/User context gets no named manager correction or Wake but allows the envelope handle Wake', async () => {
     const fixture = setup();
     fixture.index({ id: 'inv-foreign-plain', task: 'task-other', dispatch: 'dispatch-other', launcher: 'other-pane' });
     fixture.own('inv-own-plain', 0);
@@ -6852,7 +7137,7 @@ describe('Issue #2840 named park producer ownership', () => {
       'User: quote this\n\nPARKED on GPT turn inv-own-plain',
     ]) {
       const first = await run(fixture, { one: screen }, { listTerminalEnvelopes: () => [fixture.envelope('inv-own-plain')] });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-own-plain')))]);
     }
     const foreignPull = (_repo: string, number: number) => closingPull(number, 644, H0);
     const ownMoved = (_repo: string, number: number) => closingPull(number, 643, H1);
@@ -6881,7 +7166,7 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(sendsTo(repeat.calls, 'one')).toHaveLength(0);
     });
 
-    it('the same park line inside a gutter block (tool output) last never reaches the manager', async () => {
+    it('the same park line inside a gutter block (tool output) last allows only the envelope handle Wake', async () => {
       const fixture = setup();
       fixture.own('inv-native-own', 0);
       const screen = nativeFinal(['     Tool: inspected selected producer result', '  ┃  ' + wait]);
@@ -6893,7 +7178,7 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(observed).toMatchObject({ state: 'PARKED', wait });
       const first = await run(fixture, { one: screen },
         { listTerminalEnvelopes: () => [fixture.envelope('inv-native-own')] });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-native-own')))]);
       expect(first.logs.join('\n')).not.toContain('ended state');
     });
   });
@@ -6943,28 +7228,28 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(texts(first.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
     });
 
-    it('an envelope at a different path with the same observed ID/run/attempt/handoff stays pending', async () => {
+    it('an envelope at a different path with the same observed ID/run/attempt/handoff wakes by handle without settling the named park', async () => {
       const fixture = setup();
       fixture.own(id, 0);
       const first = await run(fixture, screens, {
         listTerminalEnvelopes: () => [fixture.envelope(id, { path: '/tmp/opencode/elsewhere-terminal.json' })] });
-      expect(sends(first.calls)).toHaveLength(0);
+      expect(sends(first.calls)).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope(id, { path: '/tmp/opencode/elsewhere-terminal.json' })))]);
     });
 
-    it('an envelope at the indexed path without a handoff receipt path stays pending', async () => {
+    it('an envelope at the indexed path without a handoff receipt path wakes by handle without settling the named park', async () => {
       const fixture = setup();
       fixture.own(id, 0);
       const first = await run(fixture, screens, {
         listTerminalEnvelopes: () => [fixture.envelope(id, { handoffReceiptPath: undefined })] });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope(id, { handoffReceiptPath: undefined })))]);
     });
 
-    it('success without a recorded turn-result state is uncertain, never an inferred ok', async () => {
+    it('success without a recorded turn-result state is uncertain for named completion but wakes by handle', async () => {
       const fixture = setup();
       fixture.own(id, 0);
       const first = await run(fixture, screens, {
         listTerminalEnvelopes: () => [fixture.envelope(id, { turnResultState: undefined })] });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope(id, { turnResultState: undefined })))]);
       expect(sendsTo(first.calls, 'coord')).toHaveLength(0);
       expect(first.logs.join(' ')).toContain('GPT producer evidence uncertain');
     });
@@ -6984,7 +7269,7 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(sends(first.calls).flat().join(' ')).not.toMatch(/SECRETTOKEN|xoxb-/u);
     });
 
-  it('(i) an earlier own indented park followed by a later guttered copy as final content never reaches the manager', async () => {
+  it('(i) an earlier own indented park followed by a later guttered copy as final content allows only the envelope handle Wake', async () => {
     const fixture = setup();
     fixture.own('inv-native-twice', 0);
     const wait = 'PARKED on GPT turn inv-native-twice';
@@ -6997,7 +7282,7 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(observed).toMatchObject({ state: 'PARKED', wait });
     const first = await run(fixture, { one: screen },
       { listTerminalEnvelopes: () => [fixture.envelope('inv-native-twice')] });
-    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
+    expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-native-twice')))]);
   });
 
   it('(ii) a live non-primary terminal park without an assignment remains pending, never a direct reminder (#2939 r02)', async () => {
@@ -7019,13 +7304,13 @@ describe('Issue #2840 named park producer ownership', () => {
     }
   });
 
-  it('(v) an indexed envelope with every exact binding but no lifecycle_outcome never wakes (#2840 review 3)', async () => {
+  it('(v) an indexed envelope with every exact binding but no lifecycle_outcome wakes by handle on recorded ok (#2840 review 3)', async () => {
     const fixture = setup();
     fixture.own('inv-no-lifecycle');
     const screens = { one: 'PARKED on GPT turn inv-no-lifecycle' };
     const missing = await run(fixture, screens, { listTerminalEnvelopes: () => [
       fixture.envelope('inv-no-lifecycle', { lifecycleOutcome: undefined, turnResultState: 'ok' })] });
-    expect(sendsTo(missing.calls, 'one')).toHaveLength(0);
+    expect(sendsTo(missing.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-no-lifecycle', { lifecycleOutcome: undefined, turnResultState: 'ok' })))]);
     const control = await run(fixture, screens, { listTerminalEnvelopes: () => [fixture.envelope('inv-no-lifecycle')] });
     expect(texts(control.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
   });
@@ -7049,7 +7334,7 @@ describe('Issue #2840 named park producer ownership', () => {
     ['wrong cwd', { cwd: workerBase + '/some-other-worktree' }],
     ['missing terminalHandle', { terminalHandle: undefined }],
     ['wrong terminalHandle', { terminalHandle: 'two' }],
-  ] as const)('(iv) an indexed-path envelope with %s does not Wake', async (_name, overrides) => {
+  ] as const)('(iv) an indexed-path envelope with %s wakes by handle only when cwd and matching handle are present', async (_name, overrides) => {
     const fixture = setup();
     fixture.own('inv-bound-fields', 0);
     const screens = { one: 'PARKED on GPT turn inv-bound-fields' };
@@ -7057,7 +7342,8 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(texts(control.calls, 'one')).toEqual([expect.stringContaining('ended state ok')]);
     const bad = await run(fixture, screens,
       { listTerminalEnvelopes: () => [fixture.envelope('inv-bound-fields', overrides)] });
-    expect(sendsTo(bad.calls, 'one')).toHaveLength(0);
+    expect(sendsTo(bad.calls, 'one')).toEqual(_name === 'wrong cwd'
+      ? [promptSendArgv('one', directGptWakeText(fixture.envelope('inv-bound-fields', overrides)))] : []);
   });
 });
 
@@ -7385,7 +7671,7 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
     expect(sendsTo((await tick({ ...selected, screens })).calls, 'one')).toHaveLength(0);
   }));
 
-  it('Seam 3: no bindable owner names the failed join; the 694-exec-03 park grammar stays unsupported and no-send', async () => {
+  it('Seam 3: no bindable owner names the failed join; the 694-exec-03 park grammar stays unsupported but settled envelope wakes its handle', async () => {
     const fixture = setup();
     const id = 'invocation-694-exec-03';
     fixture.own(id, 0);
@@ -7407,7 +7693,7 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
     expect(parseNamedParkedProducer('PARKED on GPT turn ' + id)).toMatchObject({ kind: 'gpt', id });
     const unsupported = await run(fixture, { one: 'PARKED on ' + id }, undefined,
       { listTerminalEnvelopes: () => [fixture.envelope(id)] });
-    expect(sendsTo(unsupported.calls, 'one')).toHaveLength(0);
+    expect(sendsTo(unsupported.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope(id)))]);
     expect(sendsTo(unsupported.calls, 'coord')).toHaveLength(1);
   });
 
