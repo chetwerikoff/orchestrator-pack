@@ -1,7 +1,7 @@
 // @vitest-ci-lane light
 // @vitest-pre-topology-seconds 60
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -12,6 +12,7 @@ import { runProcessSync, type ProcessResult } from '../kernel/subprocess.ts';
 import {
   FileFleetWakeStateStore,
   bannerOwnerPane,
+  capFleetWakeLog,
   checkRunsFinishedAt,
   listTerminalEnvelopes,
   uniqueClosingIssue,
@@ -53,7 +54,8 @@ import type { ChatErrorBanner, ProjectChat } from './chat-error-banners.ts';
 import { FileFleetStateStore, formatFleetSweep, lastFleetParkedLine, runFleetSweep, visibleOpenCodePermission, type FleetPaneObservation, type FleetTerminal, type OrcaCommandResult, type OrcaExecutor } from './fleet-sweep.ts';
 import { runLaunch, readTerminalEnvelope } from '../flow-manager-long-running-child.ts';
 import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
-import { createPackReviewRun, type PackReviewRunRecord } from '../lib/pack-review-run-store.ts';
+import { createPackReviewRun, listPackReviewRunRecordsRaw, type PackReviewRunRecord } from '../lib/pack-review-run-store.ts';
+import { PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION } from '../pack-review-state.ts';
 import { writeChatBinding } from '../chatgpt-browser-turn/chat-bindings.ts';
 import { admitStateLightTurnObservation, transitionStateLightTurnObservation } from '../chatgpt-browser-turn/state-light-turn-observation.ts';
 
@@ -98,8 +100,9 @@ class MemoryWakeStore implements FleetWakeStateStore {
       || ['terminal-path:', 'gone-issue:', 'park-uncertain:', 'missing-project-key:'].some((prefix) => key.startsWith(prefix))
       || (this.attemptedAt.has(key) && Date.now() - this.attemptedAt.get(key)! < 5 * 60_000));
   }
-  hasParkedWakeEventPrefix(prefix: string): boolean {
-    return [...this.parkedWakeEvents].some((key) => key.startsWith(prefix));
+  hasParkedWakeEventPrefix(prefix: string, suffix?: string): boolean {
+    return [...this.parkedWakeEvents].some((key) => key.startsWith(prefix) && (suffix === undefined
+      || (key.endsWith(suffix) && this.hasParkedWakeEvent(key))));
   }
   readParkedWakeEventStatus(key: string): 'sent' | 'attempted_unverified' | undefined {
     return this.parkedWakeEvents.has(key) ? this.eventStatus.get(key) ?? 'sent' : undefined;
@@ -3205,34 +3208,95 @@ describe('Issue #2556 stale-only selected-project pack-review fleet backstop', (
     expect(calls).toHaveLength(1);
   });
 
-  it.each([false, true])('#2915 AC1 settles closed/merged stale review once across restart (merged=%s)', async (merged) => {
-    const root = mkdtempSync(join(tmpdir(), 'fleet-2915-review-'));
+  it.each([false, true])('#2941 persists closed/merged stale review once across restart (merged=%s)', async (merged) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-review-'));
+    const storeRoot = join(root, 'review-runs');
+    vi.stubEnv('PACK_REVIEW_RUN_STORE_ROOT', storeRoot);
     try {
-      const run = makeRun();
-      const readNamedPull = vi.fn((_repository: string, number: number) => ({
-        number, headSha: run.targetSha, state: 'closed' as const, merged,
-      }));
-      const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
-        ok: true, results: [],
-      }));
-      const input = {
-        terminals: [] as readonly FleetTerminal[], screens: {},
-        config: config({ selectedRepository: repository }),
-        readPackReviewRuns: () => [run], resolveSelectedReviewProject: selected,
-        readCurrentAssignments: () => [], readNamedPull, reconcilePackReview,
-      };
       const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
-      const first = await tick({ ...input, store });
-      const second = await tick({ ...input, store });
-      const third = await tick({ ...input, store: new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root }) });
-      expect(readNamedPull).toHaveBeenCalledTimes(1);
-      expect(reconcilePackReview).not.toHaveBeenCalled();
-      expect(run.status).toBe('reviewing');
-      expect(first.logs.filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(1);
-      expect([...second.logs, ...third.logs].filter((line) => line.includes('pack-review stale run settled'))).toHaveLength(0);
-      await tick({ ...input, store, readPackReviewRuns: () => [makeRun({ id: 'prr-2915-distinct' })] });
-      expect(readNamedPull).toHaveBeenCalledTimes(2);
+      for (const legacyMarked of [false, true]) {
+        const prNumber = legacyMarked ? 2557 : 2556;
+        const created = createPackReviewRun({
+          projectId: 'orchestrator-pack', storeRoot, prNumber, headSha: 'a'.repeat(40),
+          trustedPackRoot: primary, sourceRepoRoot: primary, canonicalRepository: repository,
+          resolvedReviewer: 'gpt', reviewRound: {
+            schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T1', roundOrdinal: 1,
+            accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+            cardinality: 1, issueNumber: prNumber, boundIssueSnapshotDigest: 'a'.repeat(64),
+            sourceSlots: [{ slotId: 'source-01', ordinal: 1, lifecycle: 'planned' }],
+          },
+        });
+        const path = join(storeRoot, 'runs', created.run.id + '.json');
+        const raw = JSON.parse(readFileSync(path, 'utf8'));
+        Object.assign(raw, { status: 'reviewing', latestRunStatus: 'reviewing',
+          runnerPid: 2147483647, heartbeatAtUtc: staleHeartbeat() });
+        writeFileSync(path, JSON.stringify(raw));
+        if (legacyMarked) {
+          const key = 'stale-review-settled:' + createHash('sha256').update(JSON.stringify([
+            'orchestrator-pack', repository.toLowerCase(), resolve(primary), prNumber, created.run.id,
+          ])).digest('hex');
+          store.markParkedWakeEvent(key);
+        }
+        expect(listPackReviewRunRecordsRaw({ storeRoot }).find((run) => run.id === created.run.id)?.status).toBe('reviewing');
+        const readNamedPull = vi.fn((_repository: string, number: number) => ({
+          number, headSha: created.run.targetSha, state: 'closed' as const, merged,
+        }));
+        const reconcilePackReview = vi.fn<NonNullable<FleetAlarmTickOptions['reconcilePackReview']>>(async () => ({
+          ok: true, results: [],
+        }));
+        const input = {
+          terminals: [] as readonly FleetTerminal[], screens: {},
+          config: config({ selectedRepository: repository }),
+          resolveSelectedReviewProject: selected, readCurrentAssignments: () => [],
+          readNamedPull, reconcilePackReview,
+          readPackReviewRuns: () => listPackReviewRunRecordsRaw({ storeRoot }),
+        };
+        const first = await tick({ ...input, store });
+        const persisted = JSON.parse(readFileSync(path, 'utf8'));
+        expect(persisted).toMatchObject({ status: 'failed', latestRunStatus: 'failed',
+          failureReason: 'runner_disappeared_stale', stale: true,
+          reviewRound: { sourceSlots: [{ lifecycle: 'terminal', terminalClass: 'pre_launch_interrupted' }] },
+        });
+        const second = await tick({ ...input, store });
+        const third = await tick({ ...input, store: new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root }) });
+        expect(readNamedPull).toHaveBeenCalledTimes(1);
+        expect(reconcilePackReview).not.toHaveBeenCalled();
+        expect(first.logs.filter((line) => line.includes('pack-review stale run settled PR #' + prNumber))).toHaveLength(1);
+        expect([...second.logs, ...third.logs].filter((line) => line.includes('pack-review stale'))).toEqual([]);
+        expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(persisted);
+      }
     } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('#2941 caps the shared stdout/stderr append sink in place', () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-log-'));
+    const path = join(root, 'orchestrator-pack.fleet-wake.log');
+    const stdout = openSync(path, 'a');
+    const stderr = openSync(path, 'a');
+    try {
+      const before = fstatSync(stdout);
+      writeSync(stdout, 'a'.repeat(40));
+      writeSync(stderr, 'b'.repeat(40));
+      capFleetWakeLog(stdout, 64);
+      expect(fstatSync(stdout).size).toBe(0);
+      expect(fstatSync(stderr).ino).toBe(before.ino);
+      writeSync(stdout, 'stdout after cap\n');
+      writeSync(stderr, 'stderr after cap\n');
+      capFleetWakeLog(stderr, 64);
+      expect(readFileSync(path, 'utf8')).toBe('stdout after cap\nstderr after cap\n');
+      expect(fstatSync(stdout).ino).toBe(before.ino);
+      expect(readdirSync(root)).toEqual(['orchestrator-pack.fleet-wake.log']);
+      writeSync(stderr, 'c'.repeat(64));
+      capFleetWakeLog(stderr, 64);
+      expect(fstatSync(stdout).size).toBe(0);
+      writeSync(stdout, 'still append-open');
+      expect(readFileSync(path, 'utf8')).toBe('still append-open');
+    } finally {
+      closeSync(stderr);
+      closeSync(stdout);
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3707,6 +3771,54 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
     expect(sendsTo(changed.calls, 'foreign-stale-handle')).toHaveLength(0);
   });
 
+  it.each([false, true])('#2941 Issue-directed fact survives a rebind on the same merged-own-PR park (legacy mark=%s)', async (legacyMarked) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-2941-issue-'));
+    try {
+      const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      const parked = 'PARKED on #' + issue + ' merged into orchestrator-pack main; resume step: merge agent adopts';
+      const screens = { [manager.handle]: parked };
+      const merged = closingPull(issue, issue, 'a'.repeat(40), 'closed', true);
+      let active = assignment;
+      const rebound = { ...assignment, taskId: 'task-rebound', bindingKey: 'dispatch-rebound',
+        assignmentId: 'assignment-rebound', generation: 2 };
+      const base = fakeOrca(screens, [], [manager]);
+      const executor: OrcaExecutor = (args) => args[0] === 'orchestration' && args[1] === 'worker-show'
+        ? commandResult(JSON.stringify({ ok: true, result: {
+          dispatch: { id: active.bindingKey, taskId: active.taskId, status: 'dispatched' },
+          terminal: manager, observation: { status: 'live', exactWorker: true },
+        } })) : base(args);
+      const run = (facts: () => readonly PublishedIssueFact[], currentStore = store) => invoke({
+        store: currentStore, screens, executor, readCurrentAssignments: () => [active],
+        listPublishedIssueFacts: facts, readNamedPull: () => merged, now: () => 0,
+      });
+      // Settle the separate named merge fact first. It is not the regression's Issue-directed Wake.
+      const mergeWake = await run(() => []);
+      expect(texts(mergeWake.calls)).toEqual([expect.arrayContaining([expect.stringContaining('ended state merged')])]);
+      if (legacyMarked) {
+        const digest = createHash('sha256').update(JSON.stringify(['issue-comment:old-fact'])).digest('hex');
+        store.markParkedWakeEvent(`issue:${issue}:${manager.handle}:${manager.incarnationId}:${assignment.assignmentId}:${assignment.generation}:${digest}`);
+      } else {
+        const first = await run(() => [githubFact('old-fact')]);
+        expect(texts(first.calls)).toHaveLength(1);
+        expect(texts(first.calls)[0]!.join(' ')).toContain('published GitHub facts changed');
+      }
+      // Initial selection has A, but when the already-selected Issue's facts are
+      // read, B becomes authoritative. Native pane/incarnation and park never move.
+      const landed = await run(() => {
+        active = rebound;
+        return [githubFact('old-fact'), githubFact('new-fact')];
+      });
+      expect(texts(landed.calls)).toHaveLength(1);
+      expect(texts(landed.calls)[0]!.join(' ')).toContain('published GitHub facts changed (2)');
+      expect(landed.result).toMatchObject({ paneWakeAttempts: 1, paneWakeConfirmed: 1 });
+      const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
+      expect(texts((await run(() => [githubFact('old-fact')], restarted)).calls)).toHaveLength(0);
+      expect(texts((await run(() => [githubFact('old-fact'), githubFact('new-fact')], restarted)).calls)).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects other Issue, duplicate assignment and mismatched native incarnation even if titles look related', async () => {
     const foreignFact = await invoke({ listPublishedIssueFacts: () => [githubFact('other') && {
       issueNumber: 2662, kind: 'issue-comment', id: 'other',
@@ -4070,9 +4182,11 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       const initial = route === 'issue-PARKED' ? parked : 'done';
       const base = executorFor({ [manager.handle]: initial });
       let reads = 0;
+      let issueSelected = false;
       const staleScreen: OrcaExecutor = (args) => {
         if (args[0] === 'terminal' && args[1] === 'read'
-          && args[args.indexOf('--terminal') + 1] === manager.handle && ++reads >= 3) {
+          && args[args.indexOf('--terminal') + 1] === manager.handle
+          && (++reads >= 3 || issueSelected)) {
           return commandResult('zsh prompt');
         }
         return base(args);
@@ -4080,11 +4194,14 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       const store = new MemoryWakeStore();
       const result = await invoke({
         store, screens: { [manager.handle]: initial }, executor: staleScreen,
-        listPublishedIssueFacts: () => route === 'issue-PARKED' ? [githubFact('published-fact')] : [],
+        listPublishedIssueFacts: () => {
+          issueSelected = route === 'issue-PARKED';
+          return issueSelected ? [githubFact('published-fact')] : [];
+        },
         listTerminalEnvelopes: () => route === 'envelope-STOPPED' ? [event] : [],
         readOriginalHandoffReceipt: () => receipt,
       });
-      expect(reads).toBeGreaterThanOrEqual(3);
+      expect(reads).toBeGreaterThanOrEqual(route === 'issue-PARKED' ? 2 : 3);
       expect(texts(result.calls)).toHaveLength(0);
       expect(result.result).toMatchObject({ paneWakeAttempts: 0 });
       expect([...store.parkedWakeEvents].filter((key) =>
