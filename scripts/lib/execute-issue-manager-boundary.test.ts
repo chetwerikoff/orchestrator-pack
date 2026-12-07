@@ -954,7 +954,16 @@ describe('execute-Issue manager boundary', () => {
         { ...settled, schema: PACK_GPT_REVIEW_RESULT_SCHEMA, marker: 'foreign-marker/v1' },
       ]) {
         for (const trusted of [context, reviewContext]) {
-          expect(classifyExecuteIssueManagerRecord(record, trusted)).toMatchObject(contractDefect);
+          const evaluated = classifyExecuteIssueManagerRecord(record, trusted);
+          expect(evaluated).toMatchObject(contractDefect);
+          if (record.schema === TERMINAL_SCHEMA) {
+            expect(evaluated).toMatchObject({
+              result: {
+                defect: { producer: 'execute-issue-manager-boundary' },
+                nextAction: { producer: 'execute-issue-manager-boundary', resend_allowed: false },
+              },
+            });
+          }
         }
       }
       // A schema-less foreign review lookalike has no trusted review authority.

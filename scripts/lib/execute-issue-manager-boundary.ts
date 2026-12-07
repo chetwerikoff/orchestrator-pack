@@ -488,7 +488,9 @@ function observationRecovery(
 function classifyObservationTerminal(
   value: JsonRecord, context: ExecuteIssueManagerBoundaryContext,
 ): ManagerBoundaryEvaluation {
-  const producer = TERMINAL_SCHEMA;
+  // The envelope is input evidence, not a new manager action producer.
+  // Keep the boundary identity for both rejection and recovery projection.
+  const producer = 'execute-issue-manager-boundary';
   const option = (flag: string) => retainedLaunchOption(context, flag);
   const profile = option('--profile');
   const cdp = option('--cdp');
@@ -514,7 +516,7 @@ function classifyObservationTerminal(
     || invocation !== context.invocationId || !profile || !cdp
     || !['launcher_started_at', 'handoff_committed_at', 'terminal_at'].every((key) =>
       Number.isFinite(Date.parse(text(value[key]))))) {
-    return defect(context, producer, 'not an exact named observation recovery terminal for the retained launch');
+    return defect(context, producer, TERMINAL_SCHEMA + ': not an exact named observation recovery terminal for the retained launch');
   }
   const recovery = observationRecovery({
     ...value,
@@ -523,7 +525,7 @@ function classifyObservationTerminal(
     configured_profile_key: configuredProfileKey(profile, cdp),
     conversation_id: value.conversation_locator,
   }, context, producer);
-  return recovery ?? defect(context, producer, 'retained execute stage or original launch inputs do not match the terminal');
+  return recovery ?? defect(context, producer, TERMINAL_SCHEMA + ': retained execute stage or original launch inputs do not match the terminal');
 }
 
 /** Not-sent: no Send was made or attempted, so a fresh invocation cannot duplicate one. */
