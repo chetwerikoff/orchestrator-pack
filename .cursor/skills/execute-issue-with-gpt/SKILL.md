@@ -90,11 +90,18 @@ first Browser-GPT side effect it reads both:
 - [`docs/browser-gpt-turn-runbook.md`](../../../docs/browser-gpt-turn-runbook.md).
 Every manager-facing turn-driver, page-probe, and review-runner result is
 projected through the single shared #2078/#2081 four-outcome boundary before the
-manager acts on it. Execute-Issue boundary actions are limited to the three
-read-only reconciliation kinds; the boundary never emits `--new-chat`, a fresh
-conversation, reviewer resend, or another ChatGPT-send-capable argv. Send
-authority remains exclusively with the existing runbook send/no-resend/final-
-revalidation gates. A boundary outcome never becomes manager
+manager acts on it. The three Execute-Issue reconciliation kinds remain
+read-only. Only the [named observation-uncertain exception](../../../docs/browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942)
+additionally admits `execute-harvest-owned-turn` with the validated exact
+original-invocation harvest argv (no Send), or selects the existing stage-owned
+`fresh-execution-invocation` when no recoverable owned conversation exists.
+Consume that operation under the shared exception and the execution runbook's
+live-target prompt contract; keep target/ref/head/scope checks, effect adoption,
+competing-author exclusions and no stale-input replay. The boundary never emits
+arbitrary producer argv, `--new-chat`, reviewer resend, or another
+ChatGPT-send-capable argv. Send authority remains exclusively with the existing
+runbook send/no-resend/final-revalidation gates, including the named exception.
+A boundary outcome never becomes manager
 `worker_done --outcome failed`.
 
 For every **manager-authored** initial, implementation/fixer, product-error same-conversation, or authorized fresh-chat execution turn, carry the exact live Issue URL and the latest GitHub-observed Issue-bound PR URL plus 40-hex head baseline when present. Otherwise use the proven Issue-owned remote branch/head or explicitly report `PR: none` and no observed remote work/head. A bare fleet-wake notification is not a continuation prompt or permission to send: expand it only after existing GitHub-first reconciliation and Browser-GPT send/no-resend authority permits a new turn. The [execution runbook](../../../docs/chatgpt-task-execution-runbook.md#per-turn-execution-contract) owns the **single literal advisory executor footer**, the exact-context examples, and the rule that authoritative owned-turn attribution/settlement precedes any model-reported task-status claim. Do not introduce another acceptance classifier or treat a bad footer as grounds to re-send or discard independently verified Issue-bound GitHub work.

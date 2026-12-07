@@ -11,6 +11,9 @@ const runbook = readFileSync(
 const skill = readFileSync(
   fileURLToPath(new URL('../../.cursor/skills/execute-issue-with-gpt/SKILL.md', import.meta.url)), 'utf8',
 );
+const executionRunbook = readFileSync(
+  fileURLToPath(new URL('../../docs/chatgpt-task-execution-runbook.md', import.meta.url)), 'utf8',
+);
 const recovery = runbook.split('### Same-invocation recovery\n')[1]
   ?.split('### Diagnostic recurrence journal\n')[0] ?? '';
 
@@ -116,6 +119,16 @@ describe('Issue #2827: documented uncertain-turn manager recovery', () => {
     expect(named).toContain('is a prerequisite');
     expect(named).toContain('no stale-input replay');
     expect(skill).toContain('named authoritative observation-uncertain terminal');
+    const perTurn = executionRunbook.split('## Per-turn execution contract')[1]
+      ?.split('### Exact context in every manager-authored execution prompt')[0] ?? '';
+    expect(perTurn).toContain('named-observation-uncertain-exception-2942');
+    expect(perTurn).toContain('validated original-invocation harvest (no Send)');
+    expect(perTurn).toMatch(/without independent positive settlement of the\s+previous invocation/u);
+    const managerContract = skill.split('## Manager contract')[1]
+      ?.split('For every **manager-authored**')[0] ?? '';
+    expect(managerContract).toContain('named-observation-uncertain-exception-2942');
+    expect(managerContract).toContain('execute-harvest-owned-turn');
+    expect(managerContract).toContain('fresh-execution-invocation');
   });
 
   it('admits one distinct fresh new-chat intent only after deadline and positive death/idle evidence for other cases', () => {

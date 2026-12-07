@@ -148,6 +148,15 @@ target/envelope, partial binding, expired observer/grace window and
 unchanged HEAD alone preserve the incumbent, cannot count as a failure
 streak or authorize another user turn/fresh chat. Use a distinct available
 owned read/harvest, GitHub-first and existing supervisor identity recovery.
+The sole exception to the preceding observation-specific settlement requirements
+is the [named observation-uncertain exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942):
+consume its validated original-invocation harvest (no Send) or, when no
+recoverable owned conversation exists, its existing stage-owned fresh
+live-target new-chat operation without independent positive settlement of the
+previous invocation. Keep ordinary live target/ref/head/scope checks, effect
+adoption and competing-author exclusions; no stale-input replay, arbitrary
+producer argv or blind same-chat Send. All other cases retain the generic
+settlement and send/no-resend gates.
 The workflow is completion-driven, not iteration-count-driven.
 
 ### Exact context in every manager-authored execution prompt

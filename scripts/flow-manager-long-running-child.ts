@@ -1821,6 +1821,9 @@ async function finalizeCandidatePath(
     const retentionDiagnostics = new Set([
       'send_transport_error', 'owned_generation_stop_not_attempted_authority_absent',
       'observation_route_only', 'composer_unknown', 'owned_tab_cleanup_unconfirmed',
+      // These are expected retirement refusals only for the exact retained
+      // unharvested invocation; neither grants Stop or close authority.
+      ...(retainedWithoutSettlement ? ['stop_visible', 'frozen_ownership_unproven'] : []),
     ]);
     const independentIncident = candidate.journal_write_failed || candidate.retirement_cleanup_required
       || candidate.predecessor_cleanup_status === 'cleanup_unconfirmed'

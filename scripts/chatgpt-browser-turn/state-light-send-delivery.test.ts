@@ -1056,8 +1056,9 @@ describe('production attempted-send result and durable envelope', () => {
 
   it.each((['click', 'enter'] as const).flatMap((transport) =>
     (['witness_then_throw', 'throw_no_witness', 'return_no_witness', 'pre_dispatch'] as const)
-      .map((scenario) => ({ transport, scenario })),
-  ))('preserves $transport dispatch authority: $scenario', async ({ transport, scenario }) => {
+      .flatMap((scenario) => (scenario === 'witness_then_throw' ? [false, true] : [false])
+        .map((generating) => ({ transport, scenario, generating }))),
+  ))('preserves $transport dispatch authority: $scenario (generating=$generating)', async ({ transport, scenario, generating }) => {
       const invocationId = randomUUID();
       const profile = join(root, 'profile');
       const cdp = 'http://127.0.0.1:9222';
@@ -1074,6 +1075,7 @@ describe('production attempted-send result and durable envelope', () => {
         if (scenario === 'witness_then_throw') users.push({ role: 'user', text });
         if (scenario.includes('throw')) throw Object.assign(new Error('locator.click: Timeout 5000ms exceeded after dispatch'), { name: 'TimeoutError' });
       });
+      const stopClick = vi.fn(async () => undefined);
       const composer = scalarLocator({
         count: vi.fn(async () => 1),
         fill: vi.fn(async (value: string) => { text = value; }),
@@ -1090,6 +1092,11 @@ describe('production attempted-send result and durable envelope', () => {
         locator: vi.fn((selector: string) => {
           if (selector === COMPOSER_SELECTOR) return composer;
           if (selector === SEND_BUTTON_SELECTOR) return scalarLocator({ count: async () => transport === 'click' ? 1 : 0, click: send });
+          if (selector === RENDERED_STOP_BUTTON_SELECTOR) return scalarLocator({
+            count: async () => generating && attempts > 0 ? 1 : 0,
+            isVisible: async () => generating && attempts > 0,
+            click: stopClick,
+          });
           if (selector === MESSAGE_NODE_SELECTOR) {
             if (scenario !== 'pre_dispatch') {
               return Object.assign(collectionLocator(users), {
@@ -1099,7 +1106,7 @@ describe('production attempted-send result and durable envelope', () => {
                     domIndex, complete: true, completionReady: message.role === 'assistant', continuationVisible: false,
                   })),
                   pageTurnEvidence: {
-                    generationInProgress: false, observedAssistantNodes: 0,
+                    generationInProgress: generating && attempts > 0, observedAssistantNodes: 0,
                     continueGeneratingVisible: false,
                   },
                 })),
@@ -1138,6 +1145,17 @@ describe('production attempted-send result and durable envelope', () => {
           expect(observation.send_count).toBeUndefined();
           expect(observation.send_witness).toBe('none');
         }
+      }
+      if (generating) {
+        // Stop becomes visible only after the unique owned marker lands.
+        // Require the actual retirement refusal, not a synthetic envelope.
+        expect(result).toMatchObject({
+          state: 'observation_uncertain', cause: 'post_send_absolute_deadline_elapsed',
+          send_count: 1, cleanup: 'unconfirmed',
+        });
+        expect(result.incidents).toContain('stop_visible');
+        expect(result.incidents).toContain('owned_tab_cleanup_unconfirmed');
+        expect(stopClick).not.toHaveBeenCalled();
       }
       if (scenario === 'throw_no_witness') {
         // The click/Enter exception is a diagnostic, not proof that no Send happened.
