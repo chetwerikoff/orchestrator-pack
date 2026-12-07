@@ -1921,6 +1921,40 @@ export const POST_SEND_PROOF_VETO_CAUSES: ReadonlySet<string> = new Set([
   'post_send_absolute_deadline_elapsed',
 ]);
 
+// #2942: only the named observation-settlement paths select a new operation.
+export function isObservationRecoveryCause(cause: string | undefined): boolean {
+  return cause !== undefined && [
+    'fresh_conversation_owner_unproven',
+    'fresh_send_fetch_failed',
+    'owned_conversation_recovery_census_failed',
+    'owned_carrier_unproven',
+    'transcript_continuity_unproven',
+    'post_send_absolute_deadline_elapsed',
+    'conversation_unavailable',
+  ].includes(cause);
+}
+
+export function originalInvocationHarvestArgv(
+  cdp: string, profile: string, invocationId: string, output: string,
+): string[] {
+  return ['npm', 'run', '--silent', 'browser-gpt-page-probe', '--', 'harvest',
+    '--cdp', cdp, '--profile', profile, '--invocation-id', invocationId, '--output', output];
+}
+
+/** Render only the locally constructed argv, never producer-supplied shell syntax. */
+export function renderObservationHarvest(argv: readonly string[]): string {
+  return argv.map((part) => /^[A-Za-z0-9_./:@=-]+$/u.test(part)
+    ? part : "'" + part.replaceAll("'", "'\\''") + "'").join(' ');
+}
+
+export function freshObservationRecoveryAction(target: BoundGithubTarget | undefined): string {
+  return target
+    ? 'fresh-execution-invocation: existing stage owner prepares one fresh new-chat turn for '
+      + target.repo + '#' + target.number + ' (' + target.kind + ') from the live GitHub baseline; '
+      + 'adopt already-published work, preserve competing-author exclusions and the original Page; do not replay old input.'
+    : 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.';
+}
+
 export function isPostSendProofVeto(state: string, cause: string | undefined): boolean {
   return (state === 'observation_uncertain' || state === 'no_reply')
     && cause !== undefined
@@ -7166,8 +7200,9 @@ async function runTurnCore(
             result: compactResult(
               'observation_uncertain', 'invocation', cause,
               invocationId, profileKey, sendCount, pollCount, navigation, incidents,
-              { send_attempted: true, next_action: githubFirstOwnerRecoveryNextAction(boundGithubTarget())
-                + ' POSSIBLY_DELIVERED: preserve the original Page; no resend or replacement of a possibly delivered request; page-probe is diagnostic, not physical Send proof.' },
+              { send_attempted: true, next_action: isObservationRecoveryCause(cause)
+                ? freshObservationRecoveryAction(boundGithubTarget())
+                : githubFirstOwnerRecoveryNextAction(boundGithubTarget()) },
               journalWriteFailed,
             ),
           };
@@ -7398,8 +7433,7 @@ async function runTurnCore(
           'observation_uncertain', 'invocation', 'fresh_conversation_owner_unproven',
           invocationId, profileKey, sendCount, pollCount, navigation, incidents,
           { ...(sendAttempted ? { send_attempted: true } : {}),
-            next_action: githubFirstOwnerRecoveryNextAction(boundGithubTarget())
-              + ' POSSIBLY_DELIVERED: preserve the original Page; no resend or replacement of a possibly delivered request; page-probe is diagnostic, not physical Send proof.' },
+            next_action: freshObservationRecoveryAction(boundGithubTarget()) },
           journalWriteFailed,
         ),
       };
@@ -7573,7 +7607,30 @@ async function runTurnCore(
         const owned = observedCompletedReply && sendCount >= 1 ? observedCompletionStillOwned() : null;
         if (owned) return publishObservedCompletion(observedCompletedReply, owned);
         const cause = uncertainCause || 'post_send_absolute_deadline_elapsed';
-        incident('post_send_observation_error', cause, 'terminal_cleanup_no_resend');
+        const originalObservation = (() => {
+          try { return readStateLightTurnObservation(profileKey, invocationId); }
+          catch { return undefined; }
+        })();
+        const landed = sendCount === 1 && (originalObservation?.owned_marker_confirmed === true
+          || originalObservation?.send_witness === 'owned_marker');
+        // Retain the actual previously owned URL, never the merely observed project surface.
+        const ownedLocator = (targetChatUrl || ownedConversationUrl)
+          ? observedCompletionStillOwned()?.conversationId : undefined;
+        const recoverableLocator = ownedLocator && originalObservation
+          && isSupportedChatGptConversationUrl(ownedLocator)
+          && (!originalObservation.conversation_url
+            || ownedConversationIdentityMatches(originalObservation.conversation_url, ownedLocator))
+          ? ownedLocator : undefined;
+        const action = recoverableLocator
+          ? renderObservationHarvest(originalInvocationHarvestArgv(
+            config.cdp, config.profile, invocationId, resolve(requireOption(args, 'output')),
+          ))
+          : freshObservationRecoveryAction(boundGithubTarget());
+        // Physical landing alone does not publish a reply. Only this deadline
+        // observation incident is suppressed; earlier independent incidents remain.
+        if (cause !== 'post_send_absolute_deadline_elapsed' || !landed) {
+          incident('post_send_observation_error', cause, 'terminal_cleanup_no_resend');
+        }
         return {
           page, browser,
           result: compactResult(
@@ -7582,7 +7639,10 @@ async function runTurnCore(
             sendCount, pollCount, navigation, incidents,
             { ...(sendAttempted ? { send_attempted: true } : {}),
               ...(sendCount > 0 || sendAttempted
-                ? { next_action: githubFirstOwnerRecoveryNextAction(boundGithubTarget()) } : {}) },
+                ? isObservationRecoveryCause(cause)
+                  ? { ...(recoverableLocator ? { conversation_id: recoverableLocator } : {}), next_action: action }
+                  : { next_action: githubFirstOwnerRecoveryNextAction(boundGithubTarget()) }
+                : {}) },
             journalWriteFailed,
           ),
         };
@@ -8818,7 +8878,9 @@ async function runTurnCore(
                 cleanupAction: 'preserve',
                 result: compactResult(
                   'observation_uncertain', 'invocation', 'fresh_conversation_owner_unproven',
-                  invocationId, profileKey, sendCount, pollCount, navigation, incidents, {},
+                  invocationId, profileKey, sendCount, pollCount, navigation, incidents,
+                  { ...(sendAttempted ? { send_attempted: true } : {}),
+                    next_action: freshObservationRecoveryAction(boundGithubTarget()) },
                   journalWriteFailed,
                 ),
               };

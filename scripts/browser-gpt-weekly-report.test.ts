@@ -50,7 +50,7 @@ function mergePr(pr: number, branch: string, path: string, title: string, date: 
 }
 
 interface Env {
-  run: string; attempt?: string; at: string; outcome: 'success' | 'incident';
+  run: string; attempt?: string; at: string; outcome: 'success' | 'incident' | 'recoverable';
   incident?: string; cause?: string; extraFields?: Record<string, unknown>;
 }
 
@@ -162,7 +162,9 @@ beforeAll(() => {
   put(primary, 'e16-terminal.json', envelope({ run: 'r16', at: '2026-11-04T13:00:00Z', outcome: 'incident', incident: 'owner:private', cause: 'owner_private_field' }));
   // Window start boundary (start = 2026-11-03T12:00Z).
   put(primary, 'e12-terminal.json', envelope({ run: 'r12', at: '2026-11-03T11:59:59Z', outcome: 'incident', incident: 'before_start_excluded' }));
-  put(primary, 'e13-terminal.json', envelope({ run: 'r13', at: '2026-11-03T12:00:00Z', outcome: 'success' }));
+  put(primary, 'e13-terminal.json', envelope({ run: 'r13', at: '2026-11-03T12:00:00Z', outcome: 'recoverable',
+    cause: 'post_send_absolute_deadline_elapsed', extraFields: { turn_result_state: 'observation_uncertain',
+      next_action: 'fresh-execution-invocation: existing stage owner' } }));
   // Identical duplicate of e3 in the extra root counts once.
   put(extra, 'e3-copy-terminal.json', readFileSync(join(primary, 'e3-terminal.json'), 'utf8'));
   // Conflicting duplicate identity is excluded.

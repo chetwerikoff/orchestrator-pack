@@ -704,7 +704,7 @@ export interface TerminalEnvelopeEvent {
   readonly attemptIdentity?: string;
   readonly handoffReceiptPath?: string;
   readonly terminalAt?: string;
-  readonly lifecycleOutcome?: 'incident' | 'success';
+  readonly lifecycleOutcome?: 'incident' | 'success' | 'recoverable';
   readonly turnResultState?: string;
   /** Separate native turn_result_cause; do not forward raw human text to a pane. */
   readonly turnResultCause?: string;
@@ -766,6 +766,10 @@ export function listTerminalEnvelopes(
           ...(typeof envelope.handoff_receipt_path === 'string' ? { handoffReceiptPath: envelope.handoff_receipt_path } : {}),
           ...(typeof envelope.terminal_at === 'string' ? { terminalAt: envelope.terminal_at } : {}),
           ...(envelope.lifecycle_outcome === 'incident' || envelope.lifecycle_outcome === 'success'
+            || (envelope.lifecycle_outcome === 'recoverable' && envelope.delivery === 'landed'
+              && envelope.turn_result_state === 'observation_uncertain'
+              && envelope.turn_result_cause === 'post_send_absolute_deadline_elapsed'
+              && envelope.incident === undefined && typeof envelope.next_action === 'string' && envelope.next_action.trim())
             ? { lifecycleOutcome: envelope.lifecycle_outcome } : {}),
           ...(typeof envelope.turn_result_state === 'string' ? { turnResultState: envelope.turn_result_state } : {}),
           ...(typeof envelope.turn_result_cause === 'string' && envelope.turn_result_cause.length > 0
@@ -2196,10 +2200,13 @@ function gptTerminalResolution(
     const event = associated[0]!;
     // The producer's mandatory lifecycle field is required; a result state
     // alone (partial or competing artifact) never grants completion.
-    const settledOutcome = event.lifecycleOutcome === 'success' || event.lifecycleOutcome === 'incident';
+    const recoverable = event.lifecycleOutcome === 'recoverable' && event.delivery === 'landed'
+      && event.turnResultState === 'observation_uncertain'
+      && event.turnResultCause === 'post_send_absolute_deadline_elapsed';
+    const settledOutcome = event.lifecycleOutcome === 'success' || event.lifecycleOutcome === 'incident' || recoverable;
     const contradicts = (event.lifecycleOutcome === 'success' && failureTerminalEnvelope(event))
       || (event.lifecycleOutcome === 'incident' && event.turnResultState === 'ok')
-      || (typeof event.turnResultState === 'string'
+      || (!recoverable && typeof event.turnResultState === 'string'
         && /^(?:pending|running|in_progress|unknown|unverified|observation_uncertain)$/iu.test(event.turnResultState))
       // Success never infers an ok result from a missing recorded turn-result state.
       || (event.lifecycleOutcome === 'success' && !event.turnResultState);
