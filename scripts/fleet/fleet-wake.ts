@@ -2,7 +2,7 @@
 import '../toolchain/native-entrypoint-preflight.ts';
 import { createHash } from 'node:crypto';
 import { runProcessSync } from '../kernel/subprocess.ts';
-import { appendFileSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import {
   PACK_REVIEW_ACTIVE_STATUSES,
   PACK_REVIEW_TERMINAL_STATUSES,
   isPackReviewRunStale,
+  terminalizePackReviewStaleRun,
   packReviewRunGraceElapsed,
   listPackReviewRunRecordsRaw,
   resolvePackReviewRunStoreRoot,
@@ -117,8 +118,8 @@ export interface FleetWakeStateStore extends FleetPollingStore {
   readStalledSeen?(): string | null;
   writeStalledSeen?(urls: string): void;
   hasParkedWakeEvent(key: string): boolean;
-  /** Recognizes legacy marks that extended a key with a recipient suffix. */
-  hasParkedWakeEventPrefix?(prefix: string): boolean;
+  /** Recognizes legacy marks, optionally matching their exact fact suffix and retry eligibility. */
+  hasParkedWakeEventPrefix?(prefix: string, suffix?: string): boolean;
   readParkedWakeEventStatus(key: string): 'sent' | 'attempted_unverified' | undefined;
   markParkedWakeEvent(key: string, status?: 'sent' | 'attempted_unverified'): void;
   /** Clear only a deterministically refused Wake, before its second Enter. */
@@ -309,14 +310,16 @@ export class FileFleetWakeStateStore extends FileFleetStateStore implements Flee
     } catch { return true; }
   }
 
-  hasParkedWakeEventPrefix(prefix: string): boolean {
+  hasParkedWakeEventPrefix(prefix: string, suffix?: string): boolean {
     let entries;
     try { entries = readdirSync(this.root, { withFileTypes: true }); }
     catch { return false; }
     for (const entry of entries) {
       if (!entry.isFile() || !/^parked-wake-[0-9a-f]{32}\.mark$/u.test(entry.name)) continue;
       try {
-        if ((readFileSync(join(this.root, entry.name), 'utf8').split('\n', 1)[0] ?? '').startsWith(prefix)) return true;
+        const key = readFileSync(join(this.root, entry.name), 'utf8').split(/\r?\n/u, 1)[0] ?? '';
+        if (key.startsWith(prefix) && (suffix === undefined
+          || (key.endsWith(suffix) && this.hasParkedWakeEvent(key)))) return true;
       } catch { return true; } // An unreadable mark is uncertain, never evidence of freshness.
     }
     return false;
@@ -1355,6 +1358,18 @@ function freshSendSafePane(
   } catch { return false; }
 }
 
+/** The already-selected parked recipient needs only its native pane and unchanged own park. */
+function freshOwnPark(pane: FleetPaneObservation, current: readonly FleetTerminal[], executor: OrcaExecutor): boolean {
+  if (!pane.incarnationId || !pane.wait) return false;
+  const matches = current.filter((row) => terminalsIdentity(row) === terminalsIdentity(pane)
+    && row.status?.toLowerCase() !== 'exited');
+  if (matches.length !== 1) return false;
+  const native = matches[0]!;
+  if (/^(?:bash|zsh|sh|fish|dash|ksh|shell)(?:\s|$|[-:])/iu.test(native.title.trim())
+    || /^(?:shell|non[-_ ]?agent|none|bash|zsh|sh)$/iu.test(native.agentIdentity?.trim() ?? '')) return false;
+  return ownFinalPark(readFleetScreen(pane.handle, executor), pane.wait);
+}
+
 /** Multiple landed facts for the same manager collapse to one re-check per tick. */
 async function wakeAssignedIssueManagers(
   options: FleetAlarmTickOptions,
@@ -1405,20 +1420,14 @@ async function wakeAssignedIssueManagers(
     const keys = [...new Set(validFacts.map((fact) => `${fact.kind}:${fact.id}`))].sort();
     if (keys.length === 0) continue;
     const digest = createHash('sha256').update(JSON.stringify(keys)).digest('hex');
-    const key = `issue:${issue}:${bound.pane.handle}:${bound.pane.incarnationId}:${bound.assignment.assignmentId}:${bound.assignment.generation}:${digest}`;
-    if (store.hasParkedWakeEvent(key)) continue;
+    const prefix = `issue:${issue}:${bound.pane.handle}:${bound.pane.incarnationId}:`;
+    const key = prefix + digest;
+    // Old marks included assignmentId and generation. Preserve their suppression
+    // (including the existing attempted-mark retry window) on this same pane/fact.
+    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest)) continue;
     const freshOwner = (): boolean => {
-      try {
-        const current = listFleetTerminals(executor);
-        const active = boundIssueManager(repository, options.config.projectId, issue, observations,
-          current, executor, assignmentsFrom());
-        return Boolean(active && active.pane.handle === bound.pane.handle
-          && active.pane.incarnationId === bound.pane.incarnationId
-          && active.assignment.assignmentId === bound.assignment.assignmentId
-          && active.assignment.generation === bound.assignment.generation
-          && active.assignment.bindingKey === bound.assignment.bindingKey
-          && freshSendSafePane(bound.pane, current, options, executor, store));
-      } catch { return false; }
+      try { return freshOwnPark(bound.pane, listFleetTerminals(executor), executor); }
+      catch { return false; }
     };
     const message = `Wake: Issue #${issue} published GitHub facts changed (${keys.length}) - re-check exact Issue, current PR/head and reviews; do not infer completion`;
     await sendMarkedUnitMessage(store, key, bound.pane, 'unit', message, executor, sleepMs, log, counts, freshOwner);
@@ -2123,6 +2132,7 @@ async function wakeOriginalTerminalFailures(
     const currentOwner = (): boolean => {
       try {
         const current = listFleetTerminals(executor);
+        if (owner.pane.state === 'PARKED') return freshOwnPark(owner.pane, current, executor);
         const updated = nativeReceiptLaunchingOwner(event, options, observations,
           current, executor, readAssignments());
         return updated?.pane.handle === owner.pane.handle
@@ -3094,6 +3104,12 @@ function defaultSleep(milliseconds: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
 }
 
+/** Bound systemd's actual append-open regular-file sink without replacing its inode. */
+export function capFleetWakeLog(fd: number, maxBytes = 16 * 1024 * 1024): void {
+  const stat = fstatSync(fd);
+  if (stat.isFile() && stat.size >= maxBytes) ftruncateSync(fd, 0);
+}
+
 /** Every fleet-wake journal line starts with its ISO-8601 UTC emission time. */
 function stdoutLog(line: string): void {
   // Interpolated evidence (e.g. a filename) must never start an unprefixed physical line.
@@ -3337,7 +3353,7 @@ function readSelectedProjectReviewRuns(options: FleetAlarmTickOptions): {
 }
 
 async function reconcileSelectedProjectStaleReviews(
-  options: FleetAlarmTickOptions, store: FleetWakeStateStore, log: (line: string) => void,
+  options: FleetAlarmTickOptions, log: (line: string) => void,
 ): Promise<void> {
   const selected = readSelectedProjectReviewRuns(options);
   if (!selected) return;
@@ -3345,16 +3361,16 @@ async function reconcileSelectedProjectStaleReviews(
   const eligible = records.filter((record) => record.reviewRound?.reviewer === 'gpt'
     && isPackReviewRunStale(record));
   for (const run of eligible) {
-    const key = 'stale-review-settled:' + createHash('sha256').update(JSON.stringify([
-      target.projectId, target.repository.toLowerCase(), resolve(target.primaryRoot), run.prNumber, run.id,
-    ])).digest('hex');
-    if (store.hasParkedWakeEvent(key)) continue;
     let pull: NativePull | undefined;
     try { pull = (options.readNamedPull ?? readNativePull)(target.repository, run.prNumber); }
     catch { /* Unknown is not terminal evidence; retain incumbent reconciliation. */ }
     if (pull?.number === run.prNumber && (pull.state === 'closed' || pull.merged)) {
-      store.markParkedWakeEvent(key);
-      log('pack-review stale run settled PR #' + run.prNumber + ' (closed or merged)');
+      // Legacy fleet settlement marks are not a persisted run outcome. The
+      // canonical store rechecks staleness and settles unfinished source slots.
+      const settled = terminalizePackReviewStaleRun(run.id, { projectId: target.projectId, storeRoot });
+      if (settled.changed && PACK_REVIEW_TERMINAL_STATUSES.has(settled.run.status)) {
+        log('pack-review stale run settled PR #' + run.prNumber + ' (closed or merged)');
+      }
       continue;
     }
     // Reconcile will independently re-check stale PID + heartbeat grace,
@@ -3896,7 +3912,7 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
     // Covers missing/unreadable coordinator and every early return, without
     // introducing a separate scheduler or an ahead-of-events network wait.
     try {
-      await reconcileSelectedProjectStaleReviews(options, store, log);
+      await reconcileSelectedProjectStaleReviews(options, log);
     } catch (error) {
       log(`pack-review stale reconcile unresolved: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -3973,6 +3989,14 @@ export async function runFleetWakeLoop(
 ): Promise<never> {
   const sleepMs = dependencies.sleepMs ?? defaultSleep;
   const log = dependencies.log ?? stdoutLog;
+  const capLogs = (): void => {
+    if (dependencies.log) return; // Injected loggers own their own sink.
+    for (const fd of [1, 2]) {
+      try { capFleetWakeLog(fd); }
+      catch { /* Logging must not stop fleet delivery if its sink is unavailable. */ }
+    }
+  };
+  capLogs();
   log(`start ${config.projectId} interval=${config.intervalSeconds}s`);
   let startupWakePending = true;
   while (true) {
@@ -4033,6 +4057,7 @@ export async function runFleetWakeLoop(
         if (startupEligible) recordFleetDefect({ ...dependencies, config }, log, 'coordinator_delivery_uncertain', 'startup_wake');
       }
     }
+    capLogs();
     await sleepMs(config.intervalSeconds * 1_000);
   }
 }
