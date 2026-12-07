@@ -1212,6 +1212,12 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(sweep(screen)).toMatchObject({ state: 'PARKED', wait: gate, ownParkObservation: gate });
   });
 
+  it('Issue #2949: a saved OpenCode screen with a wrapped border and footer stays PARKED', () => {
+    const screen = readFileSync(new URL('./fixtures/b2-2942-opencode-footer-wrap-screen.txt', import.meta.url), 'utf8');
+    expect(lastFleetParkedLine(screen)).toBe('PARKED on CI on bfcf9c94b20a52bbfbb4b597bf762ffea8b875d7');
+    expect(classifyFleetPane(screen, native.handle, new MemoryPollingStore())).toBe('PARKED');
+  });
+
   it('a gutter message directly above the composer rows stays incoming and supersedes the park', () => {
     const lines = frame('     ' + gate).split('\n');
     const at = lines.findIndex((line) => line.includes('~/orca/workspaces'));
