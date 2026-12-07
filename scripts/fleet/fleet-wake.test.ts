@@ -3219,7 +3219,11 @@ describe('Issue #2556 stale-only selected-project pack-review fleet backstop', (
         const created = createPackReviewRun({
           projectId: 'orchestrator-pack', storeRoot, prNumber, headSha: 'a'.repeat(40),
           trustedPackRoot: primary, sourceRepoRoot: primary, canonicalRepository: repository,
-          resolvedReviewer: 'gpt', reviewRound: {
+          resolvedReviewer: 'gpt',
+          accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+          reviewCycleId: `cycle-fixture-2941-${prNumber}`, logicalRoundOrdinal: 1, logicalRoundCap: 1,
+          boundIssueSnapshotDigest: 'a'.repeat(64),
+          reviewRound: {
             schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T1', roundOrdinal: 1,
             accountingVersion: PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
             cardinality: 1, issueNumber: prNumber, boundIssueSnapshotDigest: 'a'.repeat(64),
