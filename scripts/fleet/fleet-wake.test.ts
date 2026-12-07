@@ -3870,7 +3870,7 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
     }
   });
 
-  it.each([false, true])('#2941 Issue-directed unreadable legacy mark is diagnosed without replay (matching=%s)', async (matching) => {
+  it.each([false, true])('#2941 Issue-directed unreadable legacy mark does not withhold the wake (matching=%s)', async (matching) => {
     const root = mkdtempSync(join(tmpdir(), 'fleet-2941-mark-unreadable-'));
     try {
       const store = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
@@ -3888,17 +3888,16 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
           throw Object.assign(new Error('synthetic mark read failure'), { code: 'EACCES' });
         }
       };
-      for (let tickNumber = 0; tickNumber < 2; tickNumber += 1) {
-        const withheld = await invoke({ store });
-        expect(texts(withheld.calls)).toHaveLength(0);
-        expect(withheld.logs).toContain('Issue-directed Wake withheld: legacy mark unreadable; dedupe uncertain for #' + issue + ' (' + name + ')');
-      }
-      expect(failures).toBeGreaterThanOrEqual(2);
+      const delivered = await invoke({ store });
+      expect(texts(delivered.calls)).toHaveLength(1);
+      expect(delivered.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
+      expect(texts((await invoke({ store })).calls)).toHaveLength(0);
+      expect(failures).toBeGreaterThanOrEqual(1);
       parkedMarkReadFault.beforeRead = undefined;
       expect(store.readParkedWakeEventStatus(key)).toBe('sent');
       const restarted = new FileFleetWakeStateStore('orchestrator-pack', { XDG_RUNTIME_DIR: root });
       const recovered = await invoke({ store: restarted });
-      expect(texts(recovered.calls)).toHaveLength(matching ? 0 : 1);
+      expect(texts(recovered.calls)).toHaveLength(0);
       expect(recovered.logs.some((line) => line.includes('legacy mark unreadable'))).toBe(false);
       expect(texts((await invoke({ store: restarted })).calls)).toHaveLength(0);
       const changedFacts = () => [githubFact('comment-1'), githubFact('comment-2'), githubFact('comment-3')];
@@ -3908,6 +3907,43 @@ describe('Issue #2661 r08 B4 exact published fact and original receipt wakes', (
       parkedMarkReadFault.beforeRead = undefined;
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('#2941 pending manager Reminder survives an assignment rebind while the same pane remains parked', async () => {
+    const store = new MemoryWakeStore();
+    const rebound = { ...assignment, taskId: 'task-2661-rebound', bindingKey: 'dispatch-2661-rebound',
+      assignmentId: 'assignment-2661-rebound', generation: assignment.generation + 1 };
+    let workerShowCount = 0;
+    let switchAfterSelection = false;
+    let active = assignment;
+    const screens = { [manager.handle]: 'PARKED on GPT turn inv-mgr334' };
+    const base = fakeOrca(screens, [], [manager]);
+    const executor: OrcaExecutor = (args) => {
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        const result = commandResult(JSON.stringify({ ok: true, result: {
+          dispatch: { id: active.bindingKey, taskId: active.taskId, status: 'dispatched' },
+          terminal: manager, observation: { status: 'live', exactWorker: true },
+        } }));
+        if (switchAfterSelection && ++workerShowCount === 1) active = rebound;
+        return result;
+      }
+      return base(args);
+    };
+    const run = (now: number) => invoke({ store, screens, executor, now: () => now,
+      readCurrentAssignments: () => [active],
+      listPublishedIssueFacts: () => [],
+      listTerminalEnvelopes: () => [],
+    });
+
+    expect(texts((await run(0)).calls)).toHaveLength(0);
+    switchAfterSelection = true;
+    workerShowCount = 0;
+    const reminder = await run(1_800_000);
+    expect(active).toBe(rebound);
+    expect(texts(reminder.calls)).toHaveLength(1);
+    expect(texts(reminder.calls)[0]!.join(' ')).toContain('Reminder: parked 30 min');
+    expect(texts(reminder.calls)[0]!.join(' ')).toContain('re-check the named producer');
+    expect(texts((await run(1_800_000)).calls)).toHaveLength(0);
   });
 
   it('rejects other Issue, duplicate assignment and mismatched native incarnation even if titles look related', async () => {

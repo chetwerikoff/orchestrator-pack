@@ -338,7 +338,10 @@ export class FileFleetWakeStateStore extends FileFleetStateStore implements Flee
     }
     if (unreadable !== undefined) {
       onUnreadable?.(unreadable);
-      return true;
+      // An unreadable legacy mark cannot establish that this Issue fact was
+      // already delivered. Let the current fact proceed; its current mark will
+      // suppress subsequent ticks even if the legacy file stays unreadable.
+      return false;
     }
     return false;
   }
@@ -1442,8 +1445,7 @@ async function wakeAssignedIssueManagers(
     const key = prefix + digest;
     // Old marks included assignmentId and generation. Preserve their suppression
     // (including the existing attempted-mark retry window) on this same pane/fact.
-    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest,
-      (name) => log('Issue-directed Wake withheld: legacy mark unreadable; dedupe uncertain for #' + issue + ' (' + name + ')'))) continue;
+    if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest)) continue;
     const freshOwner = (): boolean => {
       try { return freshOwnPark(bound.pane, listFleetTerminals(executor), executor); }
       catch { return false; }
@@ -2586,24 +2588,6 @@ async function wakeNamedParkedProducers(
       } catch { return false; }
     };
     const stillParkedOwner = (): boolean => parkedOwner(false);
-    // The existing pending Reminder additionally re-proves the current manager
-    // Task/Dispatch, assignment generation, native incarnation and final park.
-    const stillBoundManager = (manager: ParkingManager) => (): boolean => {
-      try {
-        if (!parkedOwner(true)) return false;
-        const census = listFleetTerminals(executor);
-        let rows: readonly WorkerAssignmentRecord[] | null;
-        try { rows = readAssignments(); }
-        catch { rows = null; }
-        if (!sameParkingManager(parkingManager(pane, options, census, executor, rows), manager)
-          || !freshSendSafePane(pane, census, options, executor, store)) {
-          log('named Wake withheld for ' + pane.handle
-            + ': manager Task/Dispatch, assignment or pane changed - re-check it on the next tick');
-          return false;
-        }
-        return true;
-      } catch { return false; }
-    };
     let manager: ParkingManager | undefined;
     const needsManager = producer !== undefined && producer.kind !== 'time' && producer.kind !== 'unit'
       && producer.kind !== 'process' && producer.kind !== 'terminal';
@@ -2737,14 +2721,23 @@ async function wakeNamedParkedProducers(
     // wakes only on its exact local wait ending.
     const reminderGate = decision.kind !== 'pending'
       || producer?.kind === 'terminal' || producer?.kind === 'process' ? undefined
-      : needsManager ? (decision.kind === 'pending' && manager ? stillBoundManager(manager) : undefined)
+      : needsManager ? (decision.kind === 'pending' && manager ? () => parkedOwner(true) : undefined)
         : stillParkedOwner;
     if (reminderGate && epoch && Number.isFinite(now) && now >= epoch.since + REMINDER_INTERVAL_MS) {
       const slot = Math.floor((now - epoch.since) / REMINDER_INTERVAL_MS);
       const key = 'reminder:' + pane.handle + ':' + episode + ':' + epoch.since + ':' + slot;
       if (slot >= 1 && !store.hasParkedWakeEvent(key)) {
-        const message = safeUnitReminderText(pane.wait.slice('PARKED on '.length))
-          ?? 'Reminder: parked 30 min - re-check the named producer yourself before continuing';
+        let sameManager = false;
+        if (manager) {
+          try {
+            const current = parkingManager(pane, options, listFleetTerminals(executor), executor, readAssignments());
+            sameManager = sameParkingManager(current, manager);
+          } catch { /* Manager identity chooses reminder wording, never eligibility. */ }
+        }
+        const message = sameManager
+          ? safeUnitReminderText(pane.wait.slice('PARKED on '.length))
+            ?? 'Reminder: parked 30 min - re-check the named producer yourself before continuing'
+          : 'Reminder: parked 30 min - re-check the named producer yourself before continuing';
         await sendMarkedUnitMessage(store, key, pane, 'unit', message,
           executor, sleepMs, log, counts, reminderGate);
       }
