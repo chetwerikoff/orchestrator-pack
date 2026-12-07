@@ -1128,6 +1128,29 @@ describe('fleet alarm', () => {
     expect(sendsTo(rerun.calls, 'mgr')).toHaveLength(0);
   });
 
+  it('Issue #2951: wakes the selected coordinator parked on completed CI exactly once', async () => {
+    const store = new MemoryWakeStore();
+    const head = 'a'.repeat(40);
+    const at = Date.parse('2026-12-07T11:46:00Z');
+    const input = {
+      store,
+      config: config({ selectedRepository: 'chetwerikoff/orchestrator-pack' }),
+      terminals: [terminals[0]!],
+      screens: { coord: 'PARKED on CI on ' + head },
+      listOpenPulls: () => [{ number: 2946, ref: 'fix/ci', sha: head }],
+      readNamedPull: () => ({ number: 2946, headSha: head, state: 'open' as const, merged: false }),
+      checkRunsFinishedAt: (_repository: string, sha: string) => sha === head ? at : undefined,
+    };
+    const first = await tick(input);
+    expect(sends(first.calls)).toHaveLength(1);
+    const sent = sendsTo(first.calls, 'coord');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![sent[0]!.indexOf('--text') + 1]).toBe(
+      `Wake: CI on ${head} finished for PR #2946 (verdict: checks-completed)`);
+    expect(store.readParkedWakeEventStatus(`event:coord:ci:2946:${head}:${at}`)).toBe('sent');
+    expect(sends((await tick(input)).calls)).toHaveLength(0);
+  });
+
   it('C1 routing matrix keeps the STOPPED formatter hint scoped and the assigned fact wake generic', async () => {
     const store = new MemoryWakeStore();
     const now = Date.parse('2026-10-02T12:00:00Z');
