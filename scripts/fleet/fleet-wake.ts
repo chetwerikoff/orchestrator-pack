@@ -3076,7 +3076,7 @@ async function wakePanesOnEvents(
     const coordinatorPull = pulls.find((pull) => pull.sha === coordinatorCiSha);
     // A finished-CI PR with no owner pane still needs a next step: wake the selected coordinator
     // once per head CI finish. The key matches the coordinator CI wake above, so one finish never wakes twice.
-    const wakeCoordinatorUnowned = (pull: { number: number; sha: string }, at: number): void => {
+    const wakeCoordinatorUnowned = (pull: OpenPullHead, at: number): void => {
       if (!coordinator) return;
       const key = `event:${coordinator.handle}:ci:${pull.number}:${pull.sha}:${at}`;
       if (store.hasParkedWakeEvent(key) || wakes.some((wake) => wake.key === key)) return;
