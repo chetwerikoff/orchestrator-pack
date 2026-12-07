@@ -1,4 +1,8 @@
 import { TURN_STATES, type TurnResultV1, type TurnState } from '../chatgpt-browser-turn/contracts.ts';
+import { isAbsolute } from 'node:path';
+import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
+import { isSupportedChatGptConversationUrl } from '../chatgpt-browser-turn/state-light-cancellation.ts';
+import { isObservationRecoveryCause, originalInvocationHarvestArgv, renderObservationHarvest } from '../chatgpt-browser-turn/state-light-turn-base.ts';
 import {
   projectExecutionRecoveryInspect,
   type ExecutionRecoveryInspectEvidence,
@@ -422,6 +426,49 @@ function freshInvocation(
   }));
 }
 
+/** #2942: the caller retains original launch inputs; producer prose is never executed. */
+function observationRecovery(
+  value: JsonRecord, context: ExecuteIssueManagerBoundaryContext, producer: string,
+): ManagerBoundaryEvaluation | null {
+  if (!isObservationRecoveryCause(text(value.cause))
+    || (context.phase !== 'implementation' && context.phase !== 'fixer')) return null;
+  const invocation = text(context.invocationId);
+  if (!invocation || value.invocation_id !== invocation) return null;
+  const originalOption = (flag: string): string => {
+    const argv = context.productionArgv;
+    const i = argv.indexOf(flag);
+    if (i < 0 || i !== argv.lastIndexOf(flag)) return '';
+    const arg = argv[i + 1];
+    return arg && !arg.startsWith('--') ? arg : '';
+  };
+  const profile = originalOption('--profile');
+  const cdp = originalOption('--cdp');
+  const output = originalOption('--output');
+  const boundInvocation = originalOption('--invocation-id');
+  const issue = originalOption('--bound-issue');
+  const repo = originalOption('--repo');
+  const pr = originalOption('--pr');
+  const targetMatches = context.phase === 'fixer'
+    ? repo === context.repository && pr === String(context.prNumber) && !issue
+    : issue === context.repository + '#' + context.issueNumber && !repo && !pr;
+  if (!targetMatches || boundInvocation !== invocation || !isAbsolute(profile)
+    || !isAbsolute(output) || cdp !== text(context.cdp)) return null;
+  const profileKey = configuredProfileKey(profile, cdp);
+  if (value.configured_profile_key !== profileKey
+    || (context.profile !== profile && context.profile !== profileKey)) return null;
+  const url = text(value.conversation_id);
+  const argv = originalInvocationHarvestArgv(cdp, profile, invocation, output);
+  if (value.cause !== 'conversation_unavailable' && isSupportedChatGptConversationUrl(url)
+    && value.next_action === renderObservationHarvest(argv)) {
+    return recoverable(context, producer, 'execute_owned_turn_harvest', managerNextAction({
+      kind: 'execute-harvest-owned-turn', binding: actionBinding(context), argv,
+    }));
+  }
+  // No owned usable locator was projected. The existing stage constructs a
+  // new live-target prompt, not a replay of the original argv or input bytes.
+  return freshInvocation(context, producer, 'execute_fresh_invocation_new_chat', 'new');
+}
+
 /** Not-sent: no Send was made or attempted, so a fresh invocation cannot duplicate one. */
 function neverSent(value: JsonRecord): boolean {
   return value.send_count === 0
@@ -452,7 +499,9 @@ function classifyTurn(
     case 'foreign_activity':
     case 'output_conflict':
       return pause(context, producer, 'external:content_authority_conflict', value, 'resolve the content-authority conflict, then resume the same execute-Issue Dispatch');
-    case 'observation_uncertain':
+    case 'observation_uncertain': {
+      const recovery = observationRecovery(value, context, producer);
+      if (recovery) return recovery;
       if (exactRetainedIssueIdentity(value, context)) {
         return recoverable(context, producer, 'execute_github_first_reconciliation', githubFirstAction(context));
       }
@@ -465,6 +514,7 @@ function classifyTurn(
           value,
           'restore the retained Chrome/CDP surface, then resume the same execute-Issue Dispatch',
         );
+    }
     case 'no_reply':
       // A landed turn whose page shows no reply and no generation is dead: one new chat.
       if (turn.cause === 'dead_turn_page_evidence') {

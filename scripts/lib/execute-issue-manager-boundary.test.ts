@@ -23,7 +23,8 @@ import {
   type ExecuteIssueManagerBoundaryContext,
 } from './execute-issue-manager-boundary.ts';
 import { runExecuteIssueManagerBoundaryCli } from '../execute-issue-manager-boundary.ts';
-import { classifyBrowserGptPageTurnStatus } from '../chatgpt-browser-turn/state-light-turn-base.ts';
+import { classifyBrowserGptPageTurnStatus, originalInvocationHarvestArgv, renderObservationHarvest } from '../chatgpt-browser-turn/state-light-turn-base.ts';
+import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
 import {
   COMPLETION_MODE, HANDOFF_SCHEMA, RECEIPT_LOCATOR_SCHEMA, TERMINAL_SCHEMA,
   invocationReceiptLocatorPath, readInvocationReceiptLocator, runWait,
@@ -104,6 +105,7 @@ describe('execute-Issue manager boundary', () => {
   it('keeps execute next actions closed and read-only', () => {
     expect(MANAGER_NEXT_ACTION_KINDS.filter((kind) => kind.startsWith('execute-'))).toEqual([
       'execute-observe-owned-turn', 'execute-github-first-read-only', 'execute-review-runner-read-only',
+      'execute-harvest-owned-turn',
     ]);
     expect(validateManagerResult({
       ok: false, cause: 'invalid', nextAction: {
@@ -1457,6 +1459,34 @@ describe('Issue #2544: unavailable observation and Task-owned receipt recovery',
     } finally {
       stdout.mockRestore();
     }
+  });
+});
+
+describe('#2942 selected observation operation', () => {
+  it('consumes the exact retained harvest argv or selects the existing fresh stage, never a read-only audit', () => {
+    const profile = '/tmp/synthetic-profile';
+    const cdp = 'http://127.0.0.1:9222';
+    const invocationId = 'invocation-2942';
+    const output = '/tmp/synthetic-reply.txt';
+    const project = 'https://chatgpt.com/g/g-p-synthetic/project';
+    const bound = { ...context, phase: 'implementation' as const, profile, cdp, invocationId,
+      productionArgv: ['npm', 'run', '--silent', 'flow-manager-browser-gpt-long-run', '--',
+        '--profile', profile, '--cdp', cdp, '--invocation-id', invocationId, '--output', output,
+        '--input', '/tmp/synthetic-old-prompt.txt', '--new-chat', '--project-url', project,
+        '--bound-issue', context.repository + '#' + context.issueNumber] };
+    const argv = originalInvocationHarvestArgv(cdp, profile, invocationId, output);
+    const raw = turn('observation_uncertain', { cause: 'post_send_absolute_deadline_elapsed',
+      invocation_id: invocationId, configured_profile_key: configuredProfileKey(profile, cdp),
+      conversation_id: 'https://chatgpt.com/c/29422942-2942-4942-8942-294229422942',
+      next_action: renderObservationHarvest(argv), send_count: 1, owned_marker_confirmed: true });
+    expect(classifyExecuteIssueManagerRecord(raw, bound)).toMatchObject({
+      exitCode: 3, result: { ok: false, nextAction: { kind: 'execute-harvest-owned-turn', argv } },
+    });
+    expect(isExecuteIssueReadOnlyArgv(argv)).toBe(false);
+    expect(classifyExecuteIssueManagerRecord({ ...raw, conversation_id: undefined, next_action: undefined }, bound))
+      .toMatchObject({ exitCode: 3, result: { ok: false, nextAction: {
+        kind: 'fresh-execution-invocation', chat: 'new', baseline: 'github-reconciled', resend_allowed: false,
+      } } });
   });
 });
 

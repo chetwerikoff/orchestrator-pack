@@ -51,6 +51,8 @@ import {
   classifyPageObservation,
   compactInputInvalidRefusal,
   compactResult,
+  isObservationRecoveryCause,
+  freshObservationRecoveryAction,
   MAX_LOCAL_READ_WAIT_MS,
   ownedPromptMatches,
   POST_SEND_OBSERVATION_POLL_MS,
@@ -663,7 +665,15 @@ function activeTerminalRecord(payload: MutablePayloadState): SessionPayloadRecor
       cause: payload.terminal.cause,
     } : {}),
     ...(payload.terminal?.state === 'reply_incomplete' && payload.expectedMarker
-      ? { next_action: replyIncompleteNextAction() } : {}),
+      ? { next_action: replyIncompleteNextAction() }
+      : payload.terminal?.state === 'observation_uncertain'
+        && isObservationRecoveryCause(payload.terminal.cause)
+        ? { next_action: payload.ownedCarrierKey && payload.conversationId
+          && payload.terminal.cause !== 'transcript_continuity_unproven'
+          ? 'Return decisive payload ' + payload.item.ordinal + ' to its caller for an attributable same-chat continuation in '
+            + payload.conversationId + ' with newly prepared input and a distinct invocation/output; do not replay the session.'
+          : freshObservationRecoveryAction(undefined) }
+        : {}),
     ...(payload.output ? { output: payload.output } : {}),
   };
 }

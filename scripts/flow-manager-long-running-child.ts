@@ -1795,6 +1795,8 @@ async function finalizeCandidatePath(
       && normalizeConversationUrl(reported) === normalizeConversationUrl(originalUrl)
       && profile && cdp && invocation && output
       && resolve(config.cwd, output) === resolve(config.cwd, config.browserOutputPath)
+      && candidate.next_action === renderObservationHarvest(originalInvocationHarvestArgv(
+        cdp, profile, invocation, resolve(config.cwd, output)))
       ? reported : undefined;
     const action = locator && profile && cdp && invocation && output
       ? renderObservationHarvest(originalInvocationHarvestArgv(cdp, profile, invocation, resolve(config.cwd, output)))
@@ -1809,7 +1811,9 @@ async function finalizeCandidatePath(
     // Retain independent cleanup/publication incidents; a marker is only Send proof.
     if (candidate.cause === 'post_send_absolute_deadline_elapsed' && terminal.delivery === 'landed'
       && !candidate.output && !original?.primary
-      && !candidate.incident_classes?.includes('owned_tab_cleanup_unconfirmed')) {
+      && candidate.cleanup_status !== 'cleanup_unconfirmed'
+      && !candidate.incident_classes?.some((kind) =>
+        /cleanup_unconfirmed|cleanup_required|output_conflict|identity_mismatch|journal_write_failed/u.test(kind))) {
       const { incident: _deadlineIncident, ...settled } = terminal;
       terminal = { ...settled, lifecycle_outcome: 'recoverable' };
     }

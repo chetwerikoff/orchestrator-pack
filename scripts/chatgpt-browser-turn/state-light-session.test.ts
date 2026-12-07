@@ -665,7 +665,9 @@ describe('state-light explicit session mode', () => {
       state: 'observation_uncertain',
       cause: 'owned_carrier_unproven',
       total_send_count: 1,
-      payloads: [expect.objectContaining({ delivery_state: 'delivery_unknown' })],
+      next_action: 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.',
+      payloads: [expect.objectContaining({ delivery_state: 'delivery_unknown',
+        next_action: 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.' })],
     });
   });
 

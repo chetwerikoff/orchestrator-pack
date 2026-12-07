@@ -2170,7 +2170,9 @@ function singleGptEndedState(event: TerminalEnvelopeEvent): string {
     ? 'driver_error:' + (safeTerminalCauseCode(event.turnResultCause) ?? 'unverified') : state;
   // Native delivery and turn-result state are independent fields; naming
   // not-sent does not imply a failed send was never attempted.
-  return event.delivery === 'not-sent' ? outcome + '/delivery-not-sent' : outcome;
+  return event.delivery === 'not-sent' ? outcome + '/delivery-not-sent'
+    : event.lifecycleOutcome === 'recoverable' && event.delivery === 'landed'
+      ? outcome + '/delivery-landed' : outcome;
 }
 
 function gptTerminalResolution(
