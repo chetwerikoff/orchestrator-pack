@@ -546,17 +546,15 @@ function verifiedPrimaryBindings(
 }
 
 // OpenCode's idle composer is the final gutter block closed by its `╹▀▀▀` border. On a
-// wide pane its right column wraps `<worktree path>:<branch>`, and the footer below the
-// border names the same absolute path. The block is stripped only when that column is
-// proven; any other gutter text, however indented, stays an incoming message.
+// wide pane its right column wraps `<worktree path>:<branch>`. The block is stripped only
+// when that column is proven; the footer below the border can be overwritten by status
+// text, so its content is never read. Any other gutter text stays an incoming message.
 function withoutOpenCodeComposer(screen: string): string {
   const lines = screen.split(/\r?\n/u);
   let border = lines.length - 1;
   const borderRe = /^\s*╹▀{8,}(?:\s+(\S+))?\s*$/u;
   while (border >= 0 && !borderRe.test(lines[border]!)) border -= 1;
   if (border < 0) return screen;
-  const footerRows = lines.slice(border + 1).filter((line) => line.trim());
-  const footer = footerRows.join('\n');
   let start = border;
   let indent: number | undefined;
   const borderTail = borderRe.exec(lines[border]!)?.[1];
@@ -573,15 +571,7 @@ function withoutOpenCodeComposer(screen: string): string {
     start -= 1;
   }
   const path = /^(~?\/[^\s:]+):[^\s:]+$/u.exec(column.join(''))?.[1];
-  const suffix = path?.replace(/^~/u, '');
-  if (!suffix) return screen;
-  // The footer's left path column can wrap independently of its status text.
-  const footerPath = footerRows.map((row) => row.trim().split(/\s+/u)[0]).join('');
-  const singleRowPath = contentLines(footer).length === 0
-    && footer.split(/\s+/u).some((token) => token.startsWith('/') && token.endsWith(suffix));
-  const wrappedPath = footerRows.length > 1 && footerPath.startsWith('/') && footerPath.endsWith(suffix)
-    && contentLines(footerRows.join(' ')).length === 0;
-  if (!singleRowPath && !wrappedPath) return screen;
+  if (!path) return screen;
   return lines.slice(0, start).join('\n');
 }
 

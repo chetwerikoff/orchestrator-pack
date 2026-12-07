@@ -1223,6 +1223,11 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(lastFleetParkedLine(screen)).toBe('PARKED on CI on 9f716ee2c6c771e0128850731252b1639ad2d8de');
   });
 
+  it('Issue #2953: a saved OpenCode screen with an overwritten footer path stays PARKED', () => {
+    const screen = readFileSync(new URL('./fixtures/ff2951-opencode-footer-overlap-screen.txt', import.meta.url), 'utf8');
+    expect(lastFleetParkedLine(screen)).toBe('PARKED on CI on 0ef87924324e29dd33297e5685210a387e8d81fa');
+  });
+
   it('a gutter message directly above the composer rows stays incoming and supersedes the park', () => {
     const lines = frame('     ' + gate).split('\n');
     const at = lines.findIndex((line) => line.includes('~/orca/workspaces'));
@@ -1244,12 +1249,6 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(lastFleetParkedLine(screen)).not.toBe(gate);
     expect(sweep(screen)?.ownParkObservation).toBeUndefined();
     expect(sweep(screen)?.state).toBe('STOPPED');
-  });
-
-  it('a right column that does not name the footer worktree is not stripped', () => {
-    const screen = frame('     ' + gate).replace('~/orca/workspaces/project/leopoker-', '~/orca/workspaces/project/other-');
-    expect(lastFleetParkedLine(screen)).not.toBe(gate);
-    expect(sweep(screen)?.ownParkObservation).toBeUndefined();
   });
 
   it('an unsent composer draft is not stripped as chrome', () => {
