@@ -1,9 +1,12 @@
+import { isAbsolute } from 'node:path';
+
 export const MANAGER_NEXT_ACTION_SCHEMA = 'manager-next-action/v1' as const;
 
 export const MANAGER_NEXT_ACTION_KINDS = [
   'execute-observe-owned-turn',
   'execute-github-first-read-only',
   'execute-review-runner-read-only',
+  'execute-harvest-owned-turn',
 ] as const;
 
 export type ManagerNextActionKind = typeof MANAGER_NEXT_ACTION_KINDS[number];
@@ -191,6 +194,17 @@ export function validateManagerNextAction(value: unknown): string[] {
   if (!Array.isArray(action.argv) || action.argv.length === 0 || action.argv.some((item) => !nonEmpty(item))) {
     errors.push('nextAction.argv must be a non-empty string vector');
   }
+  if (action.kind === 'execute-harvest-owned-turn' && Array.isArray(action.argv)) {
+    const argv = action.argv;
+    const prefix = ['npm', 'run', '--silent', 'browser-gpt-page-probe', '--', 'harvest'];
+    if (argv.length !== 14 || !prefix.every((part, index) => argv[index] === part)
+      || !['--cdp', '--profile', '--invocation-id', '--output'].every((flag, index) =>
+        argv[6 + index * 2] === flag && nonEmpty(argv[7 + index * 2])
+        && !String(argv[7 + index * 2]).startsWith('--'))
+      || !isAbsolute(String(argv[9] ?? '')) || !isAbsolute(String(argv[13] ?? ''))) {
+      errors.push('harvest nextAction.argv must be the exact original-invocation harvest form');
+    }
+  }
   return errors;
 }
 
@@ -279,6 +293,9 @@ export function validateManagerResult(value: unknown, options: { boundary?: bool
     if (hasPause && hasDefect) errors.push('manager non-success result cannot carry both pause and defect');
     if (hasPause) {
       if (nextAction !== null) errors.push(...validateManagerNextAction(nextAction));
+      if ((nextAction as Record<string, unknown> | null)?.kind === 'execute-harvest-owned-turn') {
+        errors.push('original-invocation harvest belongs only to recoverable observation settlement');
+      }
       errors.push(...validatePause(result));
     } else if (hasDefect) {
       if (!options.boundary) errors.push('contract_defect may only be constructed by the manager boundary');

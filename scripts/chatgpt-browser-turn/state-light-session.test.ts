@@ -661,12 +661,18 @@ describe('state-light explicit session mode', () => {
     expect(exit).toBe(11);
     expect(harness.metrics.sends).toBe(1);
     expect(harness.metrics.closes).toBe(0);
-    expect(aggregate(harness.stream)).toMatchObject({
+    const terminal = aggregate(harness.stream);
+    expect(terminal).toMatchObject({
       state: 'observation_uncertain',
       cause: 'owned_carrier_unproven',
       total_send_count: 1,
-      payloads: [expect.objectContaining({ delivery_state: 'delivery_unknown' })],
+      decisive_payload_ordinal: 1,
+      next_action: 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.',
+      payloads: [expect.objectContaining({ ordinal: 1, delivery_state: 'delivery_unknown',
+        next_action: 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.' })],
     });
+    expect(terminal).not.toHaveProperty('conversation_id');
+    expect(terminal.next_action).not.toMatch(/--new-chat|--chat-url|--invocation-id/u);
   });
 
   it('does not continue when a visible predecessor marker keeps a changed carrier key', async () => {

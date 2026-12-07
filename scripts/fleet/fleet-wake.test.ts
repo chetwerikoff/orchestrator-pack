@@ -7703,7 +7703,8 @@ describe('Issue #2849 accepted advisory Wake, owner-binding diagnostic and UTC j
     fixture.own(id, 0);
     fixture.own('inv-other-park', 0);
     const failed = fixture.envelope(id, {
-      lifecycleOutcome: 'incident', turnResultState: 'observation_uncertain', delivery: 'landed',
+      lifecycleOutcome: 'recoverable', turnResultState: 'observation_uncertain', delivery: 'landed',
+      turnResultCause: 'post_send_absolute_deadline_elapsed',
     });
     const overrides = { listTerminalEnvelopes: () => [failed],
       extra: { ...fixture.options, readOriginalHandoffReceipt: readHandoffReceipt } };

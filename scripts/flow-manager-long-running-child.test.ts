@@ -682,14 +682,20 @@ describe('Issue #2641 counted unbound fresh Page manager terminal projection', (
       turn_result_state: state,
       turn_result_cause: cause,
       send_count: 1,
-      next_action: nextAction,
+      next_action: scenario === 'silent-local'
+        ? 'Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.'
+        : nextAction,
       recovery_available: false,
     });
     expect(envelope).not.toHaveProperty('conversation_locator');
-    expect(envelope?.next_action).toContain('exact bound GitHub target and original Page');
-    expect(envelope?.next_action).toContain('page-probe only as a diagnostic');
-    expect(envelope?.next_action).toContain('Do not retry or create a replacement invocation');
-    expect(envelope?.next_action).toContain('original Task/Dispatch owner');
+    if (scenario === 'silent-local') {
+      expect(envelope?.next_action).not.toMatch(/fresh-execution-invocation|--input|--new-chat/u);
+    } else {
+      expect(envelope?.next_action).toContain('exact bound GitHub target and original Page');
+      expect(envelope?.next_action).toContain('page-probe only as a diagnostic');
+      expect(envelope?.next_action).toContain('Do not retry or create a replacement invocation');
+      expect(envelope?.next_action).toContain('original Task/Dispatch owner');
+    }
     expect(existsSync(paths.envelope)).toBe(true);
   });
 });
@@ -6167,6 +6173,20 @@ describe('Issue #2772 AC3: launcher terminal GitHub effect on the bound candidat
     expect(envelope).toMatchObject({ incident: `child_turn_state:${state}`, turn_result_state: state,
       turn_result_cause: cause, delivery: 'POSSIBLY_DELIVERED', send_count: 1 });
     expect(envelope).not.toHaveProperty('send_witness');
+    if (id === 'uncertain-pr' || id === 'uncertain-unbound') {
+      expect(envelope!.lifecycle_outcome).toBe('incident');
+      expect(envelope!.recovery_available).toBe(false);
+      expect(envelope).not.toHaveProperty('conversation_locator');
+      if (id === 'uncertain-pr') {
+        expect(envelope!.next_action).toContain('fresh-execution-invocation: existing stage owner prepares one fresh new-chat turn for acme/widgets#7 (pr) from the live GitHub baseline');
+        expect(envelope!.next_action).toContain('adopt already-published work');
+        expect(envelope!.next_action).toContain('do not replay old input');
+      } else {
+        expect(envelope!.next_action).toBe('Return the decisive payload to its existing caller; no owned recoverable conversation or live GitHub target is available.');
+      }
+      expect(envelope!.next_action).not.toMatch(/20 minutes|Task\+Dispatch\/send admission|--input|--predecessor/u);
+      return;
+    }
     expect(envelope!.next_action).toContain('Only if owner confirms relevant effect');
     expect(envelope!.next_action).toContain('original reported Send time');
     expect(envelope!.next_action).toContain('at least 20 minutes elapsed');

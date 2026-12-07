@@ -45,7 +45,10 @@ import { observationRecordPath, readStateLightTurnObservation, type StateLightTu
 import { loadChromium, normalizeConversationUrl } from './chatgpt-browser-turn/ui-adapter.ts';
 import { releaseCdpBrowser } from './chatgpt-browser-turn/browser-session.ts';
 import { recoveryMarkerCardinality } from './chatgpt-browser-turn/state-light-turn-recovery.ts';
-import { POST_SEND_PROOF_VETO_CAUSES } from './chatgpt-browser-turn/state-light-turn-base.ts';
+import {
+  POST_SEND_PROOF_VETO_CAUSES, isObservationRecoveryCause, originalInvocationHarvestArgv,
+  renderObservationHarvest, freshObservationRecoveryAction,
+} from './chatgpt-browser-turn/state-light-turn-base.ts';
 import { replyIncompleteNextAction } from './chatgpt-browser-turn/owned-prompt-marker.ts';
 import {
   listCurrentWorkerAssignmentRecords, resolveWorkerAssignmentStorePath, withCurrentWorkerAssignmentFence,
@@ -328,6 +331,9 @@ export type ChildExitDiagnostic = 'exited_within_grace' | 'retained_after_result
 
 export type ParsedTurnResult = TurnResultV1 & {
   readonly resolved_send_count: number;
+  readonly incident_classes?: readonly string[];
+  readonly journal_write_failed?: boolean;
+  readonly retirement_cleanup_required?: boolean;
   readonly observed_turn_result_identity?: string;
 };
 
@@ -424,7 +430,7 @@ export interface TerminalEnvelope {
   readonly launcher_started_at: string;
   readonly handoff_committed_at: string;
   readonly terminal_at: string;
-  readonly lifecycle_outcome: 'success' | 'incident';
+  readonly lifecycle_outcome: 'success' | 'incident' | 'recoverable';
   readonly incident?: string;
   readonly delivery: DeliveryState;
   readonly child_exit_code?: number | null;
@@ -822,6 +828,10 @@ function parseTurnResult(line: string): ParsedTurnResult | null {
     return {
       ...result,
       resolved_send_count,
+      ...(Array.isArray(body.incidents) && body.incidents.every((item) => typeof item === 'string')
+        ? { incident_classes: body.incidents as string[] } : {}),
+      ...(body.journal_write_failed === true ? { journal_write_failed: true } : {}),
+      ...(body.retirement_cleanup_required === true ? { retirement_cleanup_required: true } : {}),
       observed_turn_result_identity: observedTurnResultIdentity(line),
     };
   } catch {
@@ -1773,7 +1783,60 @@ async function finalizeCandidatePath(
     // An exact occupant is the authoritative event; this launch's success must not outrank its incident.
     return publication.state === 'occupied_exact' && publication.occupant.lifecycle_outcome !== 'success' ? 1 : 0;
   }
-  await publishEnvelopeAtCaller(config, await withEffect(incidentEnvelope(`child_turn_state:${candidate.state}`)));
+  let terminal = incidentEnvelope(`child_turn_state:${candidate.state}`);
+  if (candidate.state === 'observation_uncertain' && isObservationRecoveryCause(candidate.cause)) {
+    // A configured URL is not ownership. Only the original invocation's
+    // retained locator and matching observation can authorize harvest.
+    const original = candidateObservation?.record;
+    const reported = candidate.conversation_id;
+    const originalUrl = original?.conversation_url ?? childOption(config, '--chat-url');
+    const profile = childOption(config, '--profile');
+    const cdp = childOption(config, '--cdp');
+    const invocation = childOption(config, '--invocation-id');
+    const output = childOption(config, '--output');
+    const locator = candidateBound && reported && originalUrl && isSupportedChatGptConversationUrl(reported)
+      && normalizeConversationUrl(reported) === normalizeConversationUrl(originalUrl)
+      && profile && cdp && invocation && output
+      && resolve(config.cwd, output) === resolve(config.cwd, config.browserOutputPath)
+      && candidate.next_action === renderObservationHarvest(originalInvocationHarvestArgv(
+        cdp, profile, invocation, resolve(config.cwd, output)))
+      ? reported : undefined;
+    const action = locator && profile && cdp && invocation && output
+      ? renderObservationHarvest(originalInvocationHarvestArgv(cdp, profile, invocation, resolve(config.cwd, output)))
+      : freshObservationRecoveryAction(launchBoundTarget(config));
+    const { conversation_locator: _configuredLocator, ...withoutLocator } = terminal;
+    terminal = {
+      ...withoutLocator,
+      recovery_available: Boolean(locator),
+      ...(locator ? { conversation_locator: locator } : {}),
+      next_action: action,
+    };
+    // The residual sent_unharvested row cannot authorize Page.close. Its
+    // ordinary retain/no-Stop diagnostics and unconfirmed cleanup status do
+    // not make the deadline a second lifecycle incident. Keep the cleanup
+    // status in the envelope and all producer diagnostics; actual independent
+    // cleanup/identity/output/journal failures must still be incidents.
+    const retainedWithoutSettlement = candidateBound && original?.phase === 'sent_unharvested'
+      && !original.primary && candidate.resolved_send_count === 1;
+    const retentionDiagnostics = new Set([
+      'send_transport_error', 'owned_generation_stop_not_attempted_authority_absent',
+      'observation_route_only', 'composer_unknown', 'owned_tab_cleanup_unconfirmed',
+      // These are expected retirement refusals only for the exact retained
+      // unharvested invocation; neither grants Stop or close authority.
+      ...(retainedWithoutSettlement ? ['stop_visible', 'frozen_ownership_unproven'] : []),
+    ]);
+    const independentIncident = candidate.journal_write_failed || candidate.retirement_cleanup_required
+      || candidate.predecessor_cleanup_status === 'cleanup_unconfirmed'
+      || candidate.incident_classes?.some((kind) => !retentionDiagnostics.has(kind))
+      || (candidate.cleanup_status === 'cleanup_unconfirmed'
+        && !(retainedWithoutSettlement && candidate.incident_classes?.includes('owned_tab_cleanup_unconfirmed')));
+    if (candidate.cause === 'post_send_absolute_deadline_elapsed' && terminal.delivery === 'landed'
+      && !candidate.output && !original?.primary && !independentIncident) {
+      const { incident: _deadlineIncident, ...settled } = terminal;
+      terminal = { ...settled, lifecycle_outcome: 'recoverable' };
+    }
+  }
+  await publishEnvelopeAtCaller(config, await withEffect(terminal));
   await abortManagedProcess(controller, runPromise);
   return 1;
 }
@@ -3066,7 +3129,12 @@ export async function runWait(options: {
       && typeof candidate.terminal_at === 'string' && Boolean(candidate.terminal_at.trim())
       && typeof candidate.launcher_started_at === 'string' && Boolean(candidate.launcher_started_at.trim())
       && typeof candidate.handoff_committed_at === 'string' && Boolean(candidate.handoff_committed_at.trim())
-      && ['success', 'incident'].includes(candidate.lifecycle_outcome)
+      && (['success', 'incident'].includes(candidate.lifecycle_outcome)
+        || (candidate.lifecycle_outcome === 'recoverable'
+          && candidate.delivery === 'landed'
+          && candidate.turn_result_state === 'observation_uncertain'
+          && candidate.turn_result_cause === 'post_send_absolute_deadline_elapsed'
+          && candidate.incident === undefined && Boolean(candidate.next_action)))
       && ['not-sent', 'POSSIBLY_DELIVERED', 'landed', 'delivered-incomplete'].includes(candidate.delivery)
       && typeof candidate.recovery_available === 'boolean'
       && typeof candidate.handoff_receipt_path === 'string'

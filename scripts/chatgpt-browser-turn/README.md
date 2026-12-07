@@ -18,7 +18,11 @@ recovers only the same invocation, and atomically publishes the harvested reply.
 
 The command emits one `turn-result/v1` JSON result. Possible/proven delivery
 forbids blind resend. Timeouts, process liveness, or missing local artifacts do
-not manufacture non-delivery.
+not manufacture non-delivery. The narrow
+[named observation-uncertain exception](../../docs/browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942)
+owns exact-invocation harvest, recoverable landed-deadline settlement, and the
+target-bound fresh live-prompt operation. It does not authorize stale input
+replay, closing the old Page or duplicate GitHub publication.
 
 The existing page probe supports an additive identity-bound `inspect` form for
 callers that already retain one state-light invocation:

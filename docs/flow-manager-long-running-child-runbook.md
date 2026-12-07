@@ -16,7 +16,13 @@ reconcile the original Page and exact bound GitHub target before any new Send;
 do not replace the invocation or retry while evidence is unresolved. Each
 independent physical Send has its own invocation identity. A proven occupied
 identity is not retry authority; use a new identity only for a distinct,
-admitted attempt after the original outcome is resolved.
+admitted attempt after the original outcome is resolved. For the target-bound
+named observation-uncertain recovery only, follow the
+[shared Browser-GPT exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942):
+the existing stage prepares one fresh live-target new-chat turn, keeping
+ordinary managed owner arguments and substantive target/author exclusions.
+The exception neither requires a predecessor selector nor changes refusal
+behavior when a predecessor is supplied.
 
 A continuation names its predecessor with `--predecessor-invocation-id` and
 `--predecessor-attempt-identity` only. The launcher reads that earlier

@@ -143,7 +143,14 @@ child projects it into its terminal envelope and records delivery as
 
 - Proven pre-send failure with `send_count: 0` may be retried only when the
   calling workflow already authorizes retry.
-- Possible/proven delivery forbids a blind resend.
+- Possible/proven delivery forbids a blind resend. The named observation
+  exception below permits a newly prepared live-target intent, never old prompt bytes.
+- Landed physical Send with `post_send_absolute_deadline_elapsed`, no
+  attributable output and no independent incident settles the observation
+  attempt as `lifecycle_outcome: recoverable`, not success or incident.
+  Delivery remains `landed`; the manager remains nonterminal and consumes
+  the one applicable operation. Verified completed/incomplete publication
+  and independently verified PR-author effect retain precedence.
 - Timeout, child exit, missing envelope, or absent output does not prove no send.
 - Recovered reply bytes belong to the same invocation/conversation.
 - `ok` with `send_count: 0` or `author_effect_pr_head_changed` and no owned
@@ -160,6 +167,9 @@ child projects it into its terminal envelope and records delivery as
 Read exact state/cause, send count, owned conversation identity, and current
 page/browser liveness before the owning workflow chooses a next action.
 Product/login/quota/network walls are evidence, not send authority.
+For an authoritative named `observation_uncertain` terminal, use the
+selected operation under the exception below rather than an inspect-only
+prerequisite.
 A busy current Page (`stop_visible`, `generation_in_progress`,
 `continue_generating_visible`, `unreadable` or `contradictory`) is
 `conversation_busy` with nothing sent; a historic harvest never overrules it.
@@ -171,7 +181,8 @@ read-only inspect for the next existing wake; it emits no immediate argv.
 When delivery may have happened, retain the original invocation/conversation
 identity, re-observe that Page when possible, harvest only an attributable reply,
 and publish output once. A redirect away from the bound conversation is
-`cause: conversation_unavailable`, not a new Send license. Transport delivery
+`cause: conversation_unavailable`, never authority to use the foreign Page.
+For the named post-Send uncertainty paths, use the scoped exception below. Transport delivery
 remains `POSSIBLY_DELIVERED` when unproven; a repository effect can settle the
 **workflow** without falsely changing the transport envelope to `landed`.
 
@@ -221,6 +232,63 @@ GitHub first instead of closing a guessed PR. This is manager wake work, not a
 new watcher or a second PR-selection service.
 
 #### One bounded fresh turn after a missing effect
+
+##### Named observation-uncertain exception (#2942)
+
+This branch takes precedence over the manual negative-effect audit, waiting
+interval, death/idle and re-admission conditions below **only** for an
+authoritative `observation_uncertain` result with one of these causes:
+`fresh_conversation_owner_unproven`, `fresh_send_fetch_failed`,
+`owned_conversation_recovery_census_failed`, `owned_carrier_unproven`,
+`transcript_continuity_unproven`, or `post_send_absolute_deadline_elapsed`. A genuine foreign-conversation
+redirect (`ui_contract_mismatch/conversation_unavailable`) retains its
+existing incident and read-only-first handling. Keep unrelated failure,
+predecessor-selector and guarded tab-retirement rules unchanged.
+
+1. Honor already-published attributable complete/incomplete output and
+   independently verified PR-author effect first.
+2. If the original invocation has an owned usable conversation and its
+   retained profile, CDP endpoint and destination, consume exactly the
+   emitted `npm run --silent browser-gpt-page-probe -- harvest` argv
+   with the original `--cdp`, `--profile`, `--invocation-id`, `--output`.
+   This is not Send; an unharvested result is not completion. Where the
+   existing caller instead has a lawful continuation, use one ordinary
+   same-chat turn with actual `--chat-url`, newly prepared continuation
+   input, new invocation and output. Never replay an old Send.
+3. Otherwise the target-bound create-Issue author/reviewer or execute-Issue
+   implementation/fixer owner consumes `fresh-execution-invocation`
+   (`chat: new`, `baseline: github-reconciled`, `resend_allowed: false`
+   in the execute boundary). The existing stage owner reads the selected
+   live Issue revision/comments and current linked PR/head/ref, Issue-owned
+   branch/head or truthful no-work baseline; adopts applicable published
+   work instead of repeating it; and prepares one fresh stage-specific
+   prompt file under the existing author/reviewer/implementation/fixer
+   contract. Keep the original authorized role and reviewer slot. An
+   actually competing write-capable author remains an exclusion: continue
+   or reconcile with that owner; do not create a second author or publication.
+   Launch using `npm run --silent flow-manager-browser-gpt-long-run --`
+   with actual caller Run/attempt, fresh invocation/output/handoff/terminal
+   paths, current managed owner arguments where required, selected profile,
+   CDP, project URL, fresh input and cwd; select `--new-chat --project-url`
+   and the original stage's `--bound-issue` or `--repo`/`--pr` binding.
+   This is one operation of the existing stage, not a literal placeholder
+   command, new reviewer slot or standalone prompt generator. No manual
+   negative-effect proof, 20-minute wait, original Page/launcher death or
+   idle proof, separate Task+Dispatch re-admission, or predecessor selector
+   is a prerequisite. Keep ordinary live target/ref/scope and author
+   exclusion checks. Preserve the old Page; never infer Stop or permission
+   to close it. On a later wake reconcile the admitted successor, not a
+   second fresh operation. Duplicate computation is allowed, conflicting
+   or duplicate GitHub mutations and extra PRs/publications are not.
+4. A targetless generic turn/session with no recoverable owned locator
+   returns its decisive payload to its caller, with truthful delivery;
+   no fabricated GitHub target, no stale-input replay. A generic session
+   has no ordinary per-turn harvest record: only its existing proven
+   carrier/transcript and actual conversation binding can support a
+   caller-prepared continuation. Retain completed prefix and untouched
+   suffix; never replay the multi-payload session.
+
+##### Other possible-delivery recovery (unchanged)
 
 If the full GitHub effect read finds no post-start effect, reconcile the
 original launcher and the original **identity-bound** Page. A live/unproven

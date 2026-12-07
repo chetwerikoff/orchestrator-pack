@@ -323,7 +323,7 @@ Use the shared runbook for Browser-GPT turns. Run the substantive floor on the l
 
 ## Manager continuity and operator-owned adoption
 
-The same manager Task/Dispatch remains active until the required comments, dispositions, substantive floor and acceptance label are read back. Recovery of a shared Browser-GPT send follows only its own runbook; never resend after possible delivery, manufacture a clean verdict, or treat a transport/manager error as a substantive resolution. External pauses remain nonterminal under [the shared chat boundary](../../../docs/chat-executor-rules.md#structured-external-dependency-parking). The existing coordinator owns any paused-unit remedy.
+The same manager Task/Dispatch remains active until the required comments, dispositions, substantive floor and acceptance label are read back. Recovery of a shared Browser-GPT send follows only its own runbook; never blindly resend after possible delivery, manufacture a clean verdict, or treat a transport/manager error as a substantive resolution. The [named observation-uncertain exception](../../../docs/browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942) selects an original harvest or the existing target-bound stage's fresh live-Issue prompt, with the same authorized author/reviewer role and slot. Keep the competing write-capable author protections below; adopt existing body/comment effects and do not repeat publication. External pauses remain nonterminal under [the shared chat boundary](../../../docs/chat-executor-rules.md#structured-external-dependency-parking). The existing coordinator owns any paused-unit remedy.
 
 ### Possibly-sent author/disposition turns at owner-controlled handoff
 

@@ -1,4 +1,9 @@
 import { TURN_STATES, type TurnResultV1, type TurnState } from '../chatgpt-browser-turn/contracts.ts';
+import { isAbsolute } from 'node:path';
+import { configuredProfileKey } from '../chatgpt-browser-turn/storage-common.ts';
+import { isSupportedChatGptConversationUrl } from '../chatgpt-browser-turn/state-light-cancellation.ts';
+import { isObservationRecoveryCause, originalInvocationHarvestArgv } from '../chatgpt-browser-turn/state-light-turn-base.ts';
+import { COMPLETION_MODE, TERMINAL_SCHEMA } from '../flow-manager-long-running-child.ts';
 import {
   projectExecutionRecoveryInspect,
   type ExecutionRecoveryInspectEvidence,
@@ -32,7 +37,7 @@ export const EXECUTE_ISSUE_PHASES = ['implementation', 'review', 'fixer', 'smoke
 // importing the review runtime into this classifier.
 export const PACK_GPT_REVIEW_RESULT_SCHEMA = 'pack-gpt-review-result/v1';
 const SUPPORTED_PRODUCER_SCHEMAS: ReadonlySet<unknown> = new Set([
-  'turn-result/v1', 'browser-gpt-page-probe/v1', PACK_GPT_REVIEW_RESULT_SCHEMA, SMOKE_REPORT_MARKER,
+  'turn-result/v1', 'browser-gpt-page-probe/v1', PACK_GPT_REVIEW_RESULT_SCHEMA, SMOKE_REPORT_MARKER, TERMINAL_SCHEMA,
 ]);
 export type ExecuteIssuePhase = typeof EXECUTE_ISSUE_PHASES[number];
 
@@ -422,6 +427,83 @@ function freshInvocation(
   }));
 }
 
+function retainedLaunchOption(context: ExecuteIssueManagerBoundaryContext, flag: string): string {
+  const argv = context.productionArgv;
+  const i = argv.indexOf(flag);
+  if (i < 0 || i !== argv.lastIndexOf(flag)) return '';
+  const arg = argv[i + 1];
+  return arg && !arg.startsWith('--') ? arg : '';
+}
+
+/** #2942: the caller retains original launch inputs; producer prose is never executed. */
+function observationRecovery(
+  value: JsonRecord, context: ExecuteIssueManagerBoundaryContext, producer: string,
+): ManagerBoundaryEvaluation | null {
+  if (!isObservationRecoveryCause(text(value.cause))
+    || (context.phase !== 'implementation' && context.phase !== 'fixer')) return null;
+  const originalOption = (flag: string): string => retainedLaunchOption(context, flag);
+  const profile = originalOption('--profile');
+  const cdp = originalOption('--cdp');
+  const output = originalOption('--output');
+  const invocation = text(context.invocationId) || originalOption('--invocation-id');
+  const url = text(value.conversation_id);
+  if (isSupportedChatGptConversationUrl(url) && text(cdp) && text(invocation)
+    && !invocation.startsWith('--') && isAbsolute(profile) && isAbsolute(output)) {
+    const argv = originalInvocationHarvestArgv(cdp, profile, invocation, output);
+    return recoverable(context, producer, 'execute_owned_turn_harvest', managerNextAction({
+      kind: 'execute-harvest-owned-turn', binding: actionBinding(context), argv,
+    }));
+  }
+  // No usable locator or buildable harvest argv. The existing stage constructs
+  // a new live-target prompt, not a replay of the original argv or input bytes.
+  return freshInvocation(context, producer, 'execute_fresh_invocation_new_chat', 'new');
+}
+
+/** Consume only the named terminal projection from an exact retained launch.
+ * Existing foreign, success and unrelated incident envelope handling is not widened. */
+function classifyObservationTerminal(
+  value: JsonRecord, context: ExecuteIssueManagerBoundaryContext,
+): ManagerBoundaryEvaluation {
+  // The envelope is input evidence, not a new manager action producer.
+  // Keep the boundary identity for both rejection and recovery projection.
+  const producer = 'execute-issue-manager-boundary';
+  const option = (flag: string) => retainedLaunchOption(context, flag);
+  const profile = option('--profile');
+  const cdp = option('--cdp');
+  const receipt = option('--handoff-receipt');
+  const run = option('--run-identity');
+  const attempt = option('--attempt-identity');
+  const invocation = option('--invocation-id');
+  const deadlineLanded = value.turn_result_cause === 'post_send_absolute_deadline_elapsed'
+    && value.delivery === 'landed';
+  const validOutcome = deadlineLanded
+    ? value.lifecycle_outcome === 'recoverable' && value.incident === undefined && value.send_count === 1
+    : value.lifecycle_outcome === 'incident' && value.incident === 'child_turn_state:observation_uncertain'
+      && ['POSSIBLY_DELIVERED', 'landed', 'not-sent'].includes(String(value.delivery));
+  const validLocator = value.recovery_available === true
+    ? isSupportedChatGptConversationUrl(text(value.conversation_locator))
+    : value.recovery_available === false && value.conversation_locator === undefined;
+  if (!validOutcome || !validLocator || value.completion_mode !== COMPLETION_MODE
+    || value.turn_result_state !== 'observation_uncertain'
+    || !isObservationRecoveryCause(text(value.turn_result_cause))
+    || !run || !attempt || !invocation || !isAbsolute(receipt)
+    || value.run_identity !== run || value.attempt_identity !== attempt
+    || value.handoff_receipt_path !== receipt || value.observed_invocation_id !== invocation
+    || invocation !== context.invocationId || !profile || !cdp
+    || !['launcher_started_at', 'handoff_committed_at', 'terminal_at'].every((key) =>
+      Number.isFinite(Date.parse(text(value[key]))))) {
+    return defect(context, producer, TERMINAL_SCHEMA + ': not an exact named observation recovery terminal for the retained launch');
+  }
+  const recovery = observationRecovery({
+    ...value,
+    cause: value.turn_result_cause,
+    invocation_id: invocation,
+    configured_profile_key: configuredProfileKey(profile, cdp),
+    conversation_id: value.conversation_locator,
+  }, context, producer);
+  return recovery ?? defect(context, producer, TERMINAL_SCHEMA + ': retained execute stage or original launch inputs do not match the terminal');
+}
+
 /** Not-sent: no Send was made or attempted, so a fresh invocation cannot duplicate one. */
 function neverSent(value: JsonRecord): boolean {
   return value.send_count === 0
@@ -452,7 +534,9 @@ function classifyTurn(
     case 'foreign_activity':
     case 'output_conflict':
       return pause(context, producer, 'external:content_authority_conflict', value, 'resolve the content-authority conflict, then resume the same execute-Issue Dispatch');
-    case 'observation_uncertain':
+    case 'observation_uncertain': {
+      const recovery = observationRecovery(value, context, producer);
+      if (recovery) return recovery;
       if (exactRetainedIssueIdentity(value, context)) {
         return recoverable(context, producer, 'execute_github_first_reconciliation', githubFirstAction(context));
       }
@@ -465,6 +549,7 @@ function classifyTurn(
           value,
           'restore the retained Chrome/CDP surface, then resume the same execute-Issue Dispatch',
         );
+    }
     case 'no_reply':
       // A landed turn whose page shows no reply and no generation is dead: one new chat.
       if (turn.cause === 'dead_turn_page_evidence') {
@@ -1084,6 +1169,7 @@ export function classifyExecuteIssueManagerRecord(
   if (isWorkerSmokeRecord(value) && !consistentWorkerSmokeRecord(value)) {
     return defect(context, 'execute-issue-manager-boundary', 'worker-smoke schema/marker/producer contradict each other');
   }
+  if (value.schema === TERMINAL_SCHEMA) return classifyObservationTerminal(value, context);
   if (value.schema === 'turn-result/v1') return classifyTurn(value, context);
   if (value.schema === 'browser-gpt-page-probe/v1') return classifyProbe(value, context);
   if (isWorkerSmokeRecord(value)) return classifyWorkerSmoke(value, context);

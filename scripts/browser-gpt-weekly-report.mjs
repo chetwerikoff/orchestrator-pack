@@ -183,7 +183,11 @@ function validateEnvelope(body) {
   if (typeof body.run_identity !== 'string' || !body.run_identity.trim()
     || typeof body.attempt_identity !== 'string' || !body.attempt_identity.trim()) return 'invalid';
   if (typeof body.terminal_at !== 'string' || !Number.isFinite(Date.parse(body.terminal_at))) return 'invalid';
-  if (body.lifecycle_outcome !== 'success' && body.lifecycle_outcome !== 'incident') return 'invalid';
+  if (body.lifecycle_outcome !== 'success' && body.lifecycle_outcome !== 'incident'
+    && !(body.lifecycle_outcome === 'recoverable' && body.delivery === 'landed'
+      && body.turn_result_state === 'observation_uncertain'
+      && body.turn_result_cause === 'post_send_absolute_deadline_elapsed'
+      && body.incident === undefined && typeof body.next_action === 'string' && body.next_action.trim())) return 'invalid';
   return undefined;
 }
 

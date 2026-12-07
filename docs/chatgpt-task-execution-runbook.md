@@ -148,6 +148,15 @@ target/envelope, partial binding, expired observer/grace window and
 unchanged HEAD alone preserve the incumbent, cannot count as a failure
 streak or authorize another user turn/fresh chat. Use a distinct available
 owned read/harvest, GitHub-first and existing supervisor identity recovery.
+The sole exception to the preceding observation-specific settlement requirements
+is the [named observation-uncertain exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942):
+consume its validated original-invocation harvest (no Send) or, when no
+recoverable owned conversation exists, its existing stage-owned fresh
+live-target new-chat operation without independent positive settlement of the
+previous invocation. Keep ordinary live target/ref/head/scope checks, effect
+adoption and competing-author exclusions; no stale-input replay, arbitrary
+producer argv or blind same-chat Send. All other cases retain the generic
+settlement and send/no-resend gates.
 The workflow is completion-driven, not iteration-count-driven.
 
 ### Exact context in every manager-authored execution prompt
@@ -432,8 +441,11 @@ timer or manager nextAction:
   GitHub-first reconciliation or harvest as already specified. A
   workflow_authority:none read never proves non-delivery or settlement.
 - **An early authoritative failed/unobserved terminal:** go immediately
-  into existing GitHub-first reconciliation/owned recovery. There is
-  **no automatic 30-minute re-inspection** for this terminal. If a later
+  into existing GitHub-first reconciliation/owned recovery, except for the
+  [named observation-uncertain exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942):
+  consume its selected original-invocation harvest or fresh live-target
+  stage operation immediately, with the original launch context.
+  There is **no automatic 30-minute re-inspection** for this terminal. If a later
   legitimate owner wake actually occurs, make a fresh identity-bound
   inspect and reconcile the exact original invocation before requesting
   optional physical retirement. If no such wake/read occurs, retain
@@ -985,8 +997,18 @@ When the manager reaches a repository-owned bookkeeping/observation condition
 or another condition it cannot legally repair within its execution scope, pass
 the manager-facing producer result through
 `scripts/execute-issue-manager-boundary.ts`. On `recoverable`, execute only
-the returned read-only observation/reconciliation prerequisite and then resume
-the owning runbook. On `external_pause` or `contract_defect`, use the existing
+the returned operation and then resume the owning runbook. For the named
+observation-uncertain exception, pass the retained original launch argv as
+`--production-argv-json` and retain its profile/CDP/invocation identity. For
+a named terminal returned by launcher `wait`, pass its exact nested
+`envelope` record, with the original absolute handoff-receipt path and
+Run/attempt/invocation flags retained. Consume
+`execute-harvest-owned-turn` as the exact original harvest argv or
+`fresh-execution-invocation` (`chat: new`, `baseline: github-reconciled`) as
+the existing stage's live-baseline prompt preparation and ordinary launch,
+under the [shared exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942).
+Do not execute arbitrary producer prose or replay the original input. On
+`external_pause` or `contract_defect`, use the existing
 #2078 escalation/non-terminal pause mechanics. A boundary outcome never becomes
 manager `worker_done --outcome failed` and never grants replacement-send
 authority.

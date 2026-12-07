@@ -222,7 +222,12 @@ duplicate or contradictory associated artifact triggers one marked coordinator
 evidence-uncertain alarm. Fully corroborated completed events Wake once unless the recipient/path
 already has an attempted or sent mark. A coherent single non-`ok` terminal
 event Wakes only to re-check its **recorded ended state**, never as a green or
-successful completion assertion. Separately, the incumbent
+successful completion assertion. The narrow #2942 `recoverable` landed
+deadline envelope (no incident, one recovery action) is ended observation
+evidence, not reply success or a completed manager Task. It Wakes only its
+exact receipt-bound owner and carries the recorded delivery separately.
+Historical success/incident envelopes retain their existing meaning.
+Separately, the incumbent
 original-receipt/current-native-owner-bound non-`ok`
 `wakeOriginalTerminalFailures` route can Wake after just one failed triplet
 member; it shares the same recipient/path suppression without certifying
