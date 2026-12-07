@@ -44,8 +44,12 @@ The supervisor owns **completion continuity**, not substantive implementation.
    through a manager only from the exact authoritative evidence required by the
    owning Browser-GPT recovery branch. Read the deep Browser-GPT runbook itself
    only when performing or diagnosing that recovery.
-6. If a turn is `POSSIBLY_DELIVERED` or its exact conversation identity is
-   unavailable, the same Task+Dispatch owner first reads **post-launch GitHub
+6. For the named authoritative observation-uncertain terminal, consume the
+   selected operation under the [shared Browser-GPT exception](../../../docs/browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942)
+   using the retained original launch argv and current stage. This is the
+   existing stage's live-target prompt construction, not a replay or a new
+   admission mechanism. For other `POSSIBLY_DELIVERED` turns or unavailable
+   identity, the same Task+Dispatch owner first reads **post-launch GitHub
    effects** for the Issue (executor: linked open PRs and newly published
    Issue-owned branches; author: body revisions and comments), not just the
    originally bound object. Adopt any found effect and send nothing new.

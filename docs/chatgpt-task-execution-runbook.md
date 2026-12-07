@@ -432,8 +432,11 @@ timer or manager nextAction:
   GitHub-first reconciliation or harvest as already specified. A
   workflow_authority:none read never proves non-delivery or settlement.
 - **An early authoritative failed/unobserved terminal:** go immediately
-  into existing GitHub-first reconciliation/owned recovery. There is
-  **no automatic 30-minute re-inspection** for this terminal. If a later
+  into existing GitHub-first reconciliation/owned recovery, except for the
+  [named observation-uncertain exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942):
+  consume its selected original-invocation harvest or fresh live-target
+  stage operation immediately, with the original launch context.
+  There is **no automatic 30-minute re-inspection** for this terminal. If a later
   legitimate owner wake actually occurs, make a fresh identity-bound
   inspect and reconcile the exact original invocation before requesting
   optional physical retirement. If no such wake/read occurs, retain
@@ -985,8 +988,15 @@ When the manager reaches a repository-owned bookkeeping/observation condition
 or another condition it cannot legally repair within its execution scope, pass
 the manager-facing producer result through
 `scripts/execute-issue-manager-boundary.ts`. On `recoverable`, execute only
-the returned read-only observation/reconciliation prerequisite and then resume
-the owning runbook. On `external_pause` or `contract_defect`, use the existing
+the returned operation and then resume the owning runbook. For the named
+observation-uncertain exception, pass the retained original launch argv as
+`--production-argv-json` and retain its profile/CDP/invocation identity; consume
+`execute-harvest-owned-turn` as the exact original harvest argv or
+`fresh-execution-invocation` (`chat: new`, `baseline: github-reconciled`) as
+the existing stage's live-baseline prompt preparation and ordinary launch,
+under the [shared exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942).
+Do not execute arbitrary producer prose or replay the original input. On
+`external_pause` or `contract_defect`, use the existing
 #2078 escalation/non-terminal pause mechanics. A boundary outcome never becomes
 manager `worker_done --outcome failed` and never grants replacement-send
 authority.

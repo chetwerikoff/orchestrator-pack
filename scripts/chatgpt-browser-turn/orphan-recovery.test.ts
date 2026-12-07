@@ -102,7 +102,23 @@ describe('Issue #2827: documented uncertain-turn manager recovery', () => {
     expect(recovery).toContain('send a new turn');
   });
 
-  it('admits one distinct fresh new-chat intent only after deadline and positive death/idle evidence', () => {
+  it('documents the scoped #2942 exception before the unchanged generic decision table', () => {
+    const named = recovery.split('##### Named observation-uncertain exception (#2942)')[1]
+      ?.split('##### Other possible-delivery recovery (unchanged)')[0] ?? '';
+    expect(named).toContain('fresh-execution-invocation');
+    expect(named).toContain('chat: new');
+    expect(named).toContain('baseline: github-reconciled');
+    expect(named).toContain('resend_allowed: false');
+    expect(named).toContain('flow-manager-browser-gpt-long-run');
+    expect(named).toContain('--new-chat --project-url');
+    expect(named).toContain('competing write-capable author remains an exclusion');
+    expect(named).toContain('20-minute wait');
+    expect(named).toContain('is a prerequisite');
+    expect(named).toContain('no stale-input replay');
+    expect(skill).toContain('named authoritative observation-uncertain terminal');
+  });
+
+  it('admits one distinct fresh new-chat intent only after deadline and positive death/idle evidence for other cases', () => {
     expect(projectDocumentedDecision(ready)).toBe('admit_one_fresh_new_chat');
     expect(recovery).toContain('genuinely distinct continuation intent');
     expect(recovery).toContain('fresh invocation, attempt, output');

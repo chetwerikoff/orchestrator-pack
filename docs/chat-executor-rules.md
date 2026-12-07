@@ -115,13 +115,18 @@ Manager **report/completion authority** (Orca terminal `worker_report outcome=fa
 The shared #2078/#2081 manager boundary returns exactly one of four outcomes:
 `completed`, `recoverable`, `external_pause`, or boundary-only
 `contract_defect`. A `recoverable` result carries a validated executable
-`nextAction.argv`; execute that distinct argv once. A byte-identical consecutive
-recommendation is not executed again and is escalated as a producer defect.
+`nextAction.argv` or the existing stage-owned fresh-execution-invocation;
+execute the selected distinct operation once. A byte-identical consecutive
+argv recommendation is not executed again and is escalated as a producer defect.
 
 Create-Issue kinds keep their existing reconciliation/continuation ownership.
-Execute-Issue adds only `execute-observe-owned-turn`,
-`execute-github-first-read-only`, and `execute-review-runner-read-only`; all
-three are reconciliation kinds and every argv they introduce is read-only.
+Execute-Issue reconciliation kinds `execute-observe-owned-turn`,
+`execute-github-first-read-only`, and `execute-review-runner-read-only`
+remain read-only. Only the named observation recovery additionally admits
+`execute-harvest-owned-turn`, the validated exact original-invocation harvest
+argv (no Send). The existing stage-owned fresh operation is governed by the
+[shared Browser-GPT exception](browser-gpt-turn-runbook.md#named-observation-uncertain-exception-2942),
+not by arbitrary producer prose.
 Paced retry, `--new-chat`, fresh-conversation recovery, reviewer resend, and
 every other ChatGPT send remain owned by the existing execute-Issue runbooks and
 their send/no-resend/final-revalidation gates. A boundary classification never
