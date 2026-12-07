@@ -545,43 +545,16 @@ function verifiedPrimaryBindings(
   return verified;
 }
 
-// OpenCode's idle composer is the final gutter block closed by its `╹▀▀▀` border. On a
-// wide pane its right column wraps `<worktree path>:<branch>`, and the footer below the
-// border names the same absolute path. The block is stripped only when that column is
-// proven; any other gutter text, however indented, stays an incoming message.
+// OpenCode's composer is the contiguous gutter block immediately above its bottom-most
+// input border. The footer can be overwritten by status text, so it is not path proof.
 function withoutOpenCodeComposer(screen: string): string {
   const lines = screen.split(/\r?\n/u);
   let border = lines.length - 1;
   const borderRe = /^\s*╹▀{8,}(?:\s+(\S+))?\s*$/u;
   while (border >= 0 && !borderRe.test(lines[border]!)) border -= 1;
   if (border < 0) return screen;
-  const footerRows = lines.slice(border + 1).filter((line) => line.trim());
-  const footer = footerRows.join('\n');
   let start = border;
-  let indent: number | undefined;
-  const borderTail = borderRe.exec(lines[border]!)?.[1];
-  const column: string[] = borderTail ? [borderTail] : [];
-  while (start > 0 && /^\s*┃/u.test(lines[start - 1]!)) {
-    // A narrow pane wraps the column onto the model status row: `┃  <model · …>   <fragment>`.
-    const modelRow = /^(\s*┃\s+(\S.*?)\s{2,})(\S+)\s*$/u.exec(lines[start - 1]!);
-    const right = /^(\s*┃\s{20,})(\S+)\s*$/u.exec(lines[start - 1]!)
-      ?? (modelRow && TUI_STATUS_LINE_RE.test(modelRow[2]!) ? [modelRow[0], modelRow[1], modelRow[3]] : null);
-    if (right && (indent === undefined || right[1]!.length === indent)) {
-      indent = right[1]!.length;
-      column.unshift(right[2]!);
-    } else if (right || contentLines(lines[start - 1]!).length > 0) break;
-    start -= 1;
-  }
-  const path = /^(~?\/[^\s:]+):[^\s:]+$/u.exec(column.join(''))?.[1];
-  const suffix = path?.replace(/^~/u, '');
-  if (!suffix) return screen;
-  // The footer's left path column can wrap independently of its status text.
-  const footerPath = footerRows.map((row) => row.trim().split(/\s+/u)[0]).join('');
-  const singleRowPath = contentLines(footer).length === 0
-    && footer.split(/\s+/u).some((token) => token.startsWith('/') && token.endsWith(suffix));
-  const wrappedPath = footerRows.length > 1 && footerPath.startsWith('/') && footerPath.endsWith(suffix)
-    && contentLines(footerRows.join(' ')).length === 0;
-  if (!singleRowPath && !wrappedPath) return screen;
+  while (start > 0 && /^\s*┃/u.test(lines[start - 1]!)) start -= 1;
   return lines.slice(0, start).join('\n');
 }
 

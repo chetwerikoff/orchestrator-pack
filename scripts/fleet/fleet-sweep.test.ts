@@ -1218,6 +1218,11 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(classifyFleetPane(screen, native.handle, new MemoryPollingStore())).toBe('PARKED');
   });
 
+  it('Issue #2953: a saved OpenCode screen with an overwritten footer path stays PARKED', () => {
+    const screen = readFileSync(new URL('./fixtures/ff2951-opencode-footer-overlap-screen.txt', import.meta.url), 'utf8');
+    expect(lastFleetParkedLine(screen)).toBe('PARKED on CI on 0ef87924324e29dd33297e5685210a387e8d81fa');
+  });
+
   it('a gutter message directly above the composer rows stays incoming and supersedes the park', () => {
     const lines = frame('     ' + gate).split('\n');
     const at = lines.findIndex((line) => line.includes('~/orca/workspaces'));
