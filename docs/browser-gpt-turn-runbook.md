@@ -240,8 +240,9 @@ interval, death/idle and re-admission conditions below **only** for an
 authoritative `observation_uncertain` result with one of these causes:
 `fresh_conversation_owner_unproven`, `fresh_send_fetch_failed`,
 `owned_conversation_recovery_census_failed`, `owned_carrier_unproven`,
-`transcript_continuity_unproven`, `post_send_absolute_deadline_elapsed`,
-or post-Send `conversation_unavailable`. Keep unrelated failure,
+`transcript_continuity_unproven`, or `post_send_absolute_deadline_elapsed`. A genuine foreign-conversation
+redirect (`ui_contract_mismatch/conversation_unavailable`) retains its
+existing incident and read-only-first handling. Keep unrelated failure,
 predecessor-selector and guarded tab-retirement rules unchanged.
 
 1. Honor already-published attributable complete/incomplete output and

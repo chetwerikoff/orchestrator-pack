@@ -1930,7 +1930,6 @@ export function isObservationRecoveryCause(cause: string | undefined): boolean {
     'owned_carrier_unproven',
     'transcript_continuity_unproven',
     'post_send_absolute_deadline_elapsed',
-    'conversation_unavailable',
   ].includes(cause);
 }
 
@@ -4400,7 +4399,7 @@ function returnOwnedConversationIdentityMismatch(
     ownershipForfeited: true,
     cleanupAction: 'preserve',
     result: compactResult(
-      redirected && afterSend ? 'observation_uncertain' : 'ui_contract_mismatch',
+      'ui_contract_mismatch',
       'invocation',
       redirected ? 'conversation_unavailable' : 'owned_conversation_identity_mismatch',
       invocationId,
@@ -10329,6 +10328,10 @@ async function finalizeTurn(outcome: TurnRunOutcome, cdp = ''): Promise<CompactT
     });
     cleanup = detached.status === 'confirmed' ? 'confirmed' : 'unconfirmed';
     detachedOriginalCleanupUnconfirmed = detached.status !== 'confirmed';
+    if (detachedOriginalCleanupUnconfirmed && outcome.result.state === 'observation_uncertain'
+      && outcome.result.cause === 'post_send_absolute_deadline_elapsed') {
+      incidents.push('detached_original_target_not_safely_retired');
+    }
     // #2888: the exact-ID reattach guard saw foreign use (Stop, generation, a
     // different draft, foreign messages, route change): never raw-close it.
     if (detached.status !== 'confirmed' && AFFIRMATIVE_FOREIGN_USE_CAUSES.has(detached.cause ?? '')) {
@@ -10433,6 +10436,10 @@ async function finalizeTurn(outcome: TurnRunOutcome, cdp = ''): Promise<CompactT
     cleanup = detached.status === 'confirmed' ? 'confirmed' : 'unconfirmed';
     if (detached.status !== 'confirmed') {
       detachedOriginalCleanupUnconfirmed = true;
+      if (outcome.result.state === 'observation_uncertain'
+        && outcome.result.cause === 'post_send_absolute_deadline_elapsed') {
+        incidents.push('detached_original_target_not_safely_retired');
+      }
       incidents.push('owned_tab_cleanup_unconfirmed');
       if (!appendIncident({
         eventClass: 'owned_tab_cleanup_unconfirmed',
@@ -11488,7 +11495,7 @@ function projectObservationRecovery(args: ParsedTurnArgs, outcome: TurnRunOutcom
   const cdp = stringOption(args, 'cdp');
   const output = stringOption(args, 'output');
   const invocationId = result.invocation_id;
-  if (profile && cdp && output && !outcome.ownershipForfeited && result.cause !== 'conversation_unavailable') {
+  if (profile && cdp && output && !outcome.ownershipForfeited) {
     try {
       const original = readStateLightTurnObservation(result.configured_profile_key, invocationId);
       const candidate = hasFlag(args, 'new-chat')

@@ -332,6 +332,8 @@ export type ChildExitDiagnostic = 'exited_within_grace' | 'retained_after_result
 export type ParsedTurnResult = TurnResultV1 & {
   readonly resolved_send_count: number;
   readonly incident_classes?: readonly string[];
+  readonly journal_write_failed?: boolean;
+  readonly retirement_cleanup_required?: boolean;
   readonly observed_turn_result_identity?: string;
 };
 
@@ -828,6 +830,8 @@ function parseTurnResult(line: string): ParsedTurnResult | null {
       resolved_send_count,
       ...(Array.isArray(body.incidents) && body.incidents.every((item) => typeof item === 'string')
         ? { incident_classes: body.incidents as string[] } : {}),
+      ...(body.journal_write_failed === true ? { journal_write_failed: true } : {}),
+      ...(body.retirement_cleanup_required === true ? { retirement_cleanup_required: true } : {}),
       observed_turn_result_identity: observedTurnResultIdentity(line),
     };
   } catch {
@@ -1790,8 +1794,7 @@ async function finalizeCandidatePath(
     const cdp = childOption(config, '--cdp');
     const invocation = childOption(config, '--invocation-id');
     const output = childOption(config, '--output');
-    const locator = candidateBound && candidate.cause !== 'conversation_unavailable'
-      && reported && originalUrl && isSupportedChatGptConversationUrl(reported)
+    const locator = candidateBound && reported && originalUrl && isSupportedChatGptConversationUrl(reported)
       && normalizeConversationUrl(reported) === normalizeConversationUrl(originalUrl)
       && profile && cdp && invocation && output
       && resolve(config.cwd, output) === resolve(config.cwd, config.browserOutputPath)
@@ -1808,12 +1811,24 @@ async function finalizeCandidatePath(
       ...(locator ? { conversation_locator: locator } : {}),
       next_action: action,
     };
-    // Retain independent cleanup/publication incidents; a marker is only Send proof.
+    // The residual sent_unharvested row cannot authorize Page.close. Its
+    // ordinary retain/no-Stop diagnostics and unconfirmed cleanup status do
+    // not make the deadline a second lifecycle incident. Keep the cleanup
+    // status in the envelope and all producer diagnostics; actual independent
+    // cleanup/identity/output/journal failures must still be incidents.
+    const retainedWithoutSettlement = candidateBound && original?.phase === 'sent_unharvested'
+      && !original.primary && candidate.resolved_send_count === 1;
+    const retentionDiagnostics = new Set([
+      'send_transport_error', 'owned_generation_stop_not_attempted_authority_absent',
+      'observation_route_only', 'composer_unknown', 'owned_tab_cleanup_unconfirmed',
+    ]);
+    const independentIncident = candidate.journal_write_failed || candidate.retirement_cleanup_required
+      || candidate.predecessor_cleanup_status === 'cleanup_unconfirmed'
+      || candidate.incident_classes?.some((kind) => !retentionDiagnostics.has(kind))
+      || (candidate.cleanup_status === 'cleanup_unconfirmed'
+        && !(retainedWithoutSettlement && candidate.incident_classes?.includes('owned_tab_cleanup_unconfirmed')));
     if (candidate.cause === 'post_send_absolute_deadline_elapsed' && terminal.delivery === 'landed'
-      && !candidate.output && !original?.primary
-      && candidate.cleanup_status !== 'cleanup_unconfirmed'
-      && !candidate.incident_classes?.some((kind) =>
-        /cleanup_unconfirmed|cleanup_required|output_conflict|identity_mismatch|journal_write_failed/u.test(kind))) {
+      && !candidate.output && !original?.primary && !independentIncident) {
       const { incident: _deadlineIncident, ...settled } = terminal;
       terminal = { ...settled, lifecycle_outcome: 'recoverable' };
     }
