@@ -2988,7 +2988,7 @@ async function wakePanesOnEvents(
       || !envelope.terminalHandle || !envelope.cwd
       || !(envelope.lifecycleOutcome === 'success' || envelope.turnResultState === 'ok')) continue;
     const matched = observations.filter((candidate) => candidate.handle === envelope.terminalHandle
-      && candidate.state === 'STOPPED' && Boolean(candidate.incarnationId)
+      && (candidate.state === 'STOPPED' || candidate.state === 'PARKED') && Boolean(candidate.incarnationId)
       && candidate.status?.toLowerCase() !== 'exited'
       && !bareShellHandles.has(candidate.handle));
     if (matched.length !== 1) continue;
