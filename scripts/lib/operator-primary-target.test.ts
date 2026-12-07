@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withCrashRecoverableFileLock } from '../pr2-foundation/journal-lock.ts';
 import type { RuntimeAdapter, RuntimeWorker, RuntimeWorkerIdentity } from '../runtime/contracts.ts';
 import {
@@ -113,6 +113,13 @@ async function boundFixture() {
   if (!bound.ok || !bound.binding) throw new Error(bound.ok ? 'binding missing' : bound.reason);
   return { ...data, assignment: published.assignment, binding: bound.binding };
 }
+
+// Control only the monotonic deadline clock; keep filesystem locks and timers real.
+let deadlineNowMs = 0;
+beforeEach(() => {
+  deadlineNowMs = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => deadlineNowMs);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -420,8 +427,7 @@ describe('operator-primary runtime snapshot fence', () => {
     const adapter = runtime({ resolved: exact, found: exact });
     const resolve = vi.mocked(adapter.resolveAssignmentWorker!);
     resolve.mockImplementation(() => {
-      const start = performance.now();
-      while (performance.now() - start < 25) { /* consume the outer boundary budget */ }
+      deadlineNowMs += 25;
       return { status: 'ok', value: { kind: 'resolved', worker: exact } };
     });
     const result = await withCurrentOperatorPrimaryTarget(
@@ -436,20 +442,28 @@ describe('operator-primary runtime snapshot fence', () => {
   it('fails closed on assignment-store lock contention with zero action', async () => {
     const { file } = await boundFixture();
     let release!: () => void;
+    let signalAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => { signalAcquired = resolve; });
     const held = withCrashRecoverableFileLock(`${file}.lock`, 1, async () => {
-      await new Promise<void>((resolve) => { release = resolve; });
+      await new Promise<void>((resolve) => {
+        release = resolve;
+        signalAcquired();
+      });
     });
-    while (!release) await new Promise((resolve) => setTimeout(resolve, 1));
+    await Promise.race([acquired, held]);
 
-    let calls = 0;
-    const result = await withCurrentOperatorPrimaryTarget({ file, adapter: runtime(), timeoutMs: 250 }, () => {
-      calls += 1;
-      return operatorPrimarySyncResult('unexpected');
-    });
-    expect(result).toEqual({ ok: false, actionEntered: false, reason: 'binding_store_busy' });
-    expect(calls).toBe(0);
-    release();
-    await held;
+    try {
+      let calls = 0;
+      const result = await withCurrentOperatorPrimaryTarget({ file, adapter: runtime(), timeoutMs: 250 }, () => {
+        calls += 1;
+        return operatorPrimarySyncResult('unexpected');
+      });
+      expect(result).toEqual({ ok: false, actionEntered: false, reason: 'binding_store_busy' });
+      expect(calls).toBe(0);
+    } finally {
+      release();
+      await held;
+    }
   });
 
   it('preserves actionEntered=true when the synchronous caller throws', async () => {
