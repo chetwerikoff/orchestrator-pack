@@ -318,6 +318,7 @@ export interface PackReviewRunRecord {
 }
 
 export const PACK_REVIEW_STALE_FAILURE_REASON = 'runner_disappeared_stale';
+export const PACK_REVIEW_PR_CLOSED_FAILURE_REASON = 'pr_closed';
 
 export interface PackReviewStoreOptions {
   projectId?: string;
@@ -1860,6 +1861,7 @@ export function isPackReviewStaleTerminalRun(record: PackReviewRunRecord): boole
 
 export function isPackReviewUnfinishedTerminalRun(record: PackReviewRunRecord): boolean {
   return (record.status === 'failed' || record.status === 'timed_out' || record.status === 'cancelled')
+    && record.failureReason !== PACK_REVIEW_PR_CLOSED_FAILURE_REASON
     && !hasPersistedPackReviewVerdict(record);
 }
 
