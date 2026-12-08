@@ -5456,6 +5456,71 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     },
   );
 
+  it.each([true, false])('Issue #2962: closed PR (merged=%s) retires a possible-delivery delta and releases its Git checkout', async (merged) => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1,
+      sourceRepoRoot: g.checkout, twoSource: true });
+    const { delta } = failedFinalCapDelta(f, g, true);
+    const target = join(f.options.storeRoot, 'worktrees', delta.id);
+    mkdirSync(dirname(target), { recursive: true });
+    const git = (...args: string[]) => {
+      const result = runProcessSync({ command: 'git', args, cwd: g.checkout,
+        inheritParentEnv: true, allowEmptyStdout: true });
+      if (!result.ok) throw new Error('delta worktree fixture: ' + result.stderr);
+      return result.stdout;
+    };
+    const registered = () => git('worktree', 'list', '--porcelain').split(/\r?\n/)
+      .includes('worktree ' + target);
+    git('worktree', 'add', '--detach', target, g.h2);
+    const missingRound = {
+      ...delta.reviewRound!,
+      sourceSlots: delta.reviewRound!.sourceSlots.map((slot) => ({
+        ...slot, lifecycle: 'terminal' as const,
+        terminalClass: 'possible_delivery/missing_result',
+        terminalResult: { kind: 'missing_terminal_result', noResend: true, cause: 'source_comment_missing' },
+      })),
+    };
+    updatePackReviewRun(delta.id, {
+      reviewTargetRoot: target, runnerPid: 99999999,
+      heartbeatAtUtc: '2000-01-01T00:00:00.000Z', reviewRound: missingRound,
+    }, f.options);
+    expect(registered()).toBe(true);
+    const listComments = vi.fn(async () => { throw new Error('closed PR must not observe sources'); });
+    const result = await reconcileStalePackReviewRuns({
+      ...f.input, fixtureCurrentPrHeadSha: g.h2, fixturePrState: 'CLOSED',
+      fixturePrMerged: merged, fixturePrMergedAt: '2026-12-08T05:00:00Z',
+      fixtureGptSourceCommentTransport: { ...f.input.fixtureGptSourceCommentTransport, listComments },
+    });
+    expect(result.results).toContainEqual(expect.objectContaining({
+      runId: delta.id, terminalized: true, reason: 'pr_closed',
+    }));
+    const retired = getPackReviewRun(delta.id, f.options)!;
+    expect(retired).toMatchObject({
+      status: 'cancelled', latestRunStatus: 'cancelled', failureReason: 'pr_closed',
+    });
+    expect(retired.reviewVerdict).toBeUndefined();
+    expect(retired.reviewRound!.sourceSlots).toEqual(missingRound.sourceSlots);
+    expect(listComments).not.toHaveBeenCalled();
+
+    const otherPr = prNumber + 2962;
+    let started = false;
+    await startPackReview({
+      ...f.options, sourceRepoRoot: g.checkout, prNumber: otherPr, headSha: g.h2,
+      claimMode: 'preacquired', fixtureCurrentPrHeadSha: g.h2, fixturePostReviewHeadSha: g.h2,
+      fixturePrState: 'OPEN', fixturePrBody: 'Closes #' + otherPr,
+      fixturePostReviewPrBody: 'Closes #' + otherPr, fixtureRepoSlug: repository,
+      fixtureIssueNumber: otherPr, fixtureIssueTitle: '[T2] Disposable local Git lifecycle',
+      fixtureIssueBody: '\x60\x60\x60complexity-tier\ntier: T2\n\x60\x60\x60',
+      fixtureReviewStdout: cleanPayload(), fixtureUseRealReviewWorktree: true,
+      fixtureGithubReviewId: otherPr, fixtureRequiredStatusWriter: async () => {},
+      fixtureWorkerNotifier: async () => ({ state: 'delivered' as const, reason: 'fixture' }),
+      onRunStarted: () => { started = true; },
+    });
+    expect(started).toBe(true);
+    expect(existsSync(target)).toBe(false);
+    expect(registered()).toBe(false);
+  });
+
   it('Issue #2934: dead stale running two-source final-cap delta reaches order C without resend', async () => {
     const g = finalCapDeltaBoundGraph('linear');
     const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1,
@@ -8771,6 +8836,26 @@ describe('Issue #2576 owned worktree lifecycle with real disposable Git', () => 
     expect(registered(f.repo, target)).toBe(false);
     // The cleanup sweep never terminalizes, reclaims or edits another PR's run record.
     expect(getPackReviewRun(original.id, { projectId, storeRoot: f.storeRoot })).toEqual(before);
+  });
+
+  it('Issue #2962: a preserved PR A checkout is logged and does not block PR B start', async () => {
+    const f = realGitFixture();
+    const old = seedCheckout(f, 257632, process.pid);
+    const diagnostics: string[] = [];
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      diagnostics.push(String(chunk));
+      return true;
+    });
+    let started = false;
+    try {
+      await startPackReview({ ...input(f, 257634), onRunStarted: () => { started = true; } });
+    } finally {
+      write.mockRestore();
+    }
+    expect(started).toBe(true);
+    expect(diagnostics.join('')).toContain('preserved ' + old.runId + ': live or recoverable run holds checkout');
+    expect(existsSync(old.target)).toBe(true);
+    expect(registered(f.repo, old.target)).toBe(true);
   });
 
   it('does not delete an outside-store persisted path, a symlink, or a cross-record live alias', async () => {
