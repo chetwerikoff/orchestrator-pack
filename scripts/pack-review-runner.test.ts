@@ -10607,7 +10607,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     const next = await f.start();
     expect(next.result, JSON.stringify(next.result)).toMatchObject({ created: true, reused: false });
     expect(String(next.result.runId)).not.toBe(f.original.id);
-    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
     expect(listPackReviewRuns(f.options)).toHaveLength(2);
     expect(getPackReviewRun(f.original.id, f.options)).toMatchObject({
       status: 'failed', reviewCycleId: 'different-cycle-2629',

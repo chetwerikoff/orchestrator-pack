@@ -58,7 +58,7 @@ import {
   PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION,
   PACK_REVIEW_LEGACY_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
-  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
   PACK_REVIEW_GPT_SOURCE_ADMISSION_INTERVAL_MS,
   acknowledgePackReviewReset,
   beginPackReviewBodyAmendmentContinuation,
@@ -1907,7 +1907,7 @@ function gptRoundDiagnostics(round: PackReviewGptRoundRecord | undefined): {
 function logicalGptSourceAccounting(version: string | undefined): boolean {
   return version === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
     || version === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
-    || version === PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION;
+    || version === PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION;
 }
 
 /** Source-accounting generation is a frozen run/round fact, not a logical cap-map revision. */
@@ -4920,7 +4920,7 @@ async function recoverStaleGptSourceComments(options: {
   // Generic T3 degraded recovery must not turn its incomplete census into
   // a clean verdict (or discard a late original source).
   const degradedEligible = !options.run.finalCapDelta && round.cardinality === 3
-    && round.accountingVersion !== PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION
+    && round.accountingVersion !== PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION
     && (round.accountingVersion !== PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
       || round.tier === 'T3');
   const requiredSourceCount = options.run.finalCapDelta ? round.cardinality

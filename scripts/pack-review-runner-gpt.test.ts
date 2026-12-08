@@ -39,7 +39,7 @@ import type { CarryoverReplayResult } from './pack-review-carryover.js';
 import {
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
-  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
   selectPackReviewGptSourceCardinality,
   PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION,
   commitPackReviewTerminal,
@@ -5152,7 +5152,7 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
     const prNumber = historical ? 296002 : 296001;
     const f = fixture(prNumber, 'T3', historical);
     process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR = path.join(f.storeRoot, 'bound-issue-snapshots');
-    const version = historical ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION : PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION;
+    const version = historical ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION : PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION;
     const count = historical ? 3 : 2;
     const slots = Array.from({ length: count }, (_, index) => 'source-' + String(index + 1).padStart(2, '0'));
     const originalBody = f.input.fixtureIssueBody + '\n\n## Acceptance criteria\n- Preserve original behavior.\n';
@@ -5195,7 +5195,7 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
     const first = await startRound(originalBody, 1, 2, version, slots);
     const cycle = readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })!.cycle!;
     expect(cycle.consumedRoundOrdinals).toEqual([1]);
-    expect(cycle.gptSourceAccountingVersion).toBe(historical ? undefined : PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION);
+    expect(cycle.gptSourceAccountingVersion).toBe(historical ? undefined : PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION);
     expect(cycle.reviewStageComplete).not.toBe(true);
     expect(f.getObserved()).toBe('pending');
     const second = await startRound(originalBody, 2, 2, version, slots);
@@ -5218,9 +5218,9 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
       const amendment = readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })!.cycle!;
       expect(amendment.cycleId).not.toBe(cycle.cycleId);
       expect(amendment).toMatchObject({
-        frozenTier: 'T3', frozenCap: 1, gptSourceAccountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+        frozenTier: 'T3', frozenCap: 1, gptSourceAccountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
       });
-      const final = await startRound(amendedBody, 1, 1, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, ['source-01', 'source-02']);
+      const final = await startRound(amendedBody, 1, 1, PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION, ['source-01', 'source-02']);
       expect(final.reviewCycleId).toBe(amendment.cycleId);
       expect(f.getObserved()).toBe('success');
       expect(readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })?.cycle).toMatchObject({
@@ -5230,7 +5230,7 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
     }
   });
 
-  it.each(['T1', 'T2'] as const)('Issue #2960: new %s requires and persists all three sources', async (tier) => {
+  it.each(['T1', 'T2'] as const)('Issue #2960: new %s requires and persists both sources', async (tier) => {
     const f = fixture(tier === 'T1' ? 296003 : 296004, tier, false);
     const launched: string[] = [];
     const result = await startPackReview({
@@ -5238,14 +5238,16 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
     });
     expect(result, JSON.stringify(result)).toMatchObject({
       ok: true, created: true,
-      coverage: { kind: 'complete', cardinality: 3, completedSourceCount: 3 },
+      coverage: { kind: 'complete', cardinality: 2, completedSourceCount: 2 },
     });
     const run = getPackReviewRun(String(result.runId), { projectId: f.input.projectId, storeRoot: f.storeRoot })!;
-    expect(launched).toEqual(['source-01', 'source-02', 'source-03']);
+    expect(launched).toEqual(['source-01', 'source-02']);
     expect(run).toMatchObject({
-      accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, logicalRoundOrdinal: 1, logicalRoundCap: 1,
-      reviewRound: { accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, cardinality: 3, settledSourceCount: 3 },
+      accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION, logicalRoundOrdinal: 1, logicalRoundCap: 1,
+      reviewRound: { accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION, cardinality: 2, settledSourceCount: 2 },
     });
+    expect(run.reviewRound!.sourceSlots.map((slot) => slot.slotId)).toEqual(['source-01', 'source-02']);
+    expect(run.reviewRound!.sourceSlots.every((slot) => slot.terminalClass === 'complete_clean')).toBe(true);
     expect(f.getObserved()).toBe('success');
   });
 
@@ -7078,9 +7080,9 @@ describe('Issue #2659 ARCH23:01 old cooldown history versus a newer partial sour
     });
     expect(b1Result, JSON.stringify(b1Result)).toMatchObject({
       ok: true, created: true, status: 'up_to_date',
-      coverage: { kind: 'complete', completedSourceCount: 3, cardinality: 3 },
+      coverage: { kind: 'complete', completedSourceCount: 2, cardinality: 2 },
     });
-    expect(getPackReviewRun(String(b1Result.runId), options)?.accountingVersion).toBe(PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION);
+    expect(getPackReviewRun(String(b1Result.runId), options)?.accountingVersion).toBe(PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION);
     expect(b1Result.runId).not.toBe(original.id);
     expect(b1Result.runId).not.toBe(successor.id);
     expect(getPackReviewRun(original.id, options)?.reviewVerdict).toBeUndefined();

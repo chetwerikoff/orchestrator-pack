@@ -10,7 +10,7 @@ import {
   PACK_REVIEW_LEGACY_CAP_MAP_VERSION,
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
-  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
   createNewPackReviewCycle,
   acknowledgePackReviewReset,
   beginPackReviewBodyAmendmentContinuation,
@@ -688,10 +688,10 @@ describe('Issue #2761 tiered GPT source accounting (separate from logical cycle 
 
 describe('Issue #2960 frozen GPT source accounting', () => {
   it.each([
-    ['T1', 1, 3], ['T2', 1, 3], ['T3', 1, 2], ['T3', 2, 2],
+    ['T1', 1, 2], ['T2', 1, 2], ['T3', 1, 2], ['T3', 2, 2],
   ] as const)('new %s round %s selects %s source slots', (tier, roundOrdinal, expected) => {
     const cycle = createNewPackReviewCycle(tier, { capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION });
-    expect(cycle.gptSourceAccountingVersion).toBe(PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION);
+    expect(cycle.gptSourceAccountingVersion).toBe(PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION);
     expect(cycle.capMapVersion).toBe(PACK_REVIEW_LOGICAL_CAP_MAP_VERSION);
     expect(selectPackReviewGptSourceCardinality({
       reviewer: 'gpt', tier, roundOrdinal, accountingVersion: cycle.gptSourceAccountingVersion,
@@ -700,14 +700,32 @@ describe('Issue #2960 frozen GPT source accounting', () => {
 
   it('preserves logical caps and the non-GPT and prelogical selector rules', () => {
     for (const tier of ['T1', 'T2'] as const) {
-      expect(() => selectPackReviewGptSourceCardinality({
-        reviewer: 'gpt', tier, roundOrdinal: 2, accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
-      })).toThrow(/round ordinal exceeds logical tier cap/);
+      expect(selectPackReviewGptSourceCardinality({
+        reviewer: 'gpt', tier, roundOrdinal: 2, accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
+      })).toBe(1);
+      const cycle = createNewPackReviewCycle(tier, { capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION });
+      expect(cycle.frozenCap).toBe(1);
+      const round = { ...plannedAggregateTestRound(), tier, roundOrdinal: 2,
+        accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION, cardinality: 1,
+        sourceSlots: plannedAggregateTestRound().sourceSlots.slice(0, 1) };
+      expect(() => createPackReviewRun({
+        projectId: 'orchestrator-pack', storeRoot: aggregateTestStoreRoot(), prNumber: 1276,
+        headSha: sha('a'), trustedPackRoot: repoRoot, sourceRepoRoot: repoRoot,
+        reviewRound: round,
+      })).toThrow(/ordinal exceeds tier cap/);
       expect(selectPackReviewGptSourceCardinality({ reviewer: 'gpt', tier, roundOrdinal: 2 })).toBe(1);
     }
     expect(selectPackReviewGptSourceCardinality({
-      reviewer: 'codex', tier: 'T3', roundOrdinal: 2, accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+      reviewer: 'codex', tier: 'T3', roundOrdinal: 2, accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
     })).toBe(1);
+  });
+  it.each(['T1', 'T2', 'T3'] as const)('rejects a three-slot record under the new %s policy', (tier) => {
+    const round = { ...plannedAggregateTestRound(), tier, accountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION };
+    expect(() => createPackReviewRun({
+      projectId: 'orchestrator-pack', storeRoot: aggregateTestStoreRoot(), prNumber: 1276,
+      headSha: sha('a'), trustedPackRoot: repoRoot, sourceRepoRoot: repoRoot,
+      reviewRound: round,
+    })).toThrow(/cardinality violates tier\/round policy/);
   });
 });
 

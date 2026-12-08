@@ -766,8 +766,9 @@ For every required logical round:
 - the runner launches the exact slots selected by the frozen cycle/run source
   policy in `scripts/pack-review-state.ts` as independent fresh ChatGPT project
   chats, at 30-second admission-start intervals, without waiting for predecessor
-  binding or send settlement. New #2960 cycles use T1/T2 `source-01..03` and T3
-  `source-01..02` per permitted round; full census is respectively 3/3 and 2/2.
+  binding or send settlement. New #2960 cycles use `source-01..02` for round
+  one of every tier and every T3 round; full census is 2/2. The selector returns
+  one for later T1/T2 rounds where permitted, without authorizing extra rounds.
   The ordinary logical cap remains T1/T2/T3=1/1/2; amendment continuations
   retain their actual cap of one. Historical cycles and runs retain their
   original policy: tiered 1/2/3 with only T3 eligible for after-grace 2/3,
@@ -800,8 +801,8 @@ fixer never merges unless the direct top-level operator separately orders merge.
 Preserve the existing logical-round economics and settlement authority:
 
 ```text
-T1 -> 1 logical round x 3 GPT sources (new #2960 cycles)
-T2 -> 1 logical round x 3 GPT sources (new #2960 cycles)
+T1 -> 1 logical round x 2 GPT sources (new #2960 cycles)
+T2 -> 1 logical round x 2 GPT sources (new #2960 cycles)
 T3 -> 2 logical rounds x 2 GPT sources each (new ordinary #2960 cycles)
 Amendment continuation -> 1 logical round x frozen cycle source count
 Historical tiered runs -> frozen 1/2/3 source policy
