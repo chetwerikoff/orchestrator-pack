@@ -31,6 +31,7 @@ import {
   PACK_REVIEW_LOGICAL_CAPS,
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
   PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION,
   PACK_REVIEW_DISTINCT_HEAD_CAPS,
   PACK_REVIEW_LEGACY_CAP_MAP_VERSION,
@@ -216,7 +217,7 @@ export function derivePackReviewNoJudgmentBudgetOutcome(
   consumedRoundOrdinals: readonly number[],
 ): 'non_consuming_no_judgment' | null {
   const coverage = derivePackReviewGptCoverage(run.reviewRound);
-  if (![PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION].includes(run.accountingVersion ?? '')
+  if (![PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION].includes(run.accountingVersion ?? '')
     || !Number.isInteger(run.logicalRoundOrdinal)
     || !['failed', 'timed_out', 'cancelled'].includes(run.status)
     || run.automaticBudgetDisposition !== 'consume'
@@ -845,14 +846,15 @@ function normalizePackReviewGptRoundRecord(value: unknown, path = ''): PackRevie
   const accountingVersion = raw.accountingVersion === undefined
     ? PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION
     : requiredJsonString(raw.accountingVersion, 'reviewRound accountingVersion', path);
-  if (![PACK_REVIEW_CAP_MAP_VERSION, PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION, PACK_REVIEW_LEGACY_CAP_MAP_VERSION]
+  if (![PACK_REVIEW_CAP_MAP_VERSION, PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION, PACK_REVIEW_LEGACY_CAP_MAP_VERSION]
       .includes(accountingVersion)) {
     throw new Error(`corrupt pack review run record${path ? ` at ${path}` : ''}: invalid reviewRound accountingVersion`);
   }
   const roundOrdinal = requiredJsonPositiveInteger(raw.roundOrdinal, 'reviewRound roundOrdinal', path);
   const cardinality = requiredJsonPositiveInteger(raw.cardinality, 'reviewRound cardinality', path);
   const tierCap = (accountingVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
-    || accountingVersion === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION)
+    || accountingVersion === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
+    || accountingVersion === PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION)
     ? PACK_REVIEW_LOGICAL_CAPS[tier]
     : PACK_REVIEW_DISTINCT_HEAD_CAPS[tier];
   if (roundOrdinal > tierCap) {
@@ -983,7 +985,8 @@ function normalizePackReviewGptRoundRecord(value: unknown, path = ''): PackRevie
       && (accountingVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
         || (accountingVersion === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION && tier === 'T3')
         || (accountingVersion !== PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
-          && accountingVersion !== PACK_REVIEW_LOGICAL_CAP_MAP_VERSION));
+          && accountingVersion !== PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+          && accountingVersion !== PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION));
     if (!fullCensus && !allowedDegraded) {
       throw new Error(
         `corrupt pack review run record${path ? ` at ${path}` : ''}: invalid reviewRound settledSourceCount`,
@@ -1604,7 +1607,7 @@ function parseRecord(
     ? undefined
     : requiredJsonString(raw.accountingVersion, 'accountingVersion', path);
   if (accountingVersion !== undefined
-      && ![PACK_REVIEW_CAP_MAP_VERSION, PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION, PACK_REVIEW_LEGACY_CAP_MAP_VERSION]
+      && ![PACK_REVIEW_CAP_MAP_VERSION, PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION, PACK_REVIEW_LEGACY_CAP_MAP_VERSION]
         .includes(accountingVersion)) {
     throw new Error(`corrupt pack review run record at ${path}: invalid accountingVersion`);
   }
@@ -1692,7 +1695,7 @@ function parseRecord(
       && boundIssueSnapshotDigest !== reviewRound.boundIssueSnapshotDigest) {
     throw new Error(`corrupt pack review run record at ${path}: GPT/native bound Issue digest differs`);
   }
-  const logicalSourceVersions = [PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION];
+  const logicalSourceVersions = [PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION];
   if (reviewRound && (logicalSourceVersions.includes(accountingVersion ?? '')
       || logicalSourceVersions.includes(reviewRound.accountingVersion ?? ''))) {
     // Supplemental reviews may carry the cycle's historical source version but

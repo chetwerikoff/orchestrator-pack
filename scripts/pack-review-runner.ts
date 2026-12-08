@@ -58,6 +58,7 @@ import {
   PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION,
   PACK_REVIEW_LEGACY_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
   PACK_REVIEW_GPT_SOURCE_ADMISSION_INTERVAL_MS,
   acknowledgePackReviewReset,
   beginPackReviewBodyAmendmentContinuation,
@@ -1905,7 +1906,8 @@ function gptRoundDiagnostics(round: PackReviewGptRoundRecord | undefined): {
 
 function logicalGptSourceAccounting(version: string | undefined): boolean {
   return version === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
-    || version === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION;
+    || version === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
+    || version === PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION;
 }
 
 /** Source-accounting generation is a frozen run/round fact, not a logical cap-map revision. */
@@ -4918,6 +4920,7 @@ async function recoverStaleGptSourceComments(options: {
   // Generic T3 degraded recovery must not turn its incomplete census into
   // a clean verdict (or discard a late original source).
   const degradedEligible = !options.run.finalCapDelta && round.cardinality === 3
+    && round.accountingVersion !== PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION
     && (round.accountingVersion !== PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
       || round.tier === 'T3');
   const requiredSourceCount = options.run.finalCapDelta ? round.cardinality
@@ -9290,7 +9293,7 @@ export async function reconcileStalePackReviewRuns(
           candidate, readPackReviewAuthority(candidate.prNumber, { storeRoot }),
         );
       } catch (error) {
-        const candidateIsFinalCap = candidate.accountingVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+        const candidateIsFinalCap = logicalGptSourceAccounting(candidate.accountingVersion)
           && candidate.logicalRoundCap !== undefined
           && candidate.logicalRoundOrdinal === candidate.logicalRoundCap;
         if (!candidateIsFinalCap) throw error;
@@ -9320,7 +9323,7 @@ export async function reconcileStalePackReviewRuns(
       } catch (error) {
         // The stored capped round identifies the failed authority read, not
         // the current live head. Do not attribute a historical SHA to it.
-        if (candidate.accountingVersion !== PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+        if (!logicalGptSourceAccounting(candidate.accountingVersion)
             || candidate.logicalRoundCap === undefined
             || candidate.logicalRoundOrdinal !== candidate.logicalRoundCap) throw error;
         return { ok: true, results: [...results, measureFinalCapRefusal({
@@ -9460,7 +9463,7 @@ export async function reconcileStalePackReviewRuns(
           terminalized: false,
           statusReconciled: publication.verified,
           recovered: true,
-          degraded: run.reviewRound?.settledSourceCount === 2,
+          degraded: run.reviewRound?.cardinality === 3 && run.reviewRound.settledSourceCount === 2,
           settledSourceCount: run.reviewRound?.settledSourceCount,
           reason: resumed.reason === 'completed'
             ? publication.verified ? 'gpt_journaled_delivery_resumed'
@@ -9576,7 +9579,7 @@ export async function reconcileStalePackReviewRuns(
             terminalized: false,
             statusReconciled: !recoveredRun.finalCapDelta && publication.verified,
             recovered: true,
-            degraded: recoveredRun.reviewRound?.settledSourceCount === 2,
+            degraded: recoveredRun.reviewRound?.cardinality === 3 && recoveredRun.reviewRound.settledSourceCount === 2,
             settledSourceCount: recoveredRun.reviewRound?.settledSourceCount,
             reason: resumed.reason === 'completed'
               ? publication.verified ? 'gpt_source_comments_recovered_and_delivered'
@@ -12345,8 +12348,25 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
       : logicalAccounting
         ? (authority.cycle?.consumedRoundOrdinals?.length ?? 0) + 1
       : (authority.cycle?.consumedHeadShas.length ?? 0) + 1;
+    // Source accounting is frozen independently of the logical cap-map.
+    // Saved ordinary GPT rounds retain their exact generation on replacement;
+    // pre-upgrade cycles otherwise retain their original source policy.
+    const priorSourceRun = reviewer === 'gpt' && logicalAccounting && !supplementalMode
+      ? listPackReviewRunRecordsRaw({ projectId, storeRoot })
+          .filter((candidate) => candidate.prNumber === target.prNumber
+            && candidate.reviewCycleId === authority.cycle?.cycleId
+            && candidate.automaticBudgetDisposition !== 'non_consuming_explicit'
+            && candidate.logicalRoundOrdinal !== undefined
+            && candidate.logicalRoundOrdinal <= roundOrdinal
+            && frozenLogicalGptSourceIdentity(candidate))
+          .sort((left, right) => (right.logicalRoundOrdinal! - left.logicalRoundOrdinal!)
+            || Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0]
+      : undefined;
     const accountingVersion = reviewer === 'gpt' && logicalAccounting && !supplementalMode
-      ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
+      ? (priorSourceRun?.logicalRoundOrdinal === roundOrdinal ? priorSourceRun.accountingVersion : undefined)
+        ?? authority.cycle?.gptSourceAccountingVersion
+        ?? priorSourceRun?.accountingVersion
+        ?? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION
       : authority.cycle?.capMapVersion;
     const cardinality = selectPackReviewGptSourceCardinality({
       reviewer: reviewer ?? 'codex',
