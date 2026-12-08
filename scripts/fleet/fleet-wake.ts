@@ -3074,6 +3074,17 @@ async function wakePanesOnEvents(
     };
     const pulls = (options.listOpenPulls ?? listOpenPullHeads)(repository);
     const coordinatorPull = pulls.find((pull) => pull.sha === coordinatorCiSha);
+    // A finished-CI PR with no owner pane still needs a next step: wake the selected coordinator
+    // once per head CI finish. The key matches the coordinator CI wake above, so one finish never wakes twice.
+    const wakeCoordinatorUnowned = (pull: OpenPullHead, at: number): void => {
+      if (!coordinator) return;
+      const key = `event:${coordinator.handle}:ci:${pull.number}:${pull.sha}:${at}`;
+      if (store.hasParkedWakeEvent(key) || wakes.some((wake) => wake.key === key)) return;
+      wakes.push({
+        pane: coordinator, key, ci: { pull },
+        message: `Wake: CI on ${pull.sha} finished for PR #${pull.number} (verdict: checks-completed); no owner pane, give it its next step.`,
+      });
+    };
     for (const pull of pulls) {
       if (!hasStopped && pull !== coordinatorPull) continue;
       const at = finishedAt(repository, pull.sha);
@@ -3096,7 +3107,10 @@ async function wakePanesOnEvents(
       if (pull.issue) {
         pane = ownerForPull(pull, observations);
         if (!pane) {
-          if (matchingIssueAssignmentRows(options, repository, pull.issue) !== 0) continue;
+          if (matchingIssueAssignmentRows(options, repository, pull.issue) !== 0) {
+            wakeCoordinatorUnowned(pull, at);
+            continue;
+          }
           pane = pullOwner(pull, observations, headOf, unreadable);
           fallbackIssue = pull.issue;
         }
@@ -3111,6 +3125,7 @@ async function wakePanesOnEvents(
           store.markParkedWakeEvent(unowned);
           log(`no owner pane for PR #${pull.number}: CI finished on ${pull.sha}`);
         }
+        wakeCoordinatorUnowned(pull, at);
         continue;
       }
       // Current-head STOPPED CI fallback stays separate from named PARKED waits.
