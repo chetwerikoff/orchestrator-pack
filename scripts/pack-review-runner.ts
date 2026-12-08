@@ -113,6 +113,7 @@ import {
 import { loadCanonicalReviewContract } from './lib/pack-pr-review-contract.ts';
 import {
   PACK_REVIEW_ACTIVE_STATUSES,
+  PACK_REVIEW_PR_CLOSED_FAILURE_REASON,
   createPackReviewRun,
   derivePackReviewGptCoverage,
   derivePackReviewNoJudgmentBudgetOutcome,
@@ -2335,6 +2336,7 @@ function reviewWorktreeHolderAbandoned(record: PackReviewRunRecord): boolean {
   if (!isPackReviewRunStale({ ...record, status: 'reviewing' })) return false;
   // Even a dead GPT owner may retain unfinished source slots for same-round recovery.
   if (record.reviewRound && record.reviewRound.settledSourceCount === undefined
+      && record.failureReason !== PACK_REVIEW_PR_CLOSED_FAILURE_REASON
       && !hasPersistedPackReviewVerdict(record)) return false;
   // A different active PR/head claim holder may be taking over an unchanged stale record.
   // Preserve unreadable or ambiguous claims rather than deleting a concurrent checkout.
@@ -6413,6 +6415,35 @@ async function observePackReviewVerdictDelivery(options: {
 }
 
 
+type InactiveReviewPr = { headSha: string; state: string; merged: boolean; mergedAt: string;
+  body: string };
+
+async function readInactiveReviewPr(
+  input: ReconcileStalePackReviewRunsInput, repoSlug: string, prNumber: number,
+): Promise<InactiveReviewPr | null> {
+  if (process.env.OPK_VITEST_HARNESS === '1') {
+    const state = trim(input.fixturePrState).toLowerCase();
+    if (input.fixturePrMerged !== true && state !== 'closed') return null;
+    return { headSha: trim(input.fixtureCurrentPrHeadSha).toLowerCase(),
+      state, merged: input.fixturePrMerged === true, mergedAt: trim(input.fixturePrMergedAt),
+      body: input.fixturePrBody ?? '' };
+  }
+  const output = await requireProcess(await runProcess({
+    command: resolveTrackedGhWrapper(),
+    args: ['api', `repos/${repoSlug}/pulls/${prNumber}`],
+    cwd: input.sourceRepoRoot,
+    inheritParentEnv: true, allowEmptyStdout: false, timeoutMs: 30_000,
+  }), 'gh api merged PR metadata');
+  const value = JSON.parse(output) as {
+    head?: { sha?: unknown }; state?: unknown; merged?: unknown;
+    merged_at?: unknown; body?: unknown;
+  };
+  if (value.state === 'open' && value.merged !== true) return null;
+  return { headSha: trim(value.head?.sha).toLowerCase(),
+    state: trim(value.state).toLowerCase(), merged: value.merged === true,
+    mergedAt: trim(value.merged_at), body: typeof value.body === 'string' ? value.body : '' };
+}
+
 /**
  * Restore only an already-committed, pre-merge canonical terminal's required
  * status on its original historical PR head. Closing/merged metadata is read
@@ -6421,37 +6452,11 @@ async function observePackReviewVerdictDelivery(options: {
 async function reconcileMergedPackReviewTerminalStatus(
   input: ReconcileStalePackReviewRunsInput,
   options: { projectId: string; storeRoot: string; repoSlug: string },
+  inspected: InactiveReviewPr | null,
 ): Promise<Record<string, unknown> | null> {
   if (!input.prNumber) return null;
   const prNumber = input.prNumber;
-  type MergedPr = { headSha: string; state: string; merged: boolean; mergedAt: string;
-    body: string };
-  const readPr = async (): Promise<MergedPr | null> => {
-    if (process.env.OPK_VITEST_HARNESS === '1') {
-      if (input.fixturePrMerged !== true) return null;
-      return { headSha: trim(input.fixtureCurrentPrHeadSha).toLowerCase(),
-        state: trim(input.fixturePrState).toLowerCase(),
-        merged: true, mergedAt: trim(input.fixturePrMergedAt),
-        body: input.fixturePrBody ?? '' };
-    }
-    const output = await requireProcess(await runProcess({
-      command: resolveTrackedGhWrapper(),
-      args: ['api', `repos/${options.repoSlug}/pulls/${prNumber}`],
-      cwd: input.sourceRepoRoot,
-      inheritParentEnv: true, allowEmptyStdout: false, timeoutMs: 30_000,
-    }), 'gh api merged PR metadata');
-    const value = JSON.parse(output) as {
-      head?: { sha?: unknown }; state?: unknown; merged?: unknown;
-      merged_at?: unknown; body?: unknown;
-    };
-    if (value.state === 'open' && value.merged !== true) return null;
-    return { headSha: trim(value.head?.sha).toLowerCase(),
-      state: trim(value.state).toLowerCase(), merged: value.merged === true,
-      mergedAt: trim(value.merged_at), body: typeof value.body === 'string' ? value.body : '' };
-  };
-  let inspected: MergedPr | null;
-  try { inspected = await readPr(); }
-  catch { return null; } // Do not convert an unavailable PR read into merge authority.
+  const readPr = () => readInactiveReviewPr(input, options.repoSlug, prNumber);
   if (!inspected) return null;
   const failure = (reason: string) => ({
     prNumber, headSha: inspected!.headSha, mergedTerminalStatusRecovery: true,
@@ -9061,10 +9066,51 @@ export async function reconcileStalePackReviewRuns(
     return { ok: true, results: [result!] };
   }
   const records = await readBoundRecords(initialRecords);
+  const results: Array<Record<string, unknown>> = [];
+  const closedPrs = new Set<number>();
+  const prMetadata = new Map<number, Promise<InactiveReviewPr | null>>();
+  const inactivePr = (prNumber: number) => {
+    let read = prMetadata.get(prNumber);
+    if (!read) {
+      read = readInactiveReviewPr(input, repoSlug, prNumber).catch(() => null);
+      prMetadata.set(prNumber, read);
+    }
+    return read;
+  };
+  const scopedPr = input.immediate && input.prNumber ? await inactivePr(input.prNumber) : null;
+  if (input.prNumber && (scopedPr?.state === 'closed' || scopedPr?.merged)) {
+    closedPrs.add(input.prNumber);
+  }
+  // A closed PR needs no source census or review delivery to retire an
+  // unfinished run. Keep its attempted sources as history, not a verdict.
+  for (const candidate of records) {
+    if (input.runId && candidate.id !== input.runId) continue;
+    if (input.staleOnly && !isPackReviewRunStale(candidate)) continue;
+    if (candidate.canonicalRepository?.toLowerCase() !== repoSlug.toLowerCase()
+        || hasPersistedPackReviewVerdict(candidate)
+        || (!PACK_REVIEW_ACTIVE_STATUSES.has(candidate.status)
+          && !isPackReviewUnfinishedTerminalRun(candidate))) continue;
+    const pr = await inactivePr(candidate.prNumber);
+    if (pr?.state !== 'closed' && !pr?.merged) continue;
+    closedPrs.add(candidate.prNumber);
+    const retired = updatePackReviewRunIf(candidate.id, (all) => {
+      const current = all.find((record) => record.id === candidate.id);
+      return Boolean(current && !hasPersistedPackReviewVerdict(current)
+        && (PACK_REVIEW_ACTIVE_STATUSES.has(current.status)
+          || isPackReviewUnfinishedTerminalRun(current)));
+    }, {
+      status: 'cancelled', latestRunStatus: 'cancelled',
+      failureReason: PACK_REVIEW_PR_CLOSED_FAILURE_REASON,
+      completedAtUtc: candidate.completedAtUtc ?? new Date().toISOString(),
+    }, { projectId, storeRoot });
+    if (retired) results.push({ runId: candidate.id, terminalized: true,
+      statusReconciled: false, reason: PACK_REVIEW_PR_CLOSED_FAILURE_REASON });
+  }
   // Match the existing PR-led same-head repository identity rule before
   // final-cap settlement can act on a checkout whose legacy identity is unknown.
   // Do not treat unrelated historical heads or other PRs as the live target.
-  if (input.immediate && input.prNumber && records.some((run) => !run.canonicalRepository)) {
+  if (input.immediate && input.prNumber && !closedPrs.has(input.prNumber)
+      && records.some((run) => !run.canonicalRepository)) {
     let scopedAuthority: ReturnType<typeof readPackReviewAuthority>;
     try { scopedAuthority = readPackReviewAuthority(input.prNumber, { storeRoot }); }
     catch {
@@ -9102,12 +9148,12 @@ export async function reconcileStalePackReviewRuns(
   // Guard journal-only recovery before any stale-status or review delivery write.
   if (records.some((run) =>
     run.canonicalRepository === repoSlug
+    && !closedPrs.has(run.prNumber)
     && Boolean(packReviewJournaledPayload(run))
     && packReviewDeliveryNeedsResume(run))) {
     const invalidAuthority = packReviewResumeReviewerAuthorityError(process.env);
     if (invalidAuthority) throw new Error(invalidAuthority);
   }
-  const results: Array<Record<string, unknown>> = [];
   const restoreLatestAuthority = async (
     staleRun: PackReviewRunRecord,
     writeRequiredStatus: PackReviewRequiredStatusWriter,
@@ -9232,6 +9278,7 @@ export async function reconcileStalePackReviewRuns(
 
   for (const candidate of records) {
     if (input.runId && candidate.id !== input.runId) continue;
+    if (closedPrs.has(candidate.prNumber)) continue;
     const activeStale = isPackReviewRunStale(candidate);
     if (input.staleOnly && !activeStale) continue;
     // The live final-cap delta owner is still settling its source batch.
@@ -10437,11 +10484,11 @@ export async function reconcileStalePackReviewRuns(
 
   if (input.immediate && input.prNumber) {
     const mergedStatus = await reconcileMergedPackReviewTerminalStatus(
-      input, { projectId, storeRoot, repoSlug },
+      input, { projectId, storeRoot, repoSlug }, scopedPr,
     );
     if (mergedStatus) {
       results.push(mergedStatus);
-    } else {
+    } else if (!closedPrs.has(input.prNumber)) {
       const settlement = await reconcileFinalCapSettlement(input, { projectId, storeRoot, repoSlug });
       if (settlement) {
         results.push(settlement);
@@ -10461,7 +10508,7 @@ export async function reconcileStalePackReviewRuns(
 
   // A scoped reconcile is also a status-repair entrypoint when a previously
   // delivered cap-one run is now an outstanding cap-two cycle. No new reviewer.
-  if (input.prNumber) {
+  if (input.prNumber && !closedPrs.has(input.prNumber)) {
     let authority: ReturnType<typeof readPackReviewAuthority>;
     let historic: PackReviewRunRecord | null;
     try {
