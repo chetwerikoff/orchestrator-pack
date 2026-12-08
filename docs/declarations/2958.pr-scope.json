@@ -1,0 +1,24 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2958,
+  "declared_paths": [
+    "docs/declarations/2958.pr-scope.json",
+    "scripts/fleet/fixtures/orch-claude-update-available-screen.txt",
+    "scripts/fleet/fleet-sweep.test.ts",
+    "scripts/fleet/fleet-sweep.ts"
+  ],
+  "denylist": [
+    ".env*",
+    "credentials/",
+    "packages/core/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    "docs/declarations/",
+    "scripts/fleet/fixtures/",
+    "scripts/fleet/fleet-sweep.test.ts",
+    "scripts/fleet/fleet-sweep.ts"
+  ],
+  "source_revision": "4e4fdd306cc82c367f87a23352a6ecfe6d56f136"
+}

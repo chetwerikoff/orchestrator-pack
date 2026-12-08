@@ -1228,6 +1228,41 @@ describe('Issue #2863 wide OpenCode idle composer is chrome, not the final or in
     expect(lastFleetParkedLine(screen)).toBe('PARKED on CI on 0ef87924324e29dd33297e5685210a387e8d81fa');
   });
 
+  // Issue #2958: the park is the last `PARKED on` line unless a denylisted line follows it.
+  it.each([
+    ['orch-claude-update-available-screen.txt', 'PARKED on CI on c33a1f88871b40edec82311347ca8c2cda630c15'],
+    ['ff2953-claude-recap-screen.txt', 'PARKED on CI on 9f716ee2c6c771e0128850731252b1639ad2d8de'],
+    ['ff2951-opencode-footer-overlap-screen.txt', 'PARKED on CI on 0ef87924324e29dd33297e5685210a387e8d81fa'],
+  ])('Issue #2958: saved screen %s stays PARKED on its own park line', (name, park) => {
+    const screen = readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+    expect(lastFleetParkedLine(screen)).toBe(park);
+    expect(ownPaneOutcome(screen).wait).toBe(park);
+    expect(classifyFleetPane(screen, native.handle, new MemoryPollingStore())).toBe('PARKED');
+    expect(sweep(screen)).toMatchObject({ state: 'PARKED', wait: park, ownParkObservation: park });
+  });
+
+  it.each([
+    ['a Claude prompt with text', '❯ new instruction'],
+    ['a `>` prompt with text', '> new instruction'],
+    ['a User: line', 'User: new instruction'],
+    ['a Claude bullet message', '● New work started.'],
+    ['a tool line', '  Bash(git status)'],
+    ['a running spinner', '⠋ Running tests'],
+    ['an OpenCode gutter row', '  ┃  New instruction: rebase now.'],
+  ])('Issue #2958: %s after the park supersedes it', (_name, later) => {
+    const screen = ['● CI is running.', '  PARKED on CI on 0000000000000000000000000000000000000001', later].join('\n');
+    expect(lastFleetParkedLine(screen)).toBeUndefined();
+  });
+
+  it('Issue #2958: an empty prompt glyph, rule and status rows after the park are ignored', () => {
+    const park = 'PARKED on CI on 0000000000000000000000000000000000000001';
+    const screen = ['● CI is running.', `  ${park}`, '✻ Sautéed for 9s · done 11:05 PM',
+      '                      Update available · run mise upgrade claude', '─'.repeat(60), '❯', '─'.repeat(60),
+      '  bypass permissions on (shift+tab to cycle)'].join('\n');
+    expect(lastFleetParkedLine(screen)).toBe(park);
+    expect(ownPaneOutcome(screen).wait).toBe(park);
+  });
+
   it('a gutter message directly above the composer rows stays incoming and supersedes the park', () => {
     const lines = frame('     ' + gate).split('\n');
     const at = lines.findIndex((line) => line.includes('~/orca/workspaces'));

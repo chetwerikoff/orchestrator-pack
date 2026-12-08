@@ -1,0 +1,10 @@
+● Worker pane is idle after its handoff, and I own the CI wait. The wake fired early: 3 Vitest lanes are still running on c33a1f8.
+  Nothing for the worker to do.
+  PARKED on CI on c33a1f88871b40edec82311347ca8c2cda630c15
+✻ Sautéed for 9s · done 11:05 PM
+                                                                                             Update available · run mise upgrade claude
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ jev-auto-mode: auto · 17✓ 0? 0✗
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents
