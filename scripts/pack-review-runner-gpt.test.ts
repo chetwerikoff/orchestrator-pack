@@ -39,6 +39,7 @@ import type { CarryoverReplayResult } from './pack-review-carryover.js';
 import {
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
   PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION,
+  PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
   selectPackReviewGptSourceCardinality,
   PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION,
   commitPackReviewTerminal,
@@ -197,6 +198,17 @@ function harnessEnv(storeRoot: string, capture: string): void {
     'orchestrator-pack',
     'review-start-claims',
   );
+}
+
+/** Serialize the exact pre-#2960 cycle shape in the isolated test store. */
+function historicalGptCycle(storeRoot: string, prNumber: number, tier: 'T1' | 'T2' | 'T3', headSha = HEAD_A) {
+  const options = { storeRoot };
+  if (readPackReviewAuthority(prNumber, options)) return;
+  const authority = initializePackReviewAuthority({
+    prNumber, headSha, tier, capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options,
+  });
+  delete authority.cycle!.gptSourceAccountingVersion;
+  writeFileSync(path.join(storeRoot, 'authority', `pr-${prNumber}.json`), JSON.stringify(authority));
 }
 
 /** Prepare original GitHub comments and their immutable terminal evidence
@@ -1911,6 +1923,7 @@ describe('canonical Browser-GPT PR command (Issue #1111)', () => {
 describe('GPT plural source round (Issue #1276)', () => {
   it('freezes three slots and settles every source before publication', async () => {
     const storeRoot = tempRoot('opk-gpt-plural-');
+    historicalGptCycle(storeRoot, 1276, 'T3');
     const capture = path.join(storeRoot, 'github-review.json');
     harnessEnv(storeRoot, capture);
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -1950,6 +1963,7 @@ describe('Issue #1276 deterministic smoke fixtures', () => {
     capture: string,
     overrides: Record<string, unknown> = {},
   ): Parameters<typeof startPackReview>[0] {
+    historicalGptCycle(storeRoot, 1276, 'T3');
     return {
       projectId: 'orchestrator-pack',
       storeRoot,
@@ -3461,6 +3475,7 @@ describe('Issue #1393 legacy aggregate compatibility and runner harvest matrix',
     storeRoot: string,
     overrides: Record<string, unknown> = {},
   ): Parameters<typeof startPackReview>[0] {
+    historicalGptCycle(storeRoot, 1276, 'T3');
     return {
       projectId: 'orchestrator-pack',
       storeRoot,
@@ -4352,6 +4367,7 @@ describe('Issue #2451 final-cap fixer regressions', () => {
 
   async function failedZeroJudgmentFixture() {
     const storeRoot = tempRoot('opk-2451-fixer-');
+    historicalGptCycle(storeRoot, 2451, 'T2');
     const capture = path.join(storeRoot, 'review.json');
     harnessEnv(storeRoot, capture);
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -5051,8 +5067,9 @@ describe('Issue #2496 r03 public GPT command settlement', () => {
 });
 
 describe('Issue #2496 r03 genuine GPT source delivery and status observation', () => {
-  function fixture(prNumber: number) {
+  function fixture(prNumber: number, tier: 'T1' | 'T2' | 'T3' = 'T2', historical = true) {
     const storeRoot = tempRoot('opk-2496-gpt-observed-status-');
+    if (historical) historicalGptCycle(storeRoot, prNumber, tier);
     const capture = path.join(storeRoot, 'github-review.json');
     harnessEnv(storeRoot, capture);
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -5094,14 +5111,13 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
       fixturePrBody: `Closes #${prNumber}`, fixturePostReviewPrBody: `Closes #${prNumber}`,
       fixtureRepoSlug: 'chetwerikoff/orchestrator-pack',
       fixtureIssueNumber: prNumber,
-      fixtureIssueTitle: "[T2] Same head status", fixtureIssueBody: '```complexity-tier\ntier: T2\n```',
+      fixtureIssueTitle: `[${tier}] Same head status`, fixtureIssueBody: `\`\`\`complexity-tier\ntier: ${tier}\n\`\`\``,
       claimMode: 'preacquired' as const,
       fixtureGptSourceCommentTransport: sourceTransport,
       fixtureGithubReviewTransport: reviewTransport,
       fixtureBeforeGptSourceCommentCensus: async ({ identity }: { identity: PackGptSourceIdentity }) => {
         if (sourceComments.some((comment) => comment.body.includes(`invocation=${identity.invocationId}`))) return;
-        const ordinal = Number(identity.slotId.slice(-2));
-        const id = prNumber * 10 + ordinal;
+        const id = prNumber * 100 + sourceComments.length + 1;
         const createdAt = new Date().toISOString();
         sourceComments.push({
           id, body: formatPackGptSourceCommentEnvelope(identity, 'NO_FINDINGS'),
@@ -5131,6 +5147,107 @@ describe('Issue #2496 r03 genuine GPT source delivery and status observation', (
       getObserved: () => observed,
     };
   }
+
+  it.each([false, true])('Issue #2960: persisted ordinary T3 rounds use their frozen policy (historical=%s)', async (historical) => {
+    const prNumber = historical ? 296002 : 296001;
+    const f = fixture(prNumber, 'T3', historical);
+    process.env.OPK_BOUND_ISSUE_SNAPSHOT_STORE_DIR = path.join(f.storeRoot, 'bound-issue-snapshots');
+    const version = historical ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION : PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION;
+    const count = historical ? 3 : 2;
+    const slots = Array.from({ length: count }, (_, index) => 'source-' + String(index + 1).padStart(2, '0'));
+    const originalBody = f.input.fixtureIssueBody + '\n\n## Acceptance criteria\n- Preserve original behavior.\n';
+    const input = {
+      ...f.input, fixtureIssueBody: originalBody,
+      fixtureRequiredCiPolicy: { contexts: ['CI'], checks: [] },
+      fixtureRequiredCiChecks: [{ name: 'CI', state: 'SUCCESS' }],
+      fixtureRequiredCiHeadAfterGate: HEAD_A,
+    };
+    const options = { projectId: f.input.projectId, storeRoot: f.storeRoot };
+    const startRound = async (body: string, ordinal: number, cap: number, expectedVersion: string, expectedSlots: string[]) => {
+      const attempts: Record<string, Array<{ stdout: string; exitCode: number }>> = {};
+      const launched: string[] = [];
+      const result = await startPackReview({
+        ...input, fixtureIssueBody: body,
+        fixtureReviewBySourceSlot: attempts,
+        fixtureAfterGptInvocationBound: ({ slotId, invocationId }) => {
+          launched.push(slotId);
+          attempts[slotId] = [{ stdout: successfulCleanReviewPayload(invocationId), exitCode: 0 }];
+        },
+      });
+      expect(result, JSON.stringify(result)).toMatchObject({
+        ok: true, created: true,
+        coverage: { kind: 'complete', completedSourceCount: expectedSlots.length, cardinality: expectedSlots.length },
+      });
+      const run = getPackReviewRun(String(result.runId), options)!;
+      expect(launched).toEqual(expectedSlots);
+      expect(run).toMatchObject({
+        accountingVersion: expectedVersion, logicalRoundOrdinal: ordinal, logicalRoundCap: cap,
+        reviewVerdict: 'clean',
+        reviewRound: { accountingVersion: expectedVersion, roundOrdinal: ordinal,
+          cardinality: expectedSlots.length, settledSourceCount: expectedSlots.length },
+      });
+      expect(run.reviewRound!.sourceSlots.map((slot) => slot.slotId)).toEqual(expectedSlots);
+      expect(run.reviewRound!.sourceSlots.every((slot) => slot.terminalClass === 'complete_clean')).toBe(true);
+      expect(f.reviews.at(-1)?.body).not.toContain('degraded after timeout');
+      return run;
+    };
+
+    const first = await startRound(originalBody, 1, 2, version, slots);
+    const cycle = readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })!.cycle!;
+    expect(cycle.consumedRoundOrdinals).toEqual([1]);
+    expect(cycle.gptSourceAccountingVersion).toBe(historical ? undefined : PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION);
+    expect(cycle.reviewStageComplete).not.toBe(true);
+    expect(f.getObserved()).toBe('pending');
+    const second = await startRound(originalBody, 2, 2, version, slots);
+    expect(second.id).not.toBe(first.id);
+    expect(second.reviewCycleId).toBe(first.reviewCycleId);
+    expect(readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })?.cycle).toMatchObject({
+      cycleId: cycle.cycleId, frozenCap: 2, consumedRoundOrdinals: [1, 2], reviewStageComplete: true,
+    });
+    expect(f.getObserved()).toBe('success');
+    expect(getPackReviewRun(first.id, options)?.reviewRound).toEqual(first.reviewRound);
+
+    if (!historical) {
+      const amendedBody = originalBody.replace('Preserve original behavior.', 'Require the corrected behavior.');
+      const admitted = await maybeAdmitPackReviewBodyAmendment({
+        ...input, fixtureIssueBody: amendedBody, repoSlug: input.fixtureRepoSlug,
+      }, { ...options, repoSlug: input.fixtureRepoSlug });
+      expect(admitted, JSON.stringify(admitted)).toMatchObject({
+        amendmentAdmission: true, reason: 'body_amendment_admitted', requiredStatusState: 'pending',
+      });
+      const amendment = readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })!.cycle!;
+      expect(amendment.cycleId).not.toBe(cycle.cycleId);
+      expect(amendment).toMatchObject({
+        frozenTier: 'T3', frozenCap: 1, gptSourceAccountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION,
+      });
+      const final = await startRound(amendedBody, 1, 1, PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, ['source-01', 'source-02']);
+      expect(final.reviewCycleId).toBe(amendment.cycleId);
+      expect(f.getObserved()).toBe('success');
+      expect(readPackReviewAuthority(prNumber, { storeRoot: f.storeRoot })?.cycle).toMatchObject({
+        cycleId: amendment.cycleId, consumedRoundOrdinals: [1], reviewStageComplete: true,
+      });
+      expect(listPackReviewRuns(options)).toHaveLength(3);
+    }
+  });
+
+  it.each(['T1', 'T2'] as const)('Issue #2960: new %s requires and persists all three sources', async (tier) => {
+    const f = fixture(tier === 'T1' ? 296003 : 296004, tier, false);
+    const launched: string[] = [];
+    const result = await startPackReview({
+      ...f.input, fixtureAfterGptInvocationBound: ({ slotId }) => { launched.push(slotId); },
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      ok: true, created: true,
+      coverage: { kind: 'complete', cardinality: 3, completedSourceCount: 3 },
+    });
+    const run = getPackReviewRun(String(result.runId), { projectId: f.input.projectId, storeRoot: f.storeRoot })!;
+    expect(launched).toEqual(['source-01', 'source-02', 'source-03']);
+    expect(run).toMatchObject({
+      accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, logicalRoundOrdinal: 1, logicalRoundCap: 1,
+      reviewRound: { accountingVersion: PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION, cardinality: 3, settledSourceCount: 3 },
+    });
+    expect(f.getObserved()).toBe('success');
+  });
 
   it.each(['source', 'review'] as const)(
     'Issue #2748: missing modeled original %s GitHub evidence cannot confirm success in harness',
@@ -6961,8 +7078,9 @@ describe('Issue #2659 ARCH23:01 old cooldown history versus a newer partial sour
     });
     expect(b1Result, JSON.stringify(b1Result)).toMatchObject({
       ok: true, created: true, status: 'up_to_date',
-      coverage: { kind: 'complete', completedSourceCount: 2, cardinality: 2 },
+      coverage: { kind: 'complete', completedSourceCount: 3, cardinality: 3 },
     });
+    expect(getPackReviewRun(String(b1Result.runId), options)?.accountingVersion).toBe(PACK_REVIEW_T3_TWO_SOURCE_ACCOUNTING_VERSION);
     expect(b1Result.runId).not.toBe(original.id);
     expect(b1Result.runId).not.toBe(successor.id);
     expect(getPackReviewRun(original.id, options)?.reviewVerdict).toBeUndefined();
@@ -8052,6 +8170,7 @@ describe('Issue #2532 dead partial GPT incumbent through public start', () => {
 describe('Issue #2537 GPT delayed no-judgment error cannot restore cap-one success', () => {
   it('restores and independently observes pending when the same-run verdict supersedes an error', async () => {
     const storeRoot = tempRoot('opk-2537-gpt-error-race-');
+    historicalGptCycle(storeRoot, 253770, 'T2');
     harnessEnv(storeRoot, path.join(storeRoot, 'review.json'));
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
     delete process.env.PACK_GPT_BROWSER_CHAT_URL;
@@ -8253,6 +8372,7 @@ describe('Issue #2796 plain source union and Issue #2892 Opus arbiter', () => {
     const sourcePayload = (invocationId: string, findings: unknown[]) =>
       terminalTurnPayload({ state: 'ok', cause: 'completed_page_only', sendCount: 1, invocationId })
       + '\n' + JSON.stringify({ verdict: 'findings', findingCount: findings.length, findings });
+    historicalGptCycle(storeRoot, 2796, tier);
     const output = await startPackReview({
       projectId: 'orchestrator-pack', storeRoot,
       sourceRepoRoot: repoRoot, prNumber: 2796, headSha: HEAD_A,

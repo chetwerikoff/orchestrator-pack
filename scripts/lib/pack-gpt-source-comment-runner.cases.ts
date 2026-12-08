@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +8,7 @@ import {
   startPackReview,
 } from '../pack-review-runner.ts';
 import { runExecuteIssueManagerBoundaryCli } from '../execute-issue-manager-boundary.ts';
-import { initializePackReviewAuthority } from '../pack-review-state.ts';
+import { initializePackReviewAuthority, PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, readPackReviewAuthority } from '../pack-review-state.ts';
 import {
   createPackReviewRun,
   getPackReviewRun,
@@ -174,8 +174,16 @@ function baseStart(storeRoot: string, transport: PackGptSourceCommentTransport) 
   };
 }
 
-/** Fresh three-source coverage now belongs to T3; historical seeded T1 rounds below stay 3/3. */
+/** Keep the original three-source transport scenarios on a pre-#2960 T3 cycle. */
 function threeSourceStart(storeRoot: string, transport: PackGptSourceCommentTransport) {
+  const options = { storeRoot };
+  if (!readPackReviewAuthority(1436, options)) {
+    const authority = initializePackReviewAuthority({
+      prNumber: 1436, headSha: HEAD, tier: 'T3', capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options,
+    });
+    delete authority.cycle!.gptSourceAccountingVersion;
+    writeFileSync(join(storeRoot, 'authority', 'pr-1436.json'), JSON.stringify(authority));
+  }
   return {
     ...baseStart(storeRoot, transport),
     tier: 'T3' as const,
