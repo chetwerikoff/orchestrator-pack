@@ -577,7 +577,10 @@ function withoutOpenCodeComposer(screen: string): string {
 
 // A finished turn's completion banner reports its duration, not a new outcome: Claude Code
 // `✻ Cooked for 51s · done 11:01 AM`, OpenCode `▣  Build · glm-5.3 · 2m 3s`.
-const COMPLETION_BANNER_RE = /^(?:[✻✶✳✢✽*]\s+)?[A-Z][a-z]+ for \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*(?:\s+·\s+done(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)?$|^[A-Z][\w-]* · [^·]+ · \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*$/u;
+const COMPLETION_BANNER_RE = /^(?:[✻✶✳✢✽*]\s+)?[A-Z]\p{Ll}+ for \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*(?:\s+·\s+done(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)?$|^[A-Z][\w-]* · [^·]+ · \d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*$/u;
+
+const OWN_TOOL_LINE_RE = /^(?:Tool:|\$|#\s*Running\b|[→⚙]\s|Click to expand\b|[\[{]|"[^"]+"\s*:|```|===|handle:|source:|(?:[┌└├]\s*)?(?:Bash|Shell|Read|Write|Edit|Grep|Glob)\b|(?:orca|gh|git|node|npm|mise|python|curl|bash|sh)\s)/iu;
+const NEW_OUTCOME_RE = /\?\s*$|\b(?:STOPPED|done|finished|handed[- ]off|worker_done|error)\b/iu;
 
 /**
  * Join pane rows of one wrapped outcome. A row break normally stands for a space; a terminal that
@@ -598,10 +601,10 @@ export function joinWrappedRows(rows: readonly string[]): string {
 // Only the final own response is an outcome. A park quoted in a tool result, instruction,
 // table or older response does not authorize waiting. Wrapped outcome lines are joined.
 export function ownPaneOutcome(screen: string): { wait?: string; acknowledgment: boolean } {
-  const toolLine = /^(?:Tool:|\$|#\s*Running\b|[→⚙]\s|Click to expand\b|[\[{]|"[^"]+"\s*:|```|===|handle:|source:|(?:[┌└├]\s*)?(?:Bash|Shell|Read|Write|Edit|Grep|Glob)\b|(?:orca|gh|git|node|npm|mise|python|curl|bash|sh)\s)/iu;
+  const toolLine = OWN_TOOL_LINE_RE;
   // Raw OpenCode gutters render both incoming messages and own tools. Only a
   // non-tool block advances the incoming boundary; subsequent tool blocks stay own work.
-  const rawLines = withoutOpenCodeComposer(screen).split(/\r?\n/u);
+  const rawLines = withoutBannerTail(withoutOpenCodeComposer(screen).split(/\r?\n/u));
   let incoming = -1;
   let toolBlock = false;
   for (let index = 0; index < rawLines.length;) {
@@ -628,7 +631,7 @@ export function ownPaneOutcome(screen: string): { wait?: string; acknowledgment:
     : [...spoken.slice(0, start + 1), ...spoken.slice(start + 1).filter((line) => !COMPLETION_BANNER_RE.test(line))];
   const response = joinWrappedRows(own.slice(Math.max(0, start)));
   const context = own.slice(0, Math.max(0, start));
-  const newOutcome = /\?\s*$|\b(?:STOPPED|done|finished|handed[- ]off|worker_done|error)\b/iu;
+  const newOutcome = NEW_OUTCOME_RE;
   // A blank paragraph does not terminate a foreign tool or incoming User boundary.
   // Only an explicit Assistant: header can positively reset that provenance.
   const preceding = paragraphs.slice(0, -1).flat();
@@ -693,15 +696,63 @@ function liveTaskBinding(terminal: FleetTerminal, projectId: string, executor: O
     || observed.worktreePath !== terminal.worktreePath || observed.branch !== terminal.branch) return undefined;
   return JSON.stringify([projectId, terminal.handle, terminal.incarnationId, terminal.worktreePath, terminal.branch, row.taskId, row.dispatchId]);
 }
-/** The final non-empty content line, not a Task/receipt, is park authority; a completion banner after it is not content. */
+// A new own message or tool start: Claude bullet glyph lines, or a tool/command line.
+const OWN_MESSAGE_START_RE = /^\s*[●⏺]\s*\S/u;
+// A user prompt with text: Claude `❯ text`, `> text`, `User: text`; `Assistant:` starts a new own message. An empty prompt glyph is chrome.
+const USER_PROMPT_RE = /^\s*(?:[❯>]\s+\S|(?:User|Assistant):\s*\S)/u;
+
+function bannerRow(raw: string): boolean {
+  const row = contentLines(raw)[0];
+  return row !== undefined && !row.running && COMPLETION_BANNER_RE.test(row.text);
+}
+
+// A completion banner ends the turn: the recap, update notice and footer rows below it are chrome.
+// The tail is dropped only below the first banner that follows the last own PARKED line.
+function withoutBannerTail(lines: readonly string[]): string[] {
+  let park = -1;
+  lines.forEach((raw, index) => { if (/^PARKED on\s+\S/u.test(raw.replace(TUI_FRAME_PREFIX_RE, '').trim())) park = index; });
+  if (park < 0) return [...lines];
+  const banner = lines.findIndex((raw, index) => index > park && bannerRow(raw));
+  return banner < 0 ? [...lines] : lines.slice(0, banner + 1);
+}
+
+/**
+ * Denylist park rule. The park is the last line starting with `PARKED on`. It is current unless a
+ * later line is a user prompt with text, a new own message or tool start, a new outcome, a running
+ * spinner, or a non-empty OpenCode gutter row left after the composer is stripped. A completion
+ * banner ends the window: recap, update banner and footer rows below it are ignored. Rows that
+ * wrap the park line directly below it join it; text after a blank row is a new paragraph.
+ */
+function currentParkLine(screen: string): string | undefined {
+  const lines = withoutOpenCodeComposer(screen).split(/\r?\n/u);
+  let park = -1;
+  lines.forEach((raw, index) => {
+    const framed = raw.replace(/\s+$/u, '').replace(TUI_FRAME_PREFIX_RE, '');
+    if (!RUNNING_SPINNER_PREFIX_RE.test(framed) && /^PARKED on\s+\S/u.test(framed.trim())) park = index;
+  });
+  if (park < 0) return undefined;
+  const rows = [lines[park]!.replace(/\s+$/u, '').replace(TUI_FRAME_PREFIX_RE, '').trim()];
+  let gap = false;
+  for (const raw of lines.slice(park + 1)) {
+    const trimmed = raw.replace(/\s+$/u, '');
+    if (!trimmed.trim()) { gap = true; continue; }
+    if (GLYPH_ONLY_LINE_RE.test(trimmed.replace(TUI_FRAME_PREFIX_RE, ''))) { gap = true; continue; }
+    if (USER_PROMPT_RE.test(trimmed) || OWN_MESSAGE_START_RE.test(trimmed)) return undefined;
+    const row = contentLines(raw)[0];
+    // An OpenCode gutter row with content that is not chrome is an incoming message.
+    if (/^\s*┃/u.test(raw)) { if (row) return undefined; continue; }
+    if (!row) continue;
+    if (!row.running && COMPLETION_BANNER_RE.test(row.text)) break;
+    if (row.running || OWN_TOOL_LINE_RE.test(row.text) || NEW_OUTCOME_RE.test(row.text)) return undefined;
+    if (gap) return undefined;
+    rows.push(row.text);
+  }
+  return joinWrappedRows(rows);
+}
+
+/** The last `PARKED on` line is park authority unless a later user prompt, own message/tool start, spinner or gutter row follows it. */
 export function lastFleetParkedLine(screen: string): string | undefined {
-  const content = contentLines(withoutOpenCodeComposer(screen));
-  while (content.length > 1 && !content.at(-1)!.running && COMPLETION_BANNER_RE.test(content.at(-1)!.text)) content.pop();
-  const final = content.at(-1);
-  const last = final?.text.trim() ?? '';
-  // A running spinner before PARKED is an executing command, not the agent's final own response.
-  return !final?.running && (/^PARKED on\s+\S.+$/u.test(last) || /^PARKED on\s+\S$/u.test(last))
-    ? last : undefined;
+  return currentParkLine(screen);
 }
 
 export function classifyFleetPane(
@@ -984,7 +1035,7 @@ export function runFleetSweep(options: FleetSweepOptions): FleetPaneObservation[
       ...(permissionCleared ? { permissionCleared: true } : {}),
       ...(wait ? { wait } : {}),
       ...(wait && outcome.wait === wait && state === 'PARKED'
-        ? { ownParkObservation: nonChromeLines(withoutOpenCodeComposer(screen))
+        ? { ownParkObservation: nonChromeLines(withoutBannerTail(withoutOpenCodeComposer(screen).split(/\r?\n/u)).join('\n'))
           .filter((line) => !COMPLETION_BANNER_RE.test(line)).at(-1) ?? outcome.wait } : {}),
       ...(binding ? { taskBinding: binding } : {}),
       lines: permission || lineCount === 0 ? [] : nonChromeLines(screen).slice(-lineCount),
