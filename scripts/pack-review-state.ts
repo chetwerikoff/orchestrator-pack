@@ -8,6 +8,7 @@ export const PACK_REVIEW_TERMINAL_CONTRACT_VERSION = 2;
 export const PACK_REVIEW_CAP_MAP_VERSION = 'issue-1063-1-2-4';
 export const PACK_REVIEW_LOGICAL_CAP_MAP_VERSION = 'issue-1826-logical-rounds-1-1-2';
 export const PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION = 'issue-2761-tiered-sources-1-2-3';
+export const PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION = 'issue-2960-gpt-sources-2-2-2';
 export const PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION = PACK_REVIEW_CAP_MAP_VERSION;
 export const PACK_REVIEW_LEGACY_CAP_MAP_VERSION = 'legacy-frozen';
 export const PACK_REVIEW_CAPS = Object.freeze({ T1: 1, T2: 2, T3: 4 });
@@ -63,6 +64,11 @@ export function selectPackReviewGptSourceCardinality(input: {
   if (input.reviewer.trim().toLowerCase() !== 'gpt') return 1;
   if (!Number.isInteger(input.roundOrdinal) || input.roundOrdinal <= 0) {
     throw new PackReviewAuthorityError('cap_state_invalid', 'roundOrdinal must be a positive integer');
+  }
+  if (input.accountingVersion === PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION) {
+    // Cardinality is not admission: the actual frozen logical cap is enforced
+    // by cycle/runner admission and persisted round validation independently.
+    return input.roundOrdinal === 1 || input.tier === 'T3' ? 2 : 1;
   }
   if (input.accountingVersion === PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION) {
     if (input.roundOrdinal > PACK_REVIEW_LOGICAL_CAPS[input.tier]) {
@@ -146,6 +152,8 @@ export interface PackReviewCycle {
     | typeof PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
     | typeof PACK_REVIEW_DISTINCT_HEAD_CAP_MAP_VERSION
     | typeof PACK_REVIEW_LEGACY_CAP_MAP_VERSION;
+  /** Missing on pre-#2960 cycles; their persisted run policy remains authoritative. */
+  gptSourceAccountingVersion?: typeof PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION;
   frozenMapOrigin?: 'persisted-open-cycle';
   openedAtUtc: string;
   closedAtUtc?: string;
@@ -498,6 +506,10 @@ function validateCycle(cycle: PackReviewCycle | null): void {
     throw new PackReviewAuthorityError('cap_state_invalid', `unknown cap map ${cycle.capMapVersion}`);
   }
 
+  if (cycle.gptSourceAccountingVersion !== undefined
+      && cycle.gptSourceAccountingVersion !== PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION) {
+    throw new PackReviewAuthorityError('cap_state_invalid', 'unknown cycle GPT source accounting version');
+  }
   let consumedCount: number;
   if (cycle.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION) {
     if (cycle.frozenCap !== (cycle.amendmentOrigin ? 1 : PACK_REVIEW_LOGICAL_CAPS[cycle.frozenTier])
@@ -699,7 +711,10 @@ export function createNewPackReviewCycle(
     capMapVersion,
     openedAtUtc: (options.now ?? new Date()).toISOString(),
     consumedHeadShas: [],
-    ...(logicalAccounting ? { consumedRoundOrdinals: [] } : {}),
+    ...(logicalAccounting ? {
+      consumedRoundOrdinals: [],
+      gptSourceAccountingVersion: PACK_REVIEW_TWO_SOURCE_ACCOUNTING_VERSION,
+    } : {}),
     resetProvenance,
   };
 }

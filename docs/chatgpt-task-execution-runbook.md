@@ -763,14 +763,17 @@ For every required logical round:
 
 - the former requirement “`PACK_GPT_BROWSER_PROJECT_URL` is present” is retired;
   the selected card supplies the project URL and `PACK_GPT_BROWSER_CHAT_URL` is absent;
-- for genuinely new GPT runs, the runner launches T1 `source-01`, T2
-  `source-01..02`, or T3 `source-01..03` as independent fresh ChatGPT project
+- the runner launches the exact slots selected by the frozen cycle/run source
+  policy in `scripts/pack-review-state.ts` as independent fresh ChatGPT project
   chats, at 30-second admission-start intervals, without waiting for predecessor
-  binding or send settlement. The logical cap remains T1/T2/T3=1/1/2; source
-  selection is a separately persisted run/round generation. Existing pre-tiered
-  three-slot runs keep their frozen slots, including a credentialed after-grace
-  2/3 settlement for historical T1/T2/T3 when already permitted; new T1/T2
-  require full 1/1 or 2/2 and only new T3 may degrade to 2/3 after grace.
+  binding or send settlement. New #2960 cycles use `source-01..02` for round
+  one of every tier and every T3 round; full census is 2/2. The selector returns
+  one for later T1/T2 rounds where permitted, without authorizing extra rounds.
+  The ordinary logical cap remains T1/T2/T3=1/1/2; amendment continuations
+  retain their actual cap of one. Historical cycles and runs retain their
+  original policy: tiered 1/2/3 with only T3 eligible for after-grace 2/3,
+  or pre-tiered three-slot logical runs with credentialed after-grace 2/3
+  settlement where already permitted.
   Resumed rounds reuse retained admission timestamps and invocation identities.
   The implementation, fixer, and sibling reviewer chats are never reused;
 - reviewer-authored runner-bound GitHub source comments plus canonical runner
@@ -798,10 +801,12 @@ fixer never merges unless the direct top-level operator separately orders merge.
 Preserve the existing logical-round economics and settlement authority:
 
 ```text
-T1 -> 1 logical round x 1 GPT source (new tiered runs)
-T2 -> 1 logical round x 2 GPT sources (new tiered runs)
-T3 -> 2 logical rounds x 3 GPT sources each (new tiered runs)
-Existing pre-tiered runs -> frozen 3-slot source policy, unchanged logical caps
+T1 -> 1 logical round x 2 GPT sources (new #2960 cycles)
+T2 -> 1 logical round x 2 GPT sources (new #2960 cycles)
+T3 -> 2 logical rounds x 2 GPT sources each (new ordinary #2960 cycles)
+Amendment continuation -> 1 logical round x frozen cycle source count
+Historical tiered runs -> frozen 1/2/3 source policy
+Historical pre-tiered logical runs -> frozen 3-slot source policy, unchanged logical caps
 ```
 
 A findings-bearing pre-final round is fixed to a strict descendant before the

@@ -635,6 +635,13 @@ describe('Issue #1591 GitHub-first 3/3-or-timed-2/3 recovery', () => {
     const terminalSlots = new Set<string>();
     const transport = sourceTransport(publications);
 
+    // The third-source race is an intentionally retained pre-#2960 cycle.
+    const authority = initializePackReviewAuthority({
+      prNumber: 1591, headSha: HEAD_A, tier: 'T3', capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      options: { storeRoot },
+    });
+    delete authority.cycle!.gptSourceAccountingVersion;
+    writeFileSync(join(storeRoot, 'authority', 'pr-1591.json'), JSON.stringify(authority));
     const startPromise = startPackReview({
       projectId: PROJECT,
       storeRoot,
@@ -722,6 +729,13 @@ describe('Issue #1591 GitHub-first 3/3-or-timed-2/3 recovery', () => {
     const terminalSlots = new Set<string>();
     const transport = sourceTransport(publications);
 
+    // The third-source race is an intentionally retained pre-#2960 cycle.
+    const authority = initializePackReviewAuthority({
+      prNumber: 1591, headSha: HEAD_A, tier: 'T3', capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      options: { storeRoot },
+    });
+    delete authority.cycle!.gptSourceAccountingVersion;
+    writeFileSync(join(storeRoot, 'authority', 'pr-1591.json'), JSON.stringify(authority));
     const startPromise = startPackReview({
       projectId: PROJECT,
       storeRoot,

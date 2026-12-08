@@ -246,6 +246,19 @@ describe('Issue #1887 GitHub compare ancestry normalization', () => {
   });
 });
 
+// Historical cardinality fixtures model a cycle persisted before #2960.
+function historicalGptCycle(storeRoot: string, prNumber: number, headSha: string, tier: 'T1' | 'T2' | 'T3') {
+  const options = { storeRoot };
+  const existing = readPackReviewAuthority(prNumber, options);
+  if (existing) return existing;
+  const authority = initializePackReviewAuthority({
+    prNumber, headSha, tier, capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options,
+  });
+  delete authority.cycle!.gptSourceAccountingVersion;
+  writeFileSync(join(storeRoot, 'authority', `pr-${prNumber}.json`), JSON.stringify(authority));
+  return authority;
+}
+
 function setupHarness(storeRoot: string): void {
   process.env.OPK_VITEST_HARNESS = '1';
   process.env.PACK_REVIEWER = 'codex';
@@ -8892,6 +8905,7 @@ describe('Issue #2576 owned worktree lifecycle with real disposable Git', () => 
   it('repairs a missing-directory GPT same-round registration without losing saved source slots', async () => {
     const f = realGitFixture();
     const prNumber = 257640;
+    historicalGptCycle(f.storeRoot, prNumber, f.head, 'T2');
     process.env.PACK_REVIEWER = 'gpt';
     process.env.PACK_REVIEW_BOUND_REVIEWER = 'gpt';
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -8965,6 +8979,7 @@ describe('Issue #2576 owned worktree lifecycle with real disposable Git', () => 
   it('Issue #2897: retries only the missing-result slot once, keeping the valid source and attempt history', async () => {
     const f = realGitFixture();
     const prNumber = 289701;
+    historicalGptCycle(f.storeRoot, prNumber, f.head, 'T2');
     process.env.PACK_REVIEWER = 'gpt';
     process.env.PACK_REVIEW_BOUND_REVIEWER = 'gpt';
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -9021,6 +9036,7 @@ describe('Issue #2576 owned worktree lifecycle with real disposable Git', () => 
     ['a different non-success terminal class', 289703, { stdout: 'not a verdict', exitCode: 0 }],
   ] as const)('Issue #2897: an exhausted missing-result retry ending in %s keeps the valid source and never starts a whole-round replacement', async (_name, prNumber, replacement) => {
     const f = realGitFixture();
+    historicalGptCycle(f.storeRoot, prNumber, f.head, 'T2');
     process.env.PACK_REVIEWER = 'gpt';
     process.env.PACK_REVIEW_BOUND_REVIEWER = 'gpt';
     process.env.PACK_GPT_BROWSER_PROJECT_URL = 'https://chatgpt.com/g/fixture/project';
@@ -9802,6 +9818,7 @@ describe('Issue #2607 first-round findings: exact-head CLI and COMMENT resume', 
     const prNumber = 260719;
     const storeRoot = fixtureRoot2607('opk-2607-required-gpt-crash-');
     setupHarness(storeRoot);
+    historicalGptCycle(storeRoot, prNumber, HEAD, 'T1');
     const source = originalSourceTransport(prNumber);
     const review = reviewTransport(prNumber, 'success');
     let observedStatus: string | undefined;
@@ -9864,6 +9881,7 @@ describe('Issue #2607 first-round findings: exact-head CLI and COMMENT resume', 
     const prNumber = 260720;
     const storeRoot = fixtureRoot2607('opk-2607-required-gpt-origin-conflict-');
     setupHarness(storeRoot);
+    historicalGptCycle(storeRoot, prNumber, HEAD, 'T1');
     const source = originalSourceTransport(prNumber);
     const review = reviewTransport(prNumber, 'success');
     const fixture = {
@@ -9981,6 +9999,7 @@ describe('Issue #2607 first-round findings: exact-head CLI and COMMENT resume', 
       const prNumber = 260722;
       const storeRoot = fixtureRoot2607('opk-2679-harvest-');
       setupHarness(storeRoot);
+      historicalGptCycle(storeRoot, prNumber, HEAD, 'T3');
       process.env.PACK_REVIEWER = 'gpt';
       process.env.PACK_REVIEW_BOUND_REVIEWER = 'gpt';
       const source = originalSourceTransport(prNumber);
@@ -10090,6 +10109,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     historicalClaim?: boolean;
     logicalRoundCap?: number;
     reviewCycleId?: string;
+    tieredHistory?: boolean;
   } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'opk-2629-rate-limit-'));
     roots.push(root);
@@ -10112,16 +10132,17 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
       process.env.PACK_GPT_BROWSER_CDP,
     );
     const options = { projectId, storeRoot };
-    const authority = initializePackReviewAuthority({
-      prNumber, headSha: HEAD, tier: 'T2',
-      capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options: { storeRoot },
-    });
+    const authority = input.reviewCycleId
+      ? initializePackReviewAuthority({ prNumber, headSha: HEAD, tier: 'T2', options: { storeRoot } })
+      : historicalGptCycle(storeRoot, prNumber, HEAD, 'T2');
+    const accountingVersion = input.tieredHistory ? PACK_REVIEW_TIERED_SOURCE_ACCOUNTING_VERSION : PACK_REVIEW_LOGICAL_CAP_MAP_VERSION;
+    const cardinality = input.tieredHistory ? 2 : 3;
     const round: PackReviewGptRoundRecord = {
       schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T2',
-      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
-      roundOrdinal: 1, cardinality: 3, issueNumber: prNumber,
+      accountingVersion,
+      roundOrdinal: 1, cardinality, issueNumber: prNumber,
       boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(issueBody),
-      sourceSlots: [1, 2, 3].map((ordinal) => {
+      sourceSlots: Array.from({ length: cardinality }, (_, index) => index + 1).map((ordinal) => {
         const invocationId = '00002629-0000-4000-8000-00000000000' + ordinal;
         const cause = ordinal === 1 ? 'account_conversations_http_429' : 'account_cooldown_active';
         const slot: PackReviewGptRoundRecord['sourceSlots'][number] = {
@@ -10144,7 +10165,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
       ...options, prNumber, headSha: HEAD,
       trustedPackRoot: process.cwd(), sourceRepoRoot: process.cwd(),
       canonicalRepository: repository,
-      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      accountingVersion,
       reviewCycleId: input.reviewCycleId ?? authority.cycle!.cycleId,
       logicalRoundOrdinal: 1, logicalRoundCap: input.logicalRoundCap ?? 1,
       automaticBudgetDisposition: 'consume',
@@ -10165,7 +10186,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     }
     updatePackReviewRun(original.id, {
       status: 'failed', latestRunStatus: 'failed',
-      failureReason: 'gpt_source_non_complete:after_grace_zero_usable:0/3',
+      failureReason: `gpt_source_non_complete:after_grace_zero_usable:0/${cardinality}`,
       completedAtUtc: new Date().toISOString(),
       runnerPid: 2147483647,
     }, options);
@@ -10328,7 +10349,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     });
     const newId = String(next.result.runId);
     expect(newId).not.toBe(f.original.id);
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
     const old = getPackReviewRun(f.original.id, f.options)!;
     expect(old).toMatchObject({
       id: f.original.id, status: 'failed',
@@ -10421,7 +10442,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     expect(String(next.result.runId)).not.toBe(f.original.id);
     expect(listPackReviewRuns(f.options)).toHaveLength(2);
     // Only the fresh run's slots launch; the failed invocation is never resent.
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
     expect(getPackReviewRun(f.original.id, f.options)).toMatchObject({
       status: 'failed', reviewRound: { roundOrdinal: 1 },
     });
@@ -10550,7 +10571,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     expect(next.result, JSON.stringify(next.result)).toMatchObject({ created: true, reused: false });
     expect(String(next.result.runId)).not.toBe(f.original.id);
     // Only the fresh run's slots launch; the old invocation is never resent.
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
     expect(f.comments[0]).toEqual(posted);
     expect(listPackReviewRuns(f.options)).toHaveLength(2);
     expect(getPackReviewRun(f.original.id, f.options)).toMatchObject({ status: 'failed' });
@@ -10609,7 +10630,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     expect(repeated.result.created).not.toBe(true);
     expect(listPackReviewRuns(f.options)).toHaveLength(2);
     expect(f.reviews).toHaveLength(1);
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
   });
 
   it('never replays the historical HEAD as the current PR-led target after a head change', async () => {
@@ -10631,7 +10652,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     ['safe repeated 429, dead-runner stale gate first', false, 'stale'],
     ['unsafe older attempted send', true, 'admission'],
   ] as const)('starts R3 as a fresh run ID after terminal failed R1/R2 history with %s', async (_case, unsafeOlder, firstGate) => {
-    const f = fixture({ historicalClaim: true });
+    const f = fixture({ historicalClaim: true, tieredHistory: true });
     const claimBytes = readFileSync(f.historicalClaimPath!, 'utf8');
     const zeroSendAttempts: Record<string, Array<{ stdout: string; exitCode: number }>> = {};
     // Freeze Date before R2 creation/start, then deliberately move its persisted
@@ -10948,10 +10969,10 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     // published source-01 comment of the failed run is not resent or rewritten.
     expect(String(result.result.runId)).not.toBe(newer.id);
     expect(String(result.result.runId)).not.toBe(f.original.id);
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
     expect(f.comments[0]).toEqual(postedSourceOne);
     expect(f.comments.filter((comment) => comment.body.includes(sourceOneId))).toHaveLength(1);
-    expect(f.comments).toHaveLength(commentsBefore.length + 2);
+    expect(f.comments).toHaveLength(commentsBefore.length + 3);
     expect(f.reviews).toHaveLength(1);
     expect(listPackReviewRuns(f.options)).toHaveLength(3);
     expect(getPackReviewRun(newer.id, f.options)).toMatchObject({ status: 'failed' });
@@ -10979,7 +11000,7 @@ describe('Issue #2629 zero-dispatch rate-limit terminal recovery', () => {
     const next = await f.start();
     expect(next.result, JSON.stringify(next.result)).toMatchObject({ created: true, reused: false });
     expect(String(next.result.runId)).not.toBe(f.original.id);
-    expect(f.freshStarts).toEqual(['source-01', 'source-02']);
+    expect(f.freshStarts).toEqual(['source-01', 'source-02', 'source-03']);
     expect(listPackReviewRuns(f.options)).toHaveLength(2);
     expect(getPackReviewRun(f.original.id, f.options)).toMatchObject({ status: 'failed' });
     expect(getPackReviewRun(f.original.id, f.options)?.reviewRound?.sourceSlots)
