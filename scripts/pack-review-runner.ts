@@ -274,6 +274,8 @@ interface StartInput {
   fixtureRequiredCiHeadAfterGate?: string;
   fixtureRequiredCiBaseAfterGate?: string;
   fixturePrState?: string;
+  /** Offline per-PR state for the start sweep's read of another PR's stale holder run. */
+  fixtureHolderPrStates?: Record<number, { state: string; merged?: boolean; mergedAt?: string }>;
   fixturePrBody?: string;
   fixturePrBodyAfterClaim?: string;
   fixturePostReviewPrBody?: string;
@@ -2259,6 +2261,9 @@ interface ReviewWorktreeContext {
   repoSlug: string;
   projectId: string;
   storeRoot: string;
+  /** Ordinary start only: the started PR and the reader of another PR's state. */
+  startedPrNumber?: number;
+  readHolderPr?: (prNumber: number) => Promise<InactiveReviewPr | null>;
 }
 
 /** Inventory only the registrations of the already selected source repository. */
@@ -2450,7 +2455,57 @@ async function removeReviewWorktree(
   return 'removed';
 }
 
-/** Ordinary start is the only recovery sweep; it neither edits runs nor claims. */
+/** Cancel an unfinished run whose PR is closed or merged; the run keeps its sources as history, not a verdict. */
+function retireClosedPrRun(
+  candidate: PackReviewRunRecord, options: { projectId: string; storeRoot: string },
+): PackReviewRunRecord | null {
+  return updatePackReviewRunIf(candidate.id, (all) => {
+    const current = all.find((record) => record.id === candidate.id);
+    return Boolean(current && !hasPersistedPackReviewVerdict(current)
+      && (PACK_REVIEW_ACTIVE_STATUSES.has(current.status)
+        || isPackReviewUnfinishedTerminalRun(current)));
+  }, {
+    status: 'cancelled', latestRunStatus: 'cancelled',
+    failureReason: PACK_REVIEW_PR_CLOSED_FAILURE_REASON,
+    completedAtUtc: candidate.completedAtUtc ?? new Date().toISOString(),
+  }, options);
+}
+
+/**
+ * A stale run of another PR held only by the unsettled-round clause keeps its
+ * checkout until its PR is known closed. Read that PR once; an open PR or a
+ * failed read leaves the run untouched and the checkout preserved.
+ */
+async function retireClosedPrHolder(
+  ctx: ReviewWorktreeContext, runId: string, target: string,
+  prState: Map<number, Promise<InactiveReviewPr | null>>,
+): Promise<void> {
+  if (!ctx.readHolderPr) return;
+  const holder = listPackReviewRunRecordsRaw({ projectId: ctx.projectId, storeRoot: ctx.storeRoot })
+    .find((record) => record.id === runId);
+  if (!holder || holder.reviewTargetRoot !== target
+      || holder.prNumber === ctx.startedPrNumber
+      || holder.canonicalRepository?.toLowerCase() !== ctx.repoSlug.toLowerCase()
+      || !isPackReviewRunStale({ ...holder, status: 'reviewing' })
+      || hasPersistedPackReviewVerdict(holder)
+      || !(PACK_REVIEW_ACTIVE_STATUSES.has(holder.status) || isPackReviewUnfinishedTerminalRun(holder))
+      || !holder.reviewRound || holder.reviewRound.settledSourceCount !== undefined
+      || holder.failureReason === PACK_REVIEW_PR_CLOSED_FAILURE_REASON) return;
+  let read = prState.get(holder.prNumber);
+  if (!read) {
+    read = ctx.readHolderPr(holder.prNumber).catch(() => null);
+    prState.set(holder.prNumber, read);
+  }
+  const pr = await read;
+  if (pr?.state === 'closed' || pr?.merged) {
+    retireClosedPrRun(holder, { projectId: ctx.projectId, storeRoot: ctx.storeRoot });
+  }
+}
+
+/**
+ * Ordinary start is the only recovery sweep; it edits no claims. It cancels a
+ * run only when that run's own PR is closed or merged (retireClosedPrHolder).
+ */
 async function reclaimReviewWorktrees(ctx: ReviewWorktreeContext): Promise<void> {
   try {
     const root = packReviewWorktreesDir(ctx.storeRoot);
@@ -2469,9 +2524,11 @@ async function reclaimReviewWorktrees(ctx: ReviewWorktreeContext): Promise<void>
           && /^prr-[a-zA-Z0-9._-]+$/.test(relative(root, path))) paths.add(path);
     }
     let diagnostics = 0;
+    const holderPrState = new Map<number, Promise<InactiveReviewPr | null>>();
     for (const path of paths) {
       const runId = relative(root, path);
       try {
+        await retireClosedPrHolder(ctx, runId, path, holderPrState);
         const result = await removeReviewWorktree(ctx, runId, path, 'sweep');
         if (result !== 'removed' && result !== 'absent' && diagnostics++ < 8) {
           process.stderr.write('[pack-review worktree] preserved ' + runId + ': ' + result + '\n');
@@ -9093,16 +9150,7 @@ export async function reconcileStalePackReviewRuns(
     const pr = await inactivePr(candidate.prNumber);
     if (pr?.state !== 'closed' && !pr?.merged) continue;
     closedPrs.add(candidate.prNumber);
-    const retired = updatePackReviewRunIf(candidate.id, (all) => {
-      const current = all.find((record) => record.id === candidate.id);
-      return Boolean(current && !hasPersistedPackReviewVerdict(current)
-        && (PACK_REVIEW_ACTIVE_STATUSES.has(current.status)
-          || isPackReviewUnfinishedTerminalRun(current)));
-    }, {
-      status: 'cancelled', latestRunStatus: 'cancelled',
-      failureReason: PACK_REVIEW_PR_CLOSED_FAILURE_REASON,
-      completedAtUtc: candidate.completedAtUtc ?? new Date().toISOString(),
-    }, { projectId, storeRoot });
+    const retired = retireClosedPrRun(candidate, { projectId, storeRoot });
     if (retired) results.push({ runId: candidate.id, terminalized: true,
       statusReconciled: false, reason: PACK_REVIEW_PR_CLOSED_FAILURE_REASON });
   }
@@ -10973,6 +11021,15 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
   }
   const reviewWorktreeContext: ReviewWorktreeContext = {
     projectId, storeRoot, repoRoot: target.sourceRepoRoot, repoSlug: target.repoSlug,
+    startedPrNumber: target.prNumber,
+    readHolderPr: (holderPr) => {
+      const fixture = input.fixtureHolderPrStates?.[holderPr];
+      return readInactiveReviewPr({
+        repoSlug: target.repoSlug, sourceRepoRoot: target.sourceRepoRoot,
+        ...(fixture ? { fixturePrState: fixture.state, fixturePrMerged: fixture.merged,
+          fixturePrMergedAt: fixture.mergedAt } : {}),
+      }, target.repoSlug, holderPr);
+    },
   };
   const readProjectionHead = () => readCheckedReviewPrHead({
     sourceRepoRoot: target.sourceRepoRoot,

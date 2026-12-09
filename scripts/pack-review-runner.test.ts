@@ -8858,6 +8858,63 @@ describe('Issue #2576 owned worktree lifecycle with real disposable Git', () => 
     expect(registered(f.repo, old.target)).toBe(true);
   });
 
+  it.each([
+    { label: 'merged', holderPr: { state: 'closed', merged: true, mergedAt: '2026-12-08T05:00:00Z' } },
+    { label: 'closed', holderPr: { state: 'closed', merged: false } },
+  ])('Issue #2964: a stale failed run of a $label PR A held by its unsettled round is retired and its checkout removed on a PR B start', async ({ holderPr }) => {
+    const f = realGitFixture();
+    const old = seedCheckout(f, 257640);
+    const options = { projectId, storeRoot: f.storeRoot };
+    updatePackReviewRun(old.runId, {
+      status: 'failed', latestRunStatus: 'failed', failureReason: 'runner_disappeared_stale',
+      reviewRound: { schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T2',
+        roundOrdinal: 1, cardinality: 3, issueNumber: 1, boundIssueSnapshotDigest: 'd',
+        sourceSlots: [1, 2, 3].map((ordinal) => ({
+          slotId: 'source-0' + ordinal, ordinal, lifecycle: 'planned' as const })) },
+    }, options);
+    const holder = getPackReviewRun(old.runId, options)!;
+    expect(holder.reviewRound!.settledSourceCount).toBeUndefined();
+    expect(holder.reviewVerdict).toBeUndefined();
+    expect(registered(f.repo, old.target)).toBe(true);
+
+    await startPackReview({ ...input(f, 257642), fixtureHolderPrStates: { 257640: holderPr } });
+
+    expect(existsSync(old.target)).toBe(false);
+    expect(registered(f.repo, old.target)).toBe(false);
+    expect(getPackReviewRun(old.runId, options)).toMatchObject({
+      status: 'cancelled', latestRunStatus: 'cancelled', failureReason: 'pr_closed',
+    });
+  });
+
+  it('Issue #2964: the same stale run of an open PR A is untouched and its checkout preserved', async () => {
+    const f = realGitFixture();
+    const old = seedCheckout(f, 257643);
+    const options = { projectId, storeRoot: f.storeRoot };
+    updatePackReviewRun(old.runId, {
+      status: 'failed', latestRunStatus: 'failed', failureReason: 'runner_disappeared_stale',
+      reviewRound: { schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T2',
+        roundOrdinal: 1, cardinality: 3, issueNumber: 1, boundIssueSnapshotDigest: 'd',
+        sourceSlots: [1, 2, 3].map((ordinal) => ({
+          slotId: 'source-0' + ordinal, ordinal, lifecycle: 'planned' as const })) },
+    }, options);
+    const before = getPackReviewRun(old.runId, options);
+    const diagnostics: string[] = [];
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      diagnostics.push(String(chunk));
+      return true;
+    });
+    try {
+      await startPackReview({ ...input(f, 257645),
+        fixtureHolderPrStates: { 257643: { state: 'open', merged: false } } });
+    } finally {
+      write.mockRestore();
+    }
+    expect(diagnostics.join('')).toContain('preserved ' + old.runId + ': live or recoverable run holds checkout');
+    expect(existsSync(old.target)).toBe(true);
+    expect(registered(f.repo, old.target)).toBe(true);
+    expect(getPackReviewRun(old.runId, options)).toEqual(before);
+  });
+
   it('does not delete an outside-store persisted path, a symlink, or a cross-record live alias', async () => {
     const f = realGitFixture();
     const outside = join(f.root, 'private-unrelated');
