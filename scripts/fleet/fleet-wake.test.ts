@@ -8933,7 +8933,7 @@ describe('Issue #2966 owner recheck names the refusing sub-check', () => {
     ['exited', { rows: [coordinator, { ...manager, status: 'exited' }] }],
     ['own_final_park', { screens: { one: 'working on something else' } }],
     ['recheck_error', { broken: true }],
-  ] as const)('a named CI Wake refused by %s logs reason=%s and still sends nothing', async (reason, after) => {
+  ] as const)('a named CI Wake refused by %s logs that reason and still sends nothing', async (reason, after) => {
     const run = await scenario(new ArmingStore(eventKey), ciWait, after);
     expect(reasonsOf(run.logs)).toEqual([reason]);
     expect(run.logs.find((line) => withheld.test(line))).toMatch(/^unit wake selected owner changed; send withheld: event:one:\S+ reason=/u);
