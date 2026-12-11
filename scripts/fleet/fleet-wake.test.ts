@@ -1,7 +1,7 @@
 // @vitest-ci-lane light
 // @vitest-pre-topology-seconds 60
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -8852,5 +8852,203 @@ describe('Issue #2921 conversation-length banner', () => {
   it('keeps an ordinary red banner on the same-chat route', () => {
     const ordinary = { ...banner, text: 'Network error' };
     expect(managerBannerMessage(ordinary)).toContain('Доделай и сообщи статус');
+  });
+});
+
+describe('Issue #2966 owner recheck names the refusing sub-check', () => {
+  const repository = 'test/project';
+  const manager: FleetTerminal = { ...terminals[1]!, incarnationId: 'park-2966', branch: 'refs/heads/fix/2966',
+    status: 'running', agentIdentity: 'opencode' };
+  const coordinator: FleetTerminal = { ...terminals[0]!, incarnationId: 'coord-2966', status: 'running' };
+  const settings = config({ selectedRepository: repository, orchestratorHandle: coordinator.handle });
+  const h0 = 'a'.repeat(40), h1 = 'b'.repeat(40);
+  const owned = parkFixture([{ pane: manager, issue: 42 }], repository);
+  const ciWait = 'PARKED on CI PR #42 head ' + h0;
+  const unknownWait = 'Parked on exact-head CI run 39709787057 / job 119598115677';
+  const withheld = /^unit wake selected owner changed; send withheld: (\S+) reason=([a-z_]+)$/u;
+
+  /**
+   * Arms on the `hit`-th mark read of a matching key (the one made by the send itself, after the
+   * park and its recipient were observed), so only the owner recheck sees the changed pane.
+   */
+  class ArmingStore extends MemoryWakeStore {
+    armed = false;
+    armOn: (key: string) => boolean;
+    hit: number;
+    seen = 0;
+    constructor(armOn: (key: string) => boolean, hit = 1) { super(); this.armOn = armOn; this.hit = hit; }
+    override hasParkedWakeEvent(key: string): boolean {
+      if (this.armOn(key) && ++this.seen >= this.hit) this.armed = true;
+      return super.hasParkedWakeEvent(key);
+    }
+  }
+  const eventKey = (key: string) => key.startsWith('event:one:');
+  const alarmKey = (key: string) => key.endsWith(':unknown-alarm');
+
+  /** One tick; once armed, the native census/screens answer with `after` instead of the park fixture. */
+  const scenario = (
+    store: ArmingStore, wait: string,
+    after: { rows?: readonly FleetTerminal[]; screens?: Record<string, string>; unreadable?: string;
+      broken?: boolean } = {},
+    overrides: Partial<Parameters<typeof tick>[0]> = {},
+  ) => {
+    const screens = { coord: 'idle', one: wait };
+    const rows = [coordinator, manager];
+    const before = fakeOrca(screens, [], rows);
+    const changedScreens: Record<string, string> = { ...screens, ...after.screens };
+    if (after.unreadable) delete changedScreens[after.unreadable];
+    const changed = fakeOrca(changedScreens, [], after.rows ?? rows);
+    const executor: OrcaExecutor = (args) => {
+      if (!store.armed) return before(args);
+      if (after.broken && args[0] === 'terminal' && args[1] === 'list') return commandResult('', false);
+      return changed(args);
+    };
+    return tick({
+      config: settings, terminals: rows, screens, store, now: () => 1_000,
+      resolveSelectedReviewProject: () => ({ projectId: 'orchestrator-pack', repository, primaryRoot: primary }),
+      listOpenPulls: () => [], listTerminalEnvelopes: () => [],
+      checkRunsFinishedAt: () => 17, readNamedPull: () => closingPull(42, 42, h0),
+      readPackReviewStage: () => undefined, readNamedReview: () => undefined,
+      readPackReviewRuns: () => [], listPublishedIssueFacts: () => [],
+      readOriginalHandoffReceipt: () => null, readChats: async () => [],
+      ...overrides,
+      executor: owned.executor(executor),
+      extra: { ...owned.options, ...overrides.extra },
+    });
+  };
+  const reasonsOf = (logs: readonly string[]) =>
+    logs.flatMap((line) => { const m = withheld.exec(line); return m ? [m[2]!] : []; });
+
+  it('sends the Wake when no sub-check refuses', async () => {
+    const run = await scenario(new ArmingStore(eventKey), ciWait);
+    expect(sendsTo(run.calls, 'one')).toHaveLength(1);
+    expect(reasonsOf(run.logs)).toEqual([]);
+  });
+
+  it.each([
+    ['census_count', { rows: [coordinator, manager, manager] }],
+    ['identity', { rows: [coordinator, { ...manager, incarnationId: 'recycled-2966' }] }],
+    ['title', { rows: [coordinator, { ...manager, title: 'OpenCode manager renamed' }] }],
+    ['agent_identity', { rows: [coordinator, { ...manager, agentIdentity: 'claude' }] }],
+    ['exited', { rows: [coordinator, { ...manager, status: 'exited' }] }],
+    ['own_final_park', { screens: { one: 'working on something else' } }],
+    ['recheck_error', { broken: true }],
+  ] as const)('a named CI Wake refused by %s logs that reason and still sends nothing', async (reason, after) => {
+    const run = await scenario(new ArmingStore(eventKey), ciWait, after);
+    expect(reasonsOf(run.logs)).toEqual([reason]);
+    expect(run.logs.find((line) => withheld.test(line))).toMatch(/^unit wake selected owner changed; send withheld: event:one:\S+ reason=/u);
+    expect(sendsTo(run.calls, 'one')).toHaveLength(0);
+  });
+
+  it('pr_recheck: a moved PR head refuses the named CI Wake with reason=pr_recheck', async () => {
+    const store = new ArmingStore(eventKey);
+    const run = await scenario(store, ciWait, {}, { readNamedPull: () => closingPull(42, 42, store.armed ? h1 : h0) });
+    expect(reasonsOf(run.logs)).toEqual(['pr_recheck']);
+    expect(sendsTo(run.calls, 'one')).toHaveLength(0);
+  });
+
+  it('primary_binding: a primary-root Reminder whose Dispatch binding vanished is refused with reason=primary_binding', async () => {
+    const rootAgent: FleetTerminal = { ...manager, handle: 'primary-2966', worktreePath: primary,
+      branch: 'refs/heads/primary-2966', incarnationId: 'primary-inc-2966' };
+    const rootCoordinator: FleetTerminal = { ...coordinator, handle: 'coord-2966' };
+    const wait = 'PARKED on time 2999-01-01T00:00:00Z';
+    const roster = [rootCoordinator, rootAgent];
+    const store = new ArmingStore((key) => key.startsWith('reminder:primary-2966:'));
+    const base = fakeOrca({ 'coord-2966': 'idle', 'primary-2966': wait }, [], roster);
+    const executor: OrcaExecutor = (args) => {
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return commandResult(JSON.stringify({ ok: true, result: {
+          workers: store.armed ? [] : [{ agentTerminalHandle: rootAgent.handle, taskId: 'task-2966',
+            dispatchId: 'dispatch-2966', dispatchStatus: 'dispatched' }],
+          page: { hasMore: false } } }));
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        return commandResult(JSON.stringify({ ok: true, result: {
+          dispatch: { id: 'dispatch-2966', taskId: 'task-2966', run_id: 'run-2966', status: 'dispatched' },
+          terminal: rootAgent, observation: { exactWorker: true, status: 'live' } } }));
+      }
+      if (args[0] === 'orchestration' && args[1] === 'run-show') {
+        return commandResult(JSON.stringify({ ok: true, result: {
+          run: { id: 'run-2966', coordinator_handle: rootCoordinator.handle } } }));
+      }
+      return base(args);
+    };
+    let now = 1_000;
+    const run = () => tick({
+      executor, store, terminals: roster, now: () => now,
+      screens: { 'coord-2966': 'idle', 'primary-2966': wait },
+      config: config({ selectedRepository: repository, orchestratorHandle: rootCoordinator.handle,
+        workspaceRe: /(?:\/home\/user\/project$|\/orca\/workspaces\/project\/)/u }),
+      listOpenPulls: () => [], readPackReviewRuns: () => [],
+      resolveSelectedReviewProject: () => ({ projectId: 'orchestrator-pack', repository, primaryRoot: primary }),
+    });
+    expect(reasonsOf((await run()).logs)).toEqual([]);
+    now += 31 * 60_000;
+    const later = await run();
+    expect(reasonsOf(later.logs)).toEqual(['primary_binding']);
+    expect(sendsTo(later.calls, rootAgent.handle)).toHaveLength(0);
+  });
+
+  it('owner_rebind: a changed coordinator refuses the unknown-park alarm with reason=owner_rebind', async () => {
+    const run = await scenario(new ArmingStore(alarmKey, 2), unknownWait,
+      { rows: [{ ...coordinator, incarnationId: 'coord-rebound' }, manager] });
+    expect(reasonsOf(run.logs)).toEqual(['owner_rebind']);
+    expect(sendsTo(run.calls, coordinator.handle)).toHaveLength(0);
+  });
+
+  it('send_safe: an unreadable coordinator screen refuses the unknown-park alarm with reason=send_safe', async () => {
+    const run = await scenario(new ArmingStore(alarmKey, 2), unknownWait,
+      { unreadable: coordinator.handle });
+    expect(reasonsOf(run.logs)).toEqual(['send_safe']);
+    expect(sendsTo(run.calls, coordinator.handle)).toHaveLength(0);
+  });
+
+  describe('own_final_park screen file', () => {
+    const withDir = async (body: (dir: string) => Promise<void>) => {
+      const dir = mkdtempSync(join(tmpdir(), 'wake-refused-2966-'));
+      try { await body(join(dir, 'rca')); } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    const after = { screens: { one: 'working on something else' } };
+    const files = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('wake-refused-'));
+
+    it('writes the screen once per wake key and not again on a repeat tick', async () => withDir(async (dir) => {
+      const store = new ArmingStore(eventKey);
+      const first = await scenario(store, ciWait, after, { extra: { wakeRefusedDir: dir } });
+      expect(reasonsOf(first.logs)).toEqual(['own_final_park']);
+      const [name] = files(dir);
+      expect(files(dir)).toHaveLength(1);
+      expect(name).toMatch(/^wake-refused-one-\d{8}T\d{9}Z\.txt$/u);
+      const key = withheld.exec(first.logs.find((line) => withheld.test(line))!)![1]!;
+      expect(readFileSync(join(dir, name!), 'utf8')).toBe('wake-key: ' + key + '\nworking on something else');
+      store.armed = false;
+      const repeat = await scenario(store, ciWait, after, { extra: { wakeRefusedDir: dir } });
+      expect(reasonsOf(repeat.logs)).toEqual(['own_final_park']);
+      expect(files(dir)).toEqual([name]);
+    }));
+
+    it('keeps at most 20 files, removing the oldest, and leaves other files alone', async () => withDir(async (dir) => {
+      mkdirSync(dir, { recursive: true });
+      for (let n = 0; n < 25; n += 1) {
+        const path = join(dir, `wake-refused-old-${String(n).padStart(2, '0')}.txt`);
+        writeFileSync(path, 'wake-key: other-' + n + '\nold');
+        utimesSync(path, 1_000 + n, 1_000 + n);
+      }
+      writeFileSync(join(dir, 'notes.txt'), 'unrelated');
+      await scenario(new ArmingStore(eventKey), ciWait, after, { extra: { wakeRefusedDir: dir } });
+      const kept = files(dir);
+      expect(kept).toHaveLength(20);
+      expect(kept).not.toContain('wake-refused-old-00.txt');
+      expect(kept).not.toContain('wake-refused-old-05.txt');
+      expect(kept).toContain('wake-refused-old-06.txt');
+      expect(kept.some((name) => name.startsWith('wake-refused-one-'))).toBe(true);
+      expect(readdirSync(dir)).toContain('notes.txt');
+    }));
+
+    it('writes nothing when no directory is injected, and nothing for another reason', async () => withDir(async (dir) => {
+      await scenario(new ArmingStore(eventKey), ciWait, after);
+      await scenario(new ArmingStore(eventKey), ciWait, { rows: [coordinator, { ...manager, title: 'x' }] },
+        { extra: { wakeRefusedDir: dir } });
+      expect(() => readdirSync(dir)).toThrow();
+    }));
   });
 });

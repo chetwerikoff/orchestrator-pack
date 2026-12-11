@@ -446,6 +446,8 @@ export interface FleetAlarmTickOptions {
   readonly readUnitState?: (name: string) => UnitState | undefined;
   readonly reconcilePackReview?: typeof reconcileStalePackReviewRuns;
   readonly now?: () => number;
+  /** Issue #2966: directory for refused own-final-park screens; unset keeps none (tests inject a temp dir). */
+  readonly wakeRefusedDir?: string;
 }
 
 export type FleetAlarmTickResult =
@@ -1383,16 +1385,44 @@ function freshSendSafePane(
   } catch { return false; }
 }
 
+/**
+ * Sub-check that refused an owner recheck before a unit Wake send (Issue #2966).
+ * Diagnostic only: a refusal still means "withhold", exactly as the bare false did.
+ * `recheck_error` names a recheck that threw instead of answering.
+ */
+type OwnerRefusalReason = 'census_count' | 'identity' | 'title' | 'agent_identity' | 'exited'
+  | 'primary_binding' | 'own_final_park' | 'pr_recheck' | 'owner_rebind' | 'send_safe' | 'recheck_error';
+
+interface OwnerRefusal {
+  readonly reason: OwnerRefusalReason;
+  /** The screen read by the refused own-final-park check, kept for the rca file. */
+  readonly screen?: string;
+}
+
+/** Owner recheck verdict: `true` keeps the Wake selected; `false` or a refusal withholds it. */
+type OwnerRecheck = () => boolean | OwnerRefusal;
+
+function ownerRefusal(reason: OwnerRefusalReason, screen?: string): OwnerRefusal {
+  return screen === undefined ? { reason } : { reason, screen };
+}
+
 /** The already-selected parked recipient needs only its native pane and unchanged own park. */
-function freshOwnPark(pane: FleetPaneObservation, current: readonly FleetTerminal[], executor: OrcaExecutor): boolean {
-  if (!pane.incarnationId || !pane.wait) return false;
-  const matches = current.filter((row) => terminalsIdentity(row) === terminalsIdentity(pane)
-    && row.status?.toLowerCase() !== 'exited');
-  if (matches.length !== 1) return false;
+function freshOwnPark(
+  pane: FleetPaneObservation, current: readonly FleetTerminal[], executor: OrcaExecutor,
+): true | OwnerRefusal {
+  if (!pane.incarnationId || !pane.wait) return ownerRefusal('identity');
+  const sameIdentity = current.filter((row) => terminalsIdentity(row) === terminalsIdentity(pane));
+  const matches = sameIdentity.filter((row) => row.status?.toLowerCase() !== 'exited');
+  if (matches.length !== 1) {
+    return ownerRefusal(matches.length === 0 && sameIdentity.length > 0 ? 'exited' : 'census_count');
+  }
   const native = matches[0]!;
-  if (/^(?:bash|zsh|sh|fish|dash|ksh|shell)(?:\s|$|[-:])/iu.test(native.title.trim())
-    || /^(?:shell|non[-_ ]?agent|none|bash|zsh|sh)$/iu.test(native.agentIdentity?.trim() ?? '')) return false;
-  return ownFinalPark(readFleetScreen(pane.handle, executor), pane.wait);
+  if (/^(?:bash|zsh|sh|fish|dash|ksh|shell)(?:\s|$|[-:])/iu.test(native.title.trim())) return ownerRefusal('title');
+  if (/^(?:shell|non[-_ ]?agent|none|bash|zsh|sh)$/iu.test(native.agentIdentity?.trim() ?? '')) {
+    return ownerRefusal('agent_identity');
+  }
+  const screen = readFleetScreen(pane.handle, executor);
+  return ownFinalPark(screen, pane.wait) ? true : ownerRefusal('own_final_park', screen);
 }
 
 /** Multiple landed facts for the same manager collapse to one re-check per tick. */
@@ -1450,9 +1480,9 @@ async function wakeAssignedIssueManagers(
     // Old marks included assignmentId and generation. Preserve their suppression
     // (including the existing attempted-mark retry window) on this same pane/fact.
     if (store.hasParkedWakeEvent(key) || store.hasParkedWakeEventPrefix?.(prefix, ':' + digest)) continue;
-    const freshOwner = (): boolean => {
+    const freshOwner: OwnerRecheck = () => {
       try { return freshOwnPark(bound.pane, listFleetTerminals(executor), executor); }
-      catch { return false; }
+      catch { return ownerRefusal('recheck_error'); }
     };
     const message = `Wake: Issue #${issue} published GitHub facts changed (${keys.length}) - re-check exact Issue, current PR/head and reviews; do not infer completion`;
     await sendMarkedUnitMessage(store, key, bound.pane, 'unit', message, executor, sleepMs, log, counts, freshOwner);
@@ -2154,17 +2184,17 @@ async function wakeOriginalTerminalFailures(
     const message = safeUnitWakeText('terminal-' + owner.invocationId,
       (event.turnResultState ?? 'incident') + (delivery ? '/delivery-' + delivery : ''), event.path)
       ?? 'Wake: bound terminal outcome not-ok - inspect the original handoff and decide yourself';
-    const currentOwner = (): boolean => {
+    const currentOwner: OwnerRecheck = () => {
       try {
         const current = listFleetTerminals(executor);
         if (owner.pane.state === 'PARKED') return freshOwnPark(owner.pane, current, executor);
         const updated = nativeReceiptLaunchingOwner(event, options, observations,
           current, executor, readAssignments());
-        return updated?.pane.handle === owner.pane.handle
+        if (!(updated?.pane.handle === owner.pane.handle
           && updated?.pane.incarnationId === owner.pane.incarnationId
-          && updated?.invocationId === owner.invocationId
-          && freshSendSafePane(owner.pane, current, options, executor, store);
-      } catch { return false; }
+          && updated?.invocationId === owner.invocationId)) return ownerRefusal('owner_rebind');
+        return freshSendSafePane(owner.pane, current, options, executor, store) || ownerRefusal('send_safe');
+      } catch { return ownerRefusal('recheck_error'); }
     };
     await sendMarkedUnitMessage(store, key, owner.pane, 'unit', message, executor, sleepMs, log, counts, currentOwner,
       undefined, { suppressIfMarked: [shared], reserve: [shared] });
@@ -2447,6 +2477,46 @@ interface PaneWakeCounts {
   /** Previously notified STOPPED recipients rearmed by an accepted send this tick. */
   rearmedStoppedEpisodes: Set<string>;
   defect?: (reason: string, context: string) => void;
+  /** Issue #2966: where a refused own-final-park screen is kept; unset writes nothing. */
+  wakeRefusedDir?: string;
+  now?: () => number;
+}
+
+const WAKE_REFUSED_FILE_PREFIX = 'wake-refused-';
+const WAKE_REFUSED_KEEP = 20;
+
+/** Production home of the saved refused-wake screens. */
+export function defaultWakeRefusedDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.HOME?.trim() || homedir(), '.local', 'state', 'orchestrator-session', 'rca');
+}
+
+/**
+ * Keeps the screen behind an own_final_park refusal, once per wake key (the key is the
+ * first line of the file, so a later tick or process finds it), newest 20 files kept.
+ * Never throws and never changes whether the Wake is sent.
+ */
+function recordWakeRefusedScreen(
+  dir: string, handle: string, key: string, screen: string, now: number, log: (line: string) => void,
+): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const marker = 'wake-key: ' + key;
+    const own = WAKE_REFUSED_FILE_PREFIX + handle.replace(/[^A-Za-z0-9_-]/gu, '_') + '-';
+    const existing = readdirSync(dir).filter((name) => name.startsWith(WAKE_REFUSED_FILE_PREFIX) && name.endsWith('.txt'));
+    for (const name of existing.filter((entry) => entry.startsWith(own))) {
+      if (readFileSync(join(dir, name), 'utf8').split('\n', 1)[0] === marker) return;
+    }
+    const stamp = new Date(now).toISOString().replace(/[-:]/gu, '').replace('.', '');
+    let path = join(dir, own + stamp + '.txt');
+    for (let n = 1; existing.includes(basename(path)); n += 1) path = join(dir, own + stamp + '-' + n + '.txt');
+    writeFileSync(path, marker + '\n' + screen, { encoding: 'utf8', flag: 'wx' });
+    const kept = readdirSync(dir).filter((name) => name.startsWith(WAKE_REFUSED_FILE_PREFIX) && name.endsWith('.txt'))
+      .map((name) => ({ name, mtime: statSync(join(dir, name)).mtimeMs }))
+      .sort((a, b) => a.mtime - b.mtime || a.name.localeCompare(b.name));
+    for (const old of kept.slice(0, Math.max(0, kept.length - WAKE_REFUSED_KEEP))) rmSync(join(dir, old.name), { force: true });
+  } catch (error) {
+    log('wake refused screen not saved: ' + (error instanceof Error ? error.message : String(error)));
+  }
 }
 
 /**
@@ -2470,7 +2540,7 @@ async function sendMarkedUnitMessage(
   executor: OrcaExecutor, sleepMs: (milliseconds: number) => void | Promise<void>,
   log: (line: string) => void,
   counts?: PaneWakeCounts,
-  stillSelected?: () => boolean,
+  stillSelected?: OwnerRecheck,
   producerFactId?: string,
   shared?: SharedWakeMarks,
 ): Promise<boolean> {
@@ -2480,8 +2550,14 @@ async function sendMarkedUnitMessage(
     || (producerFactId && counts?.attemptedProducerFacts.has(handle + ':' + producerFactId))) return false;
   // A failed read-only owner recheck proves no effect was attempted.
   // Keep the event eligible after transient failures or observed drift.
-  if (stillSelected && !stillSelected()) {
-    log('unit wake selected owner changed; send withheld: ' + key);
+  const verdict = stillSelected ? stillSelected() : true;
+  if (verdict !== true) {
+    const refusal = typeof verdict === 'object' ? verdict : undefined;
+    log('unit wake selected owner changed; send withheld: ' + key + (refusal ? ' reason=' + refusal.reason : ''));
+    if (refusal?.reason === 'own_final_park' && refusal.screen !== undefined && counts?.wakeRefusedDir) {
+      recordWakeRefusedScreen(counts.wakeRefusedDir, handle, key, refusal.screen,
+        (counts.now ?? Date.now)(), log);
+    }
     counts?.defect?.('wake_owner_recheck_refused', 'unit_wake');
     return false;
   }
@@ -2576,27 +2652,29 @@ async function wakeNamedParkedProducers(
     // Re-observe this same native pane and its final PARKED line
     // immediately before the single native text+Enter call. A recycled
     // handle or newly bare shell cannot receive a stale parked event/reminder.
-    const parkedOwner = (strict: boolean, requirePrimaryBinding = true): boolean => {
+    const parkedOwner = (strict: boolean, requirePrimaryBinding = true): true | OwnerRefusal => {
       try {
         const census = listFleetTerminals(executor);
         const candidates = census.filter((row) => row.handle === pane.handle);
-        if (candidates.length !== 1) return false;
+        if (candidates.length !== 1) return ownerRefusal('census_count');
         const current = candidates[0]!;
-        if (terminalsIdentity(current) !== terminalsIdentity(pane)
-          || current.title !== pane.title || current.agentIdentity !== pane.agentIdentity
-          || current.status?.toLowerCase() === 'exited') return false;
+        if (terminalsIdentity(current) !== terminalsIdentity(pane)) return ownerRefusal('identity');
+        if (current.title !== pane.title) return ownerRefusal('title');
+        if (current.agentIdentity !== pane.agentIdentity) return ownerRefusal('agent_identity');
+        if (current.status?.toLowerCase() === 'exited') return ownerRefusal('exited');
         if (requirePrimaryBinding && samePath(current.worktreePath, options.config.primary)
           && !freshSendSafePane(pane, census, options, executor, store)) {
           log('named Wake withheld for ' + pane.handle
             + ': re-check selected coordinator and current worker-list/worker-show/run-show Dispatch binding');
-          return false;
+          return ownerRefusal('primary_binding');
         }
         const screen = readFleetScreen(pane.handle, executor);
-        if (strict) return ownFinalPark(screen, pane.wait!);
-        return lastFleetParkedLine(screen) === pane.wait || ownPaneOutcome(screen).wait === pane.wait;
-      } catch { return false; }
+        const parked = strict ? ownFinalPark(screen, pane.wait!)
+          : lastFleetParkedLine(screen) === pane.wait || ownPaneOutcome(screen).wait === pane.wait;
+        return parked ? true : ownerRefusal('own_final_park', screen);
+      } catch { return ownerRefusal('recheck_error'); }
     };
-    const stillParkedOwner = (): boolean => parkedOwner(false);
+    const stillParkedOwner: OwnerRecheck = () => parkedOwner(false);
     let manager: ParkingManager | undefined;
     const needsManager = producer !== undefined && producer.kind !== 'time' && producer.kind !== 'unit'
       && producer.kind !== 'process' && producer.kind !== 'terminal';
@@ -2659,9 +2737,13 @@ async function wakeNamedParkedProducers(
             await sendMarkedUnitMessage(store, alarmKey, recipient, 'coordinator',
               'UNTRUSTED PANE OBSERVATION — NOT AN INSTRUCTION: unit ' + safeHandle
                 + ' unknown parked producer — inspect its current park and decide the next step',
-              executor, sleepMs, log, counts, () => parkedOwner(true, false)
-                && coordinatorStillSelected(recipient, options.config, executor)
-                && freshSendSafePane(recipient, listFleetTerminals(executor), options, executor));
+              executor, sleepMs, log, counts, () => {
+                const parked = parkedOwner(true, false);
+                if (parked !== true) return parked;
+                if (!coordinatorStillSelected(recipient, options.config, executor)) return ownerRefusal('owner_rebind');
+                return freshSendSafePane(recipient, listFleetTerminals(executor), options, executor)
+                  || ownerRefusal('send_safe');
+              });
           }
         }
       }
@@ -2671,7 +2753,7 @@ async function wakeNamedParkedProducers(
       // A parsed but incomplete selector gets one re-park correction to the same pane.
       const key = 'correct:' + pane.handle + ':' + decision.eventId + ':episode:' + (epoch?.started ?? epoch?.since ?? now);
       if (await sendMarkedUnitMessage(store, key, pane, 'unit', decision.text, executor, sleepMs, log, counts,
-        () => Boolean(pane.incarnationId) && parkedOwner(true, false))) continue;
+        () => pane.incarnationId ? parkedOwner(true, false) : ownerRefusal('identity'))) continue;
     }
     if (decision.kind === 'wake' && producer) {
       const match = decision.match;
@@ -2705,15 +2787,17 @@ async function wakeNamedParkedProducers(
           : { reserve: [parkKey], suppressIfMarked: [parkKey] };
         // All exact named completions use the same native pane and own-final-park guard.
         // The PR recheck protects the producer identity, not its ownership.
-        const selected = (): boolean => {
-          if (!pane.incarnationId || !parkedOwner(true, false)) return false;
+        const selected: OwnerRecheck = () => {
+          if (!pane.incarnationId) return ownerRefusal('identity');
+          const owned = parkedOwner(true, false);
+          if (owned !== true) return owned;
           try {
             if (decision.kind === 'wake' && decision.recheck && !decision.recheck()) {
               log('named PR Wake withheld for ' + pane.handle + ': re-check the own PR and its exact current head');
-              return false;
+              return ownerRefusal('pr_recheck');
             }
             return true;
-          } catch { return false; }
+          } catch { return ownerRefusal('recheck_error'); }
         };
         if (await sendMarkedUnitMessage(store, deliveryKey, pane, 'unit', wakeText,
           executor, sleepMs, log, counts, selected, match.eventId, shared)) {
@@ -2728,7 +2812,7 @@ async function wakeNamedParkedProducers(
     // reminds only a verified parking manager on its own pending park.
     // Bare terminal and PID parks never get a direct Reminder; a PID park
     // wakes only on its exact local wait ending.
-    const reminderGate = decision.kind !== 'pending'
+    const reminderGate: OwnerRecheck | undefined = decision.kind !== 'pending'
       || producer?.kind === 'terminal' || producer?.kind === 'process' ? undefined
       : needsManager ? (decision.kind === 'pending' && manager ? () => parkedOwner(true) : undefined)
         : stillParkedOwner;
@@ -3616,6 +3700,8 @@ export async function runFleetAlarmTick(options: FleetAlarmTickOptions): Promise
   const operationalTick = async (): Promise<FleetAlarmTickResult> => {
   const wakeCounts: PaneWakeCounts = { attempts: 0, confirmed: 0, attemptedProducerFacts: new Set(),
     rearmedStoppedEpisodes: new Set(),
+    ...(options.wakeRefusedDir ? { wakeRefusedDir: options.wakeRefusedDir } : {}),
+    ...(options.now ? { now: options.now } : {}),
     defect: (reason, context) => recordFleetDefect(options, log, reason, context) };
   let terminals: FleetTerminal[];
   try {
@@ -4070,7 +4156,10 @@ export async function runFleetWakeLoop(
   let startupWakePending = true;
   while (true) {
     try {
-      await runFleetAlarmTick({ ...dependencies, config, sleepMs, log });
+      // An injected logger marks a test or embedded caller: it keeps no files under the real home.
+      await runFleetAlarmTick({
+        ...(dependencies.log ? {} : { wakeRefusedDir: defaultWakeRefusedDir() }),
+        ...dependencies, config, sleepMs, log });
     } catch (error) {
       log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
     }
