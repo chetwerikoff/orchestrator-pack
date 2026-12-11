@@ -1,0 +1,38 @@
+  Pushed to chetwerikoff/leopoker-ff-983, created PR #984, ran 1 shell command
+❯ Wake: Issue #983 published GitHub facts changed (4) - re-check exact Issue, current PR/head and reviews; do not infer completion
+  Ran 1 shell command
+● Issue body is unchanged (no diff, still no smoke-test-plan). PR #984 head is still 8de49da5, with no reviews. CI checks is in progress.
+  I'm arming a background wait on it.
+  Ran 1 shell command
+● Facts re-read from GitHub, nothing changed. Issue #983 is open and its body is identical to what I implemented from. PR #984 head is
+  8de49da5e1cc4f6f71c40eae9238a078b0b12806, mergeable_state unstable, with no reviews. CI checks is still running, and a background wait
+  on it is armed. Next step after green is one pack review round (pack-gpt-review), then worker_done to the coordinator with the head.
+  PARKED on CI on 8de49da5e1cc4f6f71c40eae9238a078b0b12806
+✻ Sautéed for 1m 0s · done 2:57 AM
+● Background command "export PATH="/home/che/Projects/orchestrator-pack/scripts:$PATH" OPK_PROJECT_ID=leopoker; sleep 45; gh api
+  repos/chetwerikoff/LeoPoker/commits/8de49da5e1cc4f6f71c40eae9238a078b0b12806/check-runs --jq
+  '.check_runs[]|[.name,.status,.conclusion]|@tsv'; gh api repos/chetwerikoff/LeoPoker/pulls/984 --jq '.mergeable_state'" completed (exit
+  code 0)
+● That notification is the earlier one-shot status check, already covered. The CI wait (bxu2ee338) is still running.
+  PARKED on CI on 8de49da5e1cc4f6f71c40eae9238a078b0b12806
+✻ Cogitated for 2s · done 2:57 AM
+● Background command "Wait for CI on head to complete" completed (exit code 0)
+  Read 1 file
+● CI checks is green on 8de49da5. Launching the pack review in its own terminal.
+  Ran 1 shell command
+❯ Advisory: CI on 8de49da5e1cc4f6f71c40eae9238a078b0b12806 finished - re-check only if you own this PR; no new Task authority
+● Already handled: CI finished green on that head. Now confirming the review started.
+  Ran 1 shell command
+❯ Wake: Issue #983 published GitHub facts changed (5) - re-check exact Issue, current PR/head and reviews; do not infer completion
+● Background command "Launch pack review for PR 984" completed (exit code 0)
+  Ran 1 shell command
+● Issue is unchanged (body length 11892, updated 2026-12-11T19:56:31Z). PR #984 head is still 8de49da5, with no reviews or comments yet.
+  The pack review run prr-cfc2657adc1041a69632c0fc58841ff3 is running, and its terminal types the result into my pane when it ends.
+  PARKED on review run prr-cfc2657adc1041a69632c0fc58841ff3
+✻ Baked for 1m 1s · done 3:14 AM
+                                                                                             Update available · run mise upgrade claude
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ jev-auto-mode: auto · 19✓ 0? 1✗
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #984 · ← 2 agents

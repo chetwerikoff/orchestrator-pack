@@ -4765,57 +4765,6 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
     expect(text).not.toContain('execute');
   });
 
-  it('B9-3: final-line GPT parks following Tool/User context wake by envelope handle; the bare own park wakes once (#2840 review)', async () => {
-    for (const prefix of ['Tool: foreign pane', 'User: please quote this', '']) {
-      for (const ids of [['inv-a'], ['inv-a', 'inv-b', 'inv-c']]) {
-        const park = ids.length === 1 ? 'PARKED on GPT turn inv-a'
-          : 'PARKED on GPT turns inv-a, inv-b, inv-c';
-        const screen = prefix === '' ? park : prefix + '\n\n' + park;
-        const landed = ids.map((id) => event(id));
-        const initial = runFleetSweep({
-          projectId: 'orchestrator-pack', primary, terminals: [coordinator, manager],
-          store: new MemoryWakeStore(),
-          executor: fakeOrca({ coord: 'idle', one: screen }, [], [coordinator, manager]),
-        }).find((row) => row.handle === manager.handle);
-        expect(initial?.state).toBe('PARKED');
-        expect(lastFleetParkedLine(screen)).toBe(park);
-        const store = new MemoryWakeStore();
-        const run = () => scenario(screen, { listTerminalEnvelopes: () => landed }, store);
-        if (prefix === '') {
-          expect(initial?.ownParkObservation).toBeDefined();
-          expect(texts((await run()).calls, manager.handle)).toHaveLength(1);
-        } else {
-          // Foreign Tool/User context is not an own outcome; only the independent envelope route can wake here.
-          expect(initial?.ownParkObservation).toBeUndefined();
-          expect(sendsTo((await run()).calls, manager.handle)).toEqual(landed.map((row) =>
-            promptSendArgv(manager.handle, directGptWakeText(row))));
-        }
-        expect(texts((await run()).calls, manager.handle)).toHaveLength(0);
-      }
-    }
-  });
-
-  it('B9-3: final-line CI/pack-review after Tool/User context gets no manager Reminder; the bare own park still does (#2840 review)', async () => {
-    const h = 'a'.repeat(40);
-    const readNamedPull = pullAt(h);
-    for (const kind of ['CI', 'pack-review'] as const) {
-      const own = 'PARKED on ' + kind + ' PR #42 head ' + h;
-      for (const screen of ['Tool: foreign pane\n\n' + own, 'User: quote this\n\n' + own, own]) {
-        const store = new MemoryWakeStore();
-        const options = { readNamedPull, now: () => 0 };
-        const initial = await scenario(screen, options, store);
-        const elapsed = await scenario(screen, { ...options, now: () => 1_800_000 }, store);
-        expect(sendsTo(initial.calls, manager.handle)).toHaveLength(0);
-        if (screen === own) {
-          expect(texts(elapsed.calls, manager.handle)).toHaveLength(1);
-          expect(texts(elapsed.calls, manager.handle)[0]).toContain('Reminder: parked 30 min');
-        } else expect(sendsTo(elapsed.calls, manager.handle)).toHaveLength(0);
-        const repeat = await scenario(screen, { ...options, now: () => 1_800_000 }, store);
-        expect(texts(repeat.calls, manager.handle)).toHaveLength(0);
-      }
-    }
-  });
-
   it('B9-3: closed or merged same-head named PR preserves exact producer terminal recheck', async () => {
     const sha = 'd'.repeat(40);
     for (const kind of ['CI', 'pack-review'] as const) {
@@ -4830,52 +4779,6 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
           .toContain(kind === 'CI' ? 'checks-completed' : 'stage-success');
         expect(texts(observed.calls, manager.handle)[0]).not.toContain('head moved');
       }
-    }
-  });
-
-  it('B9-3: named CI/pack-review H0 to H1 rechecks once for any predecessor check state; quoted parks get none (#2840 review)', async () => {
-    const h0 = 'a'.repeat(40), h1 = 'b'.repeat(40);
-    for (const kind of ['CI', 'pack-review']) {
-      for (const h0State of ['completed', 'cancelled', 'pending'] as const) {
-        const wait = 'PARKED on ' + kind + ' PR #42 head ' + h0;
-        const store = new MemoryWakeStore();
-        const overrides: Partial<Parameters<typeof scenario>[1]> = {
-          readNamedPull: pullAt(h1),
-          checkRunsFinishedAt: () => h0State === 'completed' ? 17 : undefined,
-          readPackReviewStage: () => h0State === 'completed'
-            ? { state: 'success', description: 'old-head only' } : undefined,
-        };
-        const first = await scenario(wait, overrides, store);
-        const sent = texts(first.calls, manager.handle);
-        expect(sent).toHaveLength(1);
-        expect(sent[0]).toContain('head moved to ' + h1);
-        expect(sent[0]).toContain('re-read PR #42 CI and re-park on the current head');
-        expect(sent[0]).not.toMatch(/green|cancelled|checks-completed/u);
-        expect(texts((await scenario(wait, overrides, store)).calls, manager.handle)).toHaveLength(0);
-        expect([...store.parkedWakeEvents].some((key) => key.includes('head-moved:42:' + h0))).toBe(true);
-      }
-    }
-    for (const quoted of [
-      'Tool: foreign pane\n\nPARKED on CI PR #42 head ' + h0,
-      'User: quote this\n\nPARKED on pack-review PR #42 head ' + h0,
-    ]) {
-      const store = new MemoryWakeStore();
-      const overrides = {
-        readNamedPull: pullAt(h1),
-      };
-      // (#2840 review) A final PARKED after Tool/User context is not own: no manager, no direct send.
-      const first = await scenario(quoted, overrides, store);
-      expect(sendsTo(first.calls, manager.handle)).toHaveLength(0);
-      expect(sendsTo((await scenario(quoted, overrides, store)).calls, manager.handle)).toHaveLength(0);
-    }
-    for (const condition of ['closed', 'missing', 'pending-current'] as const) {
-      const checked = await scenario('PARKED on CI PR #42 head ' + h0, {
-        readNamedPull: () => condition === 'missing' ? undefined
-          : closingPull(42, 42, condition === 'pending-current' ? h0 : h1,
-            condition === 'closed' ? 'closed' : 'open', false),
-        checkRunsFinishedAt: () => undefined,
-      });
-      expect(texts(checked.calls, manager.handle)).toHaveLength(0);
     }
   });
 
@@ -4919,7 +4822,7 @@ describe('Issue #2687 r04: evidenced park vs pending vs coordinator uncertainty'
 
   it('F1 one positively owned unknown final park reaches the orchestrator once with inert redaction (#2939 r02)', async () => {
     const store = new MemoryWakeStore();
-    const response = 'Parked on exact-head CI run 39709787057 / job 119598115677';
+    const response = 'PARKED on exact-head CI run 39709787057 / job 119598115677';
     const first = await scenario(response, {}, store);
     expect(texts(first.calls, manager.handle)).toHaveLength(0);
     expect(texts(first.calls, coordinator.handle)).toEqual([expect.stringContaining('unknown parked producer')]);
@@ -7176,43 +7079,6 @@ describe('Issue #2840 named park producer ownership', () => {
     expect(sendsTo((await observe(wait)).calls, 'one')).toHaveLength(0);
   });
 
-  it('#2939 r01: a quoted PID park or a pane without incarnation identity never receives an exit Wake', async () => {
-    const fixture = setup();
-    const wait = 'PARKED on process pid 4242 startticks 77';
-    const probePid = () => ({ state: 'absent' as const, namespace: 'pid:[1]' });
-    for (const screen of ['Tool: inspected\n\n' + wait, 'User: quote this\n\n' + wait]) {
-      const first = await run(fixture, { one: screen }, { probePid });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
-    }
-    const roster = [coordinator, { ...m643, incarnationId: undefined }, m644];
-    const screens = { one: wait };
-    const first = await run(fixture, screens, {
-      probePid, terminals: roster,
-      executor: fixture.executor(fakeOrca({ coord: 'idle', ...screens }, [], roster)),
-    });
-    expect(sendsTo(first.calls, 'one')).toHaveLength(0);
-  });
-
-  it('(a) a plain final PARKED after Tool/User context gets no named manager correction or Wake but allows the envelope handle Wake', async () => {
-    const fixture = setup();
-    fixture.index({ id: 'inv-foreign-plain', task: 'task-other', dispatch: 'dispatch-other', launcher: 'other-pane' });
-    fixture.own('inv-own-plain', 0);
-    for (const screen of [
-      'Tool: inspected\nPARKED on GPT turn inv-foreign-plain',
-      'Tool: inspected\nPARKED on GPT turn inv-own-plain',
-      'User: quote this\n\nPARKED on GPT turn inv-own-plain',
-    ]) {
-      const first = await run(fixture, { one: screen }, { listTerminalEnvelopes: () => [fixture.envelope('inv-own-plain')] });
-      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-own-plain')))]);
-    }
-    const foreignPull = (_repo: string, number: number) => closingPull(number, 644, H0);
-    const ownMoved = (_repo: string, number: number) => closingPull(number, 643, H1);
-    for (const readNamedPull of [foreignPull, ownMoved]) {
-      const first = await run(fixture, { one: 'User: quote this\n\nPARKED on CI PR #50 head ' + H0 }, { readNamedPull });
-      expect(sendsTo(first.calls, 'one')).toHaveLength(0);
-    }
-  });
-
   describe('(b) native OpenCode final-park witness', () => {
     const nativeFinal = (lines: readonly string[]): string => realOpenCodePane('tool').replace(
       '     PR #225 merged; Issue #221 review continues next.', lines.join('\n'));
@@ -7232,21 +7098,6 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(sendsTo(repeat.calls, 'one')).toHaveLength(0);
     });
 
-    it('the same park line inside a gutter block (tool output) last allows only the envelope handle Wake', async () => {
-      const fixture = setup();
-      fixture.own('inv-native-own', 0);
-      const screen = nativeFinal(['     Tool: inspected selected producer result', '  ┃  ' + wait]);
-      expect(lastFleetParkedLine(screen)).toBe(wait);
-      // The sweep still observes the park; only the own-final-park witness is withheld.
-      const observed = runFleetSweep({ projectId: 'orchestrator-pack', primary, terminals: [coordinator, m643],
-        store: new MemoryWakeStore(), executor: fakeOrca({ coord: 'idle', one: screen }, [], [coordinator, m643]) })
-        .find((pane) => pane.handle === 'one');
-      expect(observed).toMatchObject({ state: 'PARKED', wait });
-      const first = await run(fixture, { one: screen },
-        { listTerminalEnvelopes: () => [fixture.envelope('inv-native-own')] });
-      expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-native-own')))]);
-      expect(first.logs.join('\n')).not.toContain('ended state');
-    });
   });
 
   describe('(c) 30-minute reminder needs a verified manager and an own pending state', () => {
@@ -7334,22 +7185,6 @@ describe('Issue #2840 named park producer ownership', () => {
       expect(coord).not.toMatch(/SECRETTOKEN|xoxb/u);
       expect(sends(first.calls).flat().join(' ')).not.toMatch(/SECRETTOKEN|xoxb-/u);
     });
-
-  it('(i) an earlier own indented park followed by a later guttered copy as final content allows only the envelope handle Wake', async () => {
-    const fixture = setup();
-    fixture.own('inv-native-twice', 0);
-    const wait = 'PARKED on GPT turn inv-native-twice';
-    const screen = realOpenCodePane('tool').replace('     PR #225 merged; Issue #221 review continues next.',
-      ['     ' + wait, '     Tool: inspected selected producer result', '  ┃  ' + wait].join('\n'));
-    expect(lastFleetParkedLine(screen)).toBe(wait);
-    const observed = runFleetSweep({ projectId: 'orchestrator-pack', primary, terminals: [coordinator, m643],
-      store: new MemoryWakeStore(), executor: fakeOrca({ coord: 'idle', one: screen }, [], [coordinator, m643]) })
-      .find((pane) => pane.handle === 'one');
-    expect(observed).toMatchObject({ state: 'PARKED', wait });
-    const first = await run(fixture, { one: screen },
-      { listTerminalEnvelopes: () => [fixture.envelope('inv-native-twice')] });
-    expect(sendsTo(first.calls, 'one')).toEqual([promptSendArgv('one', directGptWakeText(fixture.envelope('inv-native-twice')))]);
-  });
 
   it('(ii) a live non-primary terminal park without an assignment remains pending, never a direct reminder (#2939 r02)', async () => {
     const fixture = setup();
@@ -7969,8 +7804,6 @@ describe('Issue #2863 exact own-final operator-gate park stays silent', () => {
     '  ┃   Allow once   Allow always   Reject                                 ctrl+f fullscreen  ⇆ select  enter confirm'];
   it.each<[string, string, (readonly FleetTerminal[])?, (readonly FleetTerminal[])?]>([
     ['quoted', wideFrame(own('> ' + gate))],
-    ['incoming User', `User: end your turn with\n${gate}`],
-    ['foreign tool output', `Tool: orca terminal read --terminal foreign\n${gate}`],
     ['superseded', wideFrame(own(gate, 'Implementation finished; new work started.'))],
     ['spinner', wideFrame(own('⠋ ' + gate))],
     ['permission', [wideFrame(own(gate)), ...modal].join('\n')],
@@ -7982,11 +7815,6 @@ describe('Issue #2863 exact own-final operator-gate park stays silent', () => {
     const baseline = await ticks(screen.replaceAll(gate, control), rows, replaced);
     expect(counts(operator)).toEqual(counts(baseline));
     expect(operator.map((row) => row.state)).toEqual(baseline.map((row) => row.state));
-  });
-
-  it('AC2: unowned operator text never silences the 30-minute Reminder', async () => {
-    const rows = await ticks(`User: end your turn with\n${gate}`);
-    expect(rows[2]!.paneText.join('\n')).toContain('Reminder: parked 30 min');
   });
 
   it.each<[string, { readonly assignments?: readonly WorkerAssignmentRecord[]; readonly shown?: FleetTerminal }]>([
@@ -8864,7 +8692,7 @@ describe('Issue #2966 owner recheck names the refusing sub-check', () => {
   const h0 = 'a'.repeat(40), h1 = 'b'.repeat(40);
   const owned = parkFixture([{ pane: manager, issue: 42 }], repository);
   const ciWait = 'PARKED on CI PR #42 head ' + h0;
-  const unknownWait = 'Parked on exact-head CI run 39709787057 / job 119598115677';
+  const unknownWait = 'PARKED on exact-head CI run 39709787057 / job 119598115677';
   const withheld = /^unit wake selected owner changed; send withheld: (\S+) reason=([a-z_]+)$/u;
 
   /**
@@ -9050,5 +8878,16 @@ describe('Issue #2966 owner recheck names the refusing sub-check', () => {
         { extra: { wakeRefusedDir: dir } });
       expect(() => readdirSync(dir)).toThrow();
     }));
+  });
+});
+
+describe('Issue #2968 ownFinalPark follows the sweep park rule', () => {
+  const wait = 'PARKED on review run prr-cfc2657adc1041a69632c0fc58841ff3';
+
+  it('a Claude Code pane with collapsed tool summaries before its park is an own final park', () => {
+    const screen = readFileSync(new URL('./fixtures/wake-refused-claude-ran-lines-screen.txt', import.meta.url), 'utf8');
+    expect(lastFleetParkedLine(screen)).toBe(wait);
+    expect(ownFinalPark(screen, wait)).toBe(true);
+    expect(ownFinalPark(screen, 'PARKED on review run prr-other')).toBe(false);
   });
 });

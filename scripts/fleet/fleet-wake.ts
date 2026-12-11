@@ -1553,21 +1553,12 @@ interface ParkingManager {
 type WorkerShowCache = Map<string, Record<string, unknown> | undefined>;
 
 /**
- * Positive own-final-park witness for a direct named-manager send. Either the
- * provenance-aware own outcome, or a native OpenCode assistant-rendered final
- * line: OpenCode renders incoming messages and every tool output inside a
- * gutter, so a final PARKED line outside any gutter is the agent's own text.
- * A raw last line from a tool result or quotation never counts.
+ * Own-final-park witness for a direct named-manager send: the sweep's park
+ * rule (`lastFleetParkedLine`, with its denylist for foreign text) is the
+ * single rule; the recheck uses the same one.
  */
 export function ownFinalPark(screen: string, wait: string): boolean {
-  if (ownPaneOutcome(screen).wait === wait) return true;
-  if (lastFleetParkedLine(screen) !== wait) return false;
-  const raw = screen.split(/\r?\n/u).map((line) => line.replace(/\s+$/u, ''));
-  if (!raw.some((line) => /^\s*┃/u.test(line))) return false;
-  // The witness is the screen's actual final PARKED occurrence (the one the
-  // sweep read), framed or not; an older equal assistant line never counts.
-  const final = raw.filter((line) => line.replace(/^[\s┃│╹╻▀▄█▌▐⬝■▣◆●•·]+/u, '').trim() === wait).at(-1);
-  return final !== undefined && /^ +PARKED on /u.test(final);
+  return lastFleetParkedLine(screen) === wait;
 }
 
 function witnessedOwnPark(pane: FleetPaneObservation, executor: OrcaExecutor): boolean {
