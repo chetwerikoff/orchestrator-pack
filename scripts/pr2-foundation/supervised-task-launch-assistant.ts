@@ -15,6 +15,7 @@ import type { RuntimeAdapter, RuntimeWorker, RuntimeWorkerIdentity } from '../ru
 import { overlayExecutorProfileEnv } from '../executor-profile-store.ts';
 import {
   currentWorkerAssignmentByDeliverable, listCurrentWorkerAssignmentRecords, parseDelegatedIntegrationMarker, resolveWorkerAssignmentStorePath,
+  retireCurrentWorkerAssignment,
   sameDelegatedIntegrationMarker, type DelegatedIntegrationMarker, type WorkerAssignment, type WorkerAssignmentRecord,
 } from '../lib/worker-assignment-store.ts';
 import {
@@ -46,7 +47,7 @@ import {
 } from '../executor-profile-policy.ts';
 import { installManagerPushGuard, restoreManagerPushGuardForClaude } from './manager-push-guard.ts';
 import { runSupervisedWorkerStart, readTerminalGoneDispatch, type SupervisedWorkerStartResult, type WorkerStartMode } from './supervised-worker-start.ts';
-import type { TerminalGoneAssignmentEvidence } from '../lib/worker-assignment-runtime.ts';
+import { observeCurrentWorkerAssignmentLifecycle, type TerminalGoneAssignmentEvidence } from '../lib/worker-assignment-runtime.ts';
 import { collectProcessEvidence } from '../worktree-lifecycle/operations.ts';
 import { parseGitWorktreePorcelain } from '../worktree-lifecycle/core.ts';
 
@@ -370,6 +371,8 @@ export interface LaunchDependencies {
   readonly observeWorktreeOwners?: (selected: RestoreWorktreeIdentity) => Promise<EdgeResult<true>>;
   readonly observeDispatch: (taskId: string) => Promise<EdgeResult<DispatchObservation>>;
   readonly readCurrentAssignment: (issueNumber: number) => IssueAssignmentObservation;
+  /** Assignment store behind readCurrentAssignment; lets a fresh launch retire a settled same-Issue holder. */
+  readonly assignmentStoreFile?: string;
   /** Existing issue-less assignment, selected only by the exact Task/Dispatch deliverable. */
   readonly readUnnumberedAssignment?: (taskId: string, dispatchId: string) => WorkerAssignmentRecord | null;
   /** Read-only Orca worktree-show; never infer identity from --worktree text alone. */
@@ -1238,8 +1241,23 @@ async function runLaunch(
     nextAction: { kind: 'reconcile_dispatch',
       note: 'inspect the exact current Issue holder through dispatch-show / worker-show; do not create another manager Task, worktree or terminal while that assignment remains current. Preserve its checkout; use only the separately proven same-worktree restoration route or wait for lawful retirement before a separately authorized fresh start' },
   });
-  const observeFreshManagerAdmission = async (): Promise<EdgeResult<FreshPrHead | null>> => {
+  /**
+   * Read the Issue holder; a holder whose Dispatch is settled (terminal) or gone is retired by
+   * exact-record CAS and the Issue is read again. Any other observation or a lost CAS leaves the
+   * holder, so the caller refuses on whatever record is current.
+   */
+  const readIssueHolder = async (): Promise<IssueAssignmentObservation> => {
     const current = input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
+    if (!current || 'status' in current || !deps.assignmentStoreFile) return current;
+    const observed = observeCurrentWorkerAssignmentLifecycle({
+      file: deps.assignmentStoreFile, expected: current, adapter: deps.adapter,
+    });
+    if (observed.status !== 'terminal' && observed.status !== 'gone') return current;
+    await retireCurrentWorkerAssignment({ file: deps.assignmentStoreFile, expected: current });
+    return deps.readCurrentAssignment(input.issueNumber!);
+  };
+  const observeFreshManagerAdmission = async (): Promise<EdgeResult<FreshPrHead | null>> => {
+    const current = await readIssueHolder();
     if (current && 'status' in current) return current;
     if (current) return holderRefusal(current);
     if (!deps.observeFreshManagerBase) return {
@@ -3838,6 +3856,7 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
     ),
     readCurrentAssignment: (issueNumber) =>
       observeSelectedIssueAssignment(resolveWorkerAssignmentStorePath(target.projectId, env), issueNumber, target.projectId, input.repository),
+    assignmentStoreFile: resolveWorkerAssignmentStorePath(target.projectId, env),
     readUnnumberedAssignment: (taskId, dispatchId) =>
       currentWorkerAssignmentByDeliverable(resolveWorkerAssignmentStorePath(target.projectId, env), taskId, dispatchId),
     resolveRestoreWorktree: async (selector) => {

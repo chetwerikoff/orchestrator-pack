@@ -16,6 +16,7 @@ import { readTerminalGoneDispatch, runSupervisedWorkerStart, type SupervisedWork
 import { installManagerPushGuard, restoreManagerPushGuardForClaude, runPrePush } from './manager-push-guard.ts';
 import {
   currentWorkerAssignment, currentWorkerAssignmentByDeliverable, publishCurrentWorkerAssignment, resolveWorkerAssignmentStorePath,
+  retireCurrentWorkerAssignment,
   type BriefWorkerAssignment, type DelegatedIntegrationMarker, type WorkerAssignment, type WorkerAssignmentRecord,
 } from '../lib/worker-assignment-store.ts';
 import {
@@ -3897,6 +3898,76 @@ The words Firefighter universal appear here only as prose.`;
     }));
     expect(result).toMatchObject({ outcome: 'continue', observedCause: 'fresh_manager_issue_assignment_present' });
     expect(effects).toEqual([]);
+  });
+
+  describe('#2970 settled same-Issue holder', () => {
+    const publishHolder = (file: string, taskId: string, bindingKey: string) => publishCurrentWorkerAssignment({
+      file, projectId: 'orchestrator-pack', repository: 'chetwerikoff/orchestrator-pack', issueNumber: 1479,
+      taskId, bindingKey, role: 'orchestrator', kind: 'local', provider: 'orca' });
+    const freshInput = () => ({ ...launchInput('manager'), taskId: undefined, worktreeSelector: undefined,
+      managerBrief: 'new manager', worktreeName: 'fresh-manager', baseBranch: 'origin/main' });
+    const holderDeps = (file: string, adapter: RuntimeAdapter, firstRead?: WorkerAssignment): LaunchDependencies => {
+      let reads = 0;
+      return {
+        ...deps({ adapter }),
+        assignmentStoreFile: file,
+        readCurrentAssignment: (issue) => reads++ === 0 && firstRead
+          ? firstRead
+          : observeSelectedIssueAssignment(file, issue, 'orchestrator-pack', 'chetwerikoff/orchestrator-pack'),
+      };
+    };
+    const withStore = async (run: (file: string) => Promise<void>) => {
+      const root = mkdtempSync(join(tmpdir(), 'opk-2970-holder-'));
+      try {
+        await run(resolveWorkerAssignmentStorePath('orchestrator-pack', { ...process.env, OPK_BASE_DIR: root }));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    };
+    const lifecycleAdapter = (value: unknown): RuntimeAdapter => {
+      const adapter = runtimeAdapter();
+      Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: () => ({ status: 'ok', value }) });
+      return adapter;
+    };
+
+    it.each([
+      ['terminal', { kind: 'terminal', released: false }],
+      ['gone', { kind: 'gone', evidence: 'producer_exact_absence' }],
+    ])('retires a %s holder by exact-record CAS and continues the launch', async (_name, observed) => {
+      await withStore(async (file) => {
+        expect((await publishHolder(file, 'task-old', 'dispatch-old')).ok).toBe(true);
+        const result = await runSupervisedTaskLaunchAssistant(freshInput(), holderDeps(file, lifecycleAdapter(observed)));
+        expect(result.outcome).toBe('ready');
+        expect(observeSelectedIssueAssignment(file, 1479, 'orchestrator-pack', 'chetwerikoff/orchestrator-pack')).toBeNull();
+      });
+    });
+
+    it('keeps the refusal and the record for an active holder', async () => {
+      await withStore(async (file) => {
+        expect((await publishHolder(file, 'task-old', 'dispatch-old')).ok).toBe(true);
+        const before = readFileSync(file, 'utf8');
+        const effects: string[] = [];
+        const result = await runSupervisedTaskLaunchAssistant(freshInput(), {
+          ...holderDeps(file, lifecycleAdapter({ kind: 'active', worker })),
+          createManagerTask: async () => { effects.push('task'); return { status: 'ok', value: { taskId: 't', status: 'ready' } }; },
+        });
+        expect(result).toMatchObject({ outcome: 'continue', observedCause: 'fresh_manager_issue_assignment_present' });
+        expect(effects).toEqual([]);
+        expect(readFileSync(file, 'utf8')).toBe(before);
+      });
+    });
+
+    it('refuses and keeps the newer record when the holder read loses to a newer assignment', async () => {
+      await withStore(async (file) => {
+        const old = await publishHolder(file, 'task-old', 'dispatch-old');
+        if (!old.ok) throw new Error('publish failed');
+        expect((await retireCurrentWorkerAssignment({ file, expected: old.assignment })).ok).toBe(true);
+        expect((await publishHolder(file, 'task-new', 'dispatch-new')).ok).toBe(true);
+        const result = await runSupervisedTaskLaunchAssistant(freshInput(), holderDeps(
+          file, lifecycleAdapter({ kind: 'terminal', released: false }), old.assignment as WorkerAssignment));
+        expect(result).toMatchObject({ outcome: 'continue', observedCause: 'fresh_manager_issue_assignment_present' });
+        expect(observeSelectedIssueAssignment(file, 1479, 'orchestrator-pack', 'chetwerikoff/orchestrator-pack'))
+          .toMatchObject({ taskId: 'task-new', bindingKey: 'dispatch-new' });
+      });
+    });
   });
 
   it.each(['malformed', 'duplicate', 'late-malformed'] as const)(
