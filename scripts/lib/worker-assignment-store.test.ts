@@ -6,6 +6,11 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { withCrashRecoverableFileLock } from '../pr2-foundation/journal-lock.ts';
 import {
+  acquireWorkerLaunchIntent,
+  completeWorkerLaunchIntent,
+  updateWorkerLaunchIntent,
+  workerLaunchIntentStillCurrent,
+  retireCurrentWorkerAssignment,
   assignmentStillCurrent,
   currentWorkerAssignment,
   publishCurrentWorkerAssignment,
@@ -594,5 +599,81 @@ describe('WorkerAssignment legacy key migration and role compatibility', () => {
     expect(executorRules).toContain('A delegated worker never inherits the direct-user override.');
     expect(repairRunbook).toContain('Orchestrator-delegated projection repair (not a waiver)');
     expect(repairRunbook).toContain('evaluatePostSmokeReadiness=READY_TO_MERGE');
+  });
+});
+
+describe('Class A AC5 parallel launches wait and converge — store authority', () => {
+  const identity = {
+    projectId: 'orchestrator-pack', repository: 'chetwerikoff/orchestrator-pack',
+    issueNumber: 1416, role: 'worker' as const, worktreeName: 'opk-orchestrator-pack-1416-worker',
+  };
+  it('waits for real pre-allocation store lock and live owner, then reads the incumbent', async () => {
+    const { file } = fixture();
+    let release!: () => void;
+    const locked = withCrashRecoverableFileLock(file + '.lock', 1, () =>
+      new Promise<void>((resolve) => { release = resolve; }));
+    while (!release) await new Promise((resolve) => setTimeout(resolve, 1));
+    let firstAcquired = false;
+    const firstPending = acquireWorkerLaunchIntent(file, identity).then((value) => { firstAcquired = true; return value; });
+    expect(firstAcquired).toBe(false);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+    release();
+    await locked;
+    const first = await firstPending;
+    if (!first.ok) throw new Error(first.reason);
+    expect(readWorkerAssignmentStore(file)?.assignments).toEqual({});
+    expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']).toEqual(first.intent);
+    let contenderAcquired = false;
+    const contender = acquireWorkerLaunchIntent(file, identity).then((value) => { contenderAcquired = true; return value; });
+    const recorded = await updateWorkerLaunchIntent(file, first.intent, {
+      taskId: 'task-1416', worktreePath: '/tmp/native-observed-1416',
+    });
+    if (!recorded.ok) throw new Error(recorded.reason);
+    expect(contenderAcquired).toBe(false);
+    expect(workerLaunchIntentStillCurrent(file, first.intent)).toBe(true);
+    const publication = await publishCurrentWorkerAssignment({
+      ...publishInput(file, 'dispatch-1'), launchIntent: recorded.intent,
+    });
+    if (!publication.ok) throw new Error(publication.reason);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+    const next = await contender;
+    if (!next.ok) throw new Error(next.reason);
+    expect(currentWorkerAssignment(file, 1416)).toEqual(publication.assignment);
+    expect(await completeWorkerLaunchIntent(file, first.intent, publication.assignment)).toBe(false);
+    expect(await completeWorkerLaunchIntent(file, next.intent, publication.assignment)).toBe(true);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+  });
+
+  it('reclaims only a dead same-key owner and preserves independent claims and stale-CAS safety', async () => {
+    const { file } = fixture();
+    const first = await acquireWorkerLaunchIntent(file, identity);
+    if (!first.ok) throw new Error(first.reason);
+    const recorded = await updateWorkerLaunchIntent(file, first.intent, {
+      taskId: 'task-1416', worktreePath: '/tmp/native-observed-1416',
+      request: { mutation: 'worker-start', id: 'native-request' },
+    });
+    if (!recorded.ok) throw new Error(recorded.reason);
+    const store = readWorkerAssignmentStore(file)!;
+    const dead = { ...recorded.intent, owner: { ...recorded.intent.owner, pid: 2147483647 } };
+    // Simulate durable bytes left behind by a process positively absent on the host.
+    expect(() => process.kill(dead.owner.pid, 0)).toThrow();
+    writeFileSync(file, JSON.stringify({ ...store, launchIntents: { '1416': dead } }));
+    const conflict = await acquireWorkerLaunchIntent(file, { ...identity, role: 'orchestrator' });
+    expect(conflict).toEqual({ ok: false, reason: 'launch_intent_conflict' });
+    const recovered = await acquireWorkerLaunchIntent(file, identity);
+    if (!recovered.ok) throw new Error(recovered.reason);
+    expect(recovered.recovered).toBe(true);
+    expect(recovered.intent).toMatchObject({ taskId: 'task-1416', worktreePath: '/tmp/native-observed-1416',
+      request: { mutation: 'worker-start', id: 'native-request' } });
+    expect(recovered.intent.owner.nonce).not.toBe(first.intent.owner.nonce);
+    const independent = await acquireWorkerLaunchIntent(file, { ...identity, issueNumber: 1417, worktreeName: 'opk-orchestrator-pack-1417-worker' });
+    if (!independent.ok) throw new Error(independent.reason);
+    expect(await publishCurrentWorkerAssignment({ ...publishInput(file, 'stale'), launchIntent: first.intent }))
+      .toMatchObject({ ok: false, reason: 'assignment_stale' });
+    const published = await publishCurrentWorkerAssignment({ ...publishInput(file, 'current'), launchIntent: recovered.intent });
+    if (!published.ok) throw new Error(published.reason);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toEqual({ '1417': independent.intent });
+    expect((await retireCurrentWorkerAssignment({ file, expected: published.assignment })).ok).toBe(true);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toEqual({ '1417': independent.intent });
   });
 });
