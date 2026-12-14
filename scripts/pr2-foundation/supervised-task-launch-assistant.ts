@@ -3398,13 +3398,24 @@ async function observeCancelledLaunchExit(
     || shown.observation.status !== 'exited' || shown.observation.exactWorker !== true
     || !record(shown.terminal) || !text(shown.terminal.handle) || !text(shown.terminal.incarnationId)) return null;
   const handle = shown.terminal.handle;
-  if ((shown.worker.agent_terminal_handle != null && shown.worker.agent_terminal_handle !== handle)
-    || (shown.worker.dispatch_id !== undefined && shown.worker.dispatch_id !== dispatchId)
-    || (shown.worker.task_id !== undefined && shown.worker.task_id !== taskId)
-    || (shown.worker.run_id !== undefined && shown.worker.run_id !== runId)
+  const worker = shown.worker;
+  const resource = record(shown.terminalResource) ? shown.terminalResource : null;
+  // Check every exposed alias independently: a matching spelling must not
+  // hide a conflicting one. Only the native resource supplies a comparable
+  // worktree ID; the historical checkout path/name is not that identity.
+  if ((worker.agentTerminalHandle !== undefined && worker.agentTerminalHandle !== handle)
+    || (worker.agent_terminal_handle !== undefined && worker.agent_terminal_handle !== handle)
+    || (worker.dispatchId !== undefined && worker.dispatchId !== dispatchId)
+    || (worker.dispatch_id !== undefined && worker.dispatch_id !== dispatchId)
+    || (worker.taskId !== undefined && worker.taskId !== taskId)
+    || (worker.task_id !== undefined && worker.task_id !== taskId)
+    || (worker.runId !== undefined && worker.runId !== runId)
+    || (worker.run_id !== undefined && worker.run_id !== runId)
+    || (worker.worktreeId !== undefined && worker.worktree_id !== undefined && worker.worktreeId !== worker.worktree_id)
+    || (resource?.worktreeId != null && ((worker.worktreeId !== undefined && worker.worktreeId !== resource.worktreeId)
+      || (worker.worktree_id !== undefined && worker.worktree_id !== resource.worktreeId)))
     || (matches[0]!.agentTerminalHandle != null && matches[0]!.agentTerminalHandle !== handle)
-    || (record(shown.terminalResource) && shown.terminalResource.ownerDispatchId != null
-      && shown.terminalResource.ownerDispatchId !== dispatchId)
+    || (resource?.ownerDispatchId != null && resource.ownerDispatchId !== dispatchId)
     || rows.some(row => row.dispatchId !== dispatchId && row.agentTerminalHandle === handle
       && !TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase()))) return null;
   return { taskId, dispatchId };

@@ -10335,6 +10335,11 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
     'foreign-key', 'pending-mutation', 'pending-request', 'placement-retained', 'eperm',
     'owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift', 'native-drift', 'pr-head-drift',
     'worker-not-failed', 'worker-not-exited', 'not-exact-worker', 'worker-count-conflict', 'owned',
+    'snake-case', 'matching-aliases', 'camel-no-resource',
+    'camel-handle-conflict', 'camel-dispatch-conflict', 'camel-task-conflict', 'camel-run-conflict', 'camel-worktree-conflict',
+    'dual-handle-camel-conflict', 'dual-handle-snake-conflict', 'dual-dispatch-camel-conflict', 'dual-dispatch-snake-conflict',
+    'dual-task-conflict', 'dual-run-conflict', 'dual-worktree-camel-conflict', 'dual-worktree-snake-conflict',
+    'dual-worktree-no-resource-conflict', 'null-handle-alias',
   ] as const)('uses only exact settled unowned cancellation: %s', async (mode) => {
     const root = mkdtempSync(join(tmpdir(), 'opk-2989-'));
     const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
@@ -10400,6 +10405,9 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
       let interrupted = false, workerShowReads = 0, baseReads = 0;
       const newWorker = { ...worker, workspacePath: newPath };
       const dispatch = { id: oldDispatch, task_id: oldTask, run_id: 'run-1', status: 'failed' };
+      // Native worktree identity is independent of both the canonical new
+      // worktreeName and the historical checkout basename.
+      const oldWorktreeId = 'synthetic-repo::native-old-id';
       const calls: string[][] = [];
       const execute = async (argv: readonly string[]) => {
         calls.push([...argv]);
@@ -10444,11 +10452,32 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
                 expect(assigned.ok).toBe(true);
               }
             }
+            const camel = {
+              agentTerminalHandle: ['camel-handle-conflict', 'dual-handle-camel-conflict'].includes(mode) ? 'foreign-handle' : 'old-handle',
+              dispatchId: ['camel-dispatch-conflict', 'dual-dispatch-camel-conflict'].includes(mode) ? 'foreign-dispatch' : oldDispatch,
+              worktreeId: ['camel-worktree-conflict', 'dual-worktree-camel-conflict'].includes(mode) ? 'foreign-worktree' : oldWorktreeId,
+              ...(mode === 'camel-task-conflict' ? { taskId: 'foreign-task' } : {}),
+              ...(mode === 'camel-run-conflict' ? { runId: 'foreign-run' } : {}),
+              ...(mode === 'dual-task-conflict' ? { taskId: oldTask } : {}),
+              ...(mode === 'dual-run-conflict' ? { runId: 'run-1' } : {}),
+            };
+            const snake = {
+              agent_terminal_handle: mode === 'null-handle-alias' ? null : mode === 'dual-handle-snake-conflict' ? 'foreign-handle' : 'old-handle',
+              dispatch_id: mode === 'dual-dispatch-snake-conflict' ? 'foreign-dispatch' : oldDispatch,
+              task_id: mode === 'dual-task-conflict' ? 'foreign-task' : oldTask,
+              run_id: mode === 'dual-run-conflict' ? 'foreign-run' : 'run-1',
+              worktree_id: ['dual-worktree-snake-conflict', 'dual-worktree-no-resource-conflict'].includes(mode) ? 'foreign-worktree' : oldWorktreeId,
+            };
             return ok({ dispatch, worker: { state: mode === 'worker-not-failed' ? 'running' : 'failed',
-              stage: mode === 'worker-not-exited' ? 'process_running' : 'process_exited', agent_terminal_handle: 'old-handle' },
+              stage: mode === 'worker-not-exited' ? 'process_running' : 'process_exited',
+              ...(mode === 'snake-case' ? {} : camel),
+              ...(mode === 'snake-case' || mode === 'matching-aliases' || mode.startsWith('dual-') || mode === 'null-handle-alias' ? snake : {}) },
               observation: { status: mode === 'unknown-exit' ? 'unknown'
                 : mode === 'native-drift' && workerShowReads >= 3 ? 'live' : 'exited', exactWorker: mode !== 'not-exact-worker' },
-              terminal: { handle: 'old-handle', incarnationId: 'old-incarnation', worktreePath: oldPath } });
+              terminal: { handle: 'old-handle', incarnationId: 'old-incarnation', worktreePath: oldPath },
+              ...(['camel-no-resource', 'dual-worktree-no-resource-conflict'].includes(mode) ? {} : {
+                terminalResource: { terminalHandle: 'old-handle', worktreeId: oldWorktreeId, ownerDispatchId: oldDispatch },
+              }) });
           }
           case 'task-create':
             creates++;
@@ -10510,7 +10539,8 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
       const launch = { ...launchInput('manager'), taskId: undefined, worktreeSelector: undefined,
         worktreeName: key.worktreeName, managerBrief: 'separately authorized fresh brief',
         env: { ...profileEnv(), OPK_BASE_DIR: root } };
-      const success = ['cancelled', 'crash-after-retirement', 'crash-after-create'].includes(mode);
+      const success = ['cancelled', 'crash-after-retirement', 'crash-after-create',
+        'snake-case', 'matching-aliases', 'camel-no-resource'].includes(mode);
       if (mode.startsWith('crash-')) {
         await expect(runSupervisedTaskLaunchAssistant(launch, dependencies)).rejects.toThrow('synthetic crash');
         markDead();
