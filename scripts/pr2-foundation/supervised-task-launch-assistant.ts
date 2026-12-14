@@ -234,6 +234,7 @@ export interface WorktreePreparationRequest {
   readonly launchIntent?: WorkerLaunchIntent;
   /** Only a previously setup-complete path recorded under this exact claim. */
   readonly recoverPreparedWorktree?: boolean;
+  readonly recoverWorktreeMutation?: boolean;
 }
 
 export type DispatchObservation = { readonly kind: 'absent' }
@@ -1770,6 +1771,7 @@ async function runLaunch(
   let reusedIdentity: RuntimeWorkerIdentity | undefined;
   let reusedCommand: string | undefined;
   let reusedOpenCodeIds: OpenCodeLaunchIds | undefined;
+  const recoverWorktreeMutation = Boolean(recoveredIntent && launchIntent?.pendingMutation === 'worktree-create');
   const recoverPreparedWorktree = Boolean(launchIntent && recoveredIntent && launchIntent.worktreePath
     && !launchIntent.pendingMutation && !launchIntent.request);
   if (launchIntent && recoveredIntent && launchIntent.pendingMutation === 'worker-start') {
@@ -1801,6 +1803,7 @@ async function runLaunch(
     ...(authorPr ? { authorPr } : {}),
     ...(launchIntent ? { launchIntent } : {}),
     ...(recoverPreparedWorktree ? { recoverPreparedWorktree } : {}),
+    ...(recoverWorktreeMutation ? { recoverWorktreeMutation: true } : {}),
   };
   const prepareStep = async (): Promise<EdgeResult<PreparedWorktree>> => {
     if (input.existingTerminal) {
@@ -2984,6 +2987,7 @@ export async function observeKeyedLaunchTasksWithOrca(
   const exposedRun = result && record(result.run) ? text(result.run.id) : text(result?.runId);
   const rows = result?.tasks;
   if (!result || (exposedRun && exposedRun !== runId) || result.truncated === true
+    || (result.page !== undefined && (!record(result.page) || result.page.hasMore !== false))
     || !Array.isArray(rows) || (result.totalCount !== undefined && result.totalCount !== rows.length)
     || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || typeof row.title !== 'string')
     || new Set(rows.map((row) => text(row.id))).size !== rows.length) {
@@ -4018,7 +4022,7 @@ export async function prepareWorktreeWithOrca(
         }
         return selected;
       }
-    } else if (!replayWorktreeRequest && request.launchIntent.worktreePath) {
+    } else if (!replayWorktreeRequest && (request.launchIntent.worktreePath || request.recoverWorktreeMutation)) {
       return worktreeContinue('launch_worktree_identity_changed', { worktreePath: request.launchIntent.worktreePath },
         'The observed worktree is missing from the registry; reconcile the same native placement before allocating.');
     }
@@ -4091,7 +4095,7 @@ export async function prepareWorktreeWithOrca(
     if (!isAbsolute(path) || text(observed?.id) !== id || text(observed?.path) !== path
       || basename(path) !== request.launchIntent.worktreeName
       || (request.launchIntent.worktreePath && resolve(request.launchIntent.worktreePath) !== resolve(path))) {
-      return worktreeContinue('launch_worktree_readback_unverified', baseEvidence,
+      return worktreeContinue('launch_worktree_readback_unverified', { worktreeId: id, candidateWorktreePath: path },
         'Reconcile the exact native worktree creation receipt and observed path; never allocate another name.');
     }
     if (replayWorktreeRequest) {

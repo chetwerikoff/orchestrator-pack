@@ -3,7 +3,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withCrashRecoverableFileLock } from '../pr2-foundation/journal-lock.ts';
 import {
   acquireWorkerLaunchIntent,
@@ -673,7 +673,38 @@ describe('Class A AC5 parallel launches wait and converge — store authority', 
     const published = await publishCurrentWorkerAssignment({ ...publishInput(file, 'current'), launchIntent: recovered.intent });
     if (!published.ok) throw new Error(published.reason);
     expect(readWorkerAssignmentStore(file)?.launchIntents).toEqual({ '1417': independent.intent });
+    const other = await updateWorkerLaunchIntent(file, independent.intent, { taskId: 'task-1417' });
+    if (!other.ok) throw new Error(other.reason);
+    const otherPublished = await publishCurrentWorkerAssignment({
+      ...publishInput(file, 'dispatch-1417'), issueNumber: 1417, taskId: 'task-1417', launchIntent: other.intent,
+    });
+    if (!otherPublished.ok) throw new Error(otherPublished.reason);
+    expect(currentWorkerAssignment(file, 1416)).toEqual(published.assignment);
+    expect(currentWorkerAssignment(file, 1417)).toEqual(otherPublished.assignment);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
     expect((await retireCurrentWorkerAssignment({ file, expected: published.assignment })).ok).toBe(true);
-    expect(readWorkerAssignmentStore(file)?.launchIntents).toEqual({ '1417': independent.intent });
+    expect(currentWorkerAssignment(file, 1417)).toEqual(otherPublished.assignment);
+  });
+});
+
+describe('Class A AC5 parallel launches wait and converge — bounded owner timeout', () => {
+  it.each(['live', 'unknown'] as const)('does not take over a %s owner after the finite budget', async (mode) => {
+    const { file } = fixture();
+    const key = { projectId: 'orchestrator-pack', repository: 'chetwerikoff/orchestrator-pack', issueNumber: 1416,
+      role: 'worker' as const, worktreeName: 'opk-orchestrator-pack-1416-worker' };
+    const first = await acquireWorkerLaunchIntent(file, key);
+    if (!first.ok) throw new Error(first.reason);
+    const before = readFileSync(file, 'utf8');
+    const kill = mode === 'unknown' ? vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+    }) : undefined;
+    vi.useFakeTimers();
+    try {
+      const contender = acquireWorkerLaunchIntent(file, key);
+      await vi.advanceTimersByTimeAsync(9_001);
+      expect(await contender).toEqual({ ok: false, reason: 'assignment_store_busy' });
+      expect(readFileSync(file, 'utf8')).toBe(before);
+      expect(readWorkerAssignmentStore(file)?.assignments).toEqual({});
+    } finally { vi.useRealTimers(); kill?.mockRestore(); }
   });
 });

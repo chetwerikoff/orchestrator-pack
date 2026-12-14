@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { withCrashRecoverableFileLock } from './journal-lock.ts';
 import * as subprocess from '../kernel/subprocess.ts';
 import { runProcess, runProcessSync } from '../kernel/subprocess.ts';
 import { OrcaTaskRuntimeAdapter } from '../orca-runtime/task-adapter.ts';
@@ -9930,8 +9931,8 @@ describe('Issue #2874 author PR observation and first-placement worktree route',
 });
 
 describe('Class A AC1 partial launch reuses identity — Task-create and live assignment slice', () => {
-  it.each(['first', 'lost-with-request', 'lost-without-request', 'multiple', 'mismatched-name'] as const)(
-    'selects the exact native Task before placement: %s', async (mode) => {
+  const exercise = async (mode: 'first' | 'lost-with-request' | 'lost-without-request' | 'multiple'
+    | 'mismatched-name' | 'parallel' | 'parallel-competing') => {
       const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac1-'));
       try {
         const file = resolveWorkerAssignmentStorePath('orchestrator-pack', { ...process.env, OPK_BASE_DIR: root });
@@ -9940,6 +9941,11 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         expect(key.worktreeName).toBe('opk-orchestrator-pack-1479-orchestrator');
         const taskId = 'task-created';
         const calls: string[][] = [];
+        const parallel = mode === 'parallel' || mode === 'parallel-competing';
+        let releaseCreate!: () => void;
+        let reachedCreate!: () => void;
+        const atCreate = new Promise<void>((resolve) => { reachedCreate = resolve; });
+        const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
         let nativeExists = mode.startsWith('lost') || mode === 'multiple';
         if (mode.startsWith('lost')) {
           const acquired = await acquireWorkerLaunchIntent(file, key);
@@ -9976,6 +9982,10 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
             expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({
               worktreeName: key.worktreeName, pendingMutation: 'task-create', owner: { pid: process.pid },
             });
+            if (parallel) {
+              reachedCreate();
+              await createGate;
+            }
             nativeExists = true;
             return { ok: true, stdout: okEnvelope({ task: { id: taskId, title: key.taskTitle, status: 'ready' } }) };
           }, options),
@@ -10005,7 +10015,39 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
             return { ...readyStart(taskId), assignment: published.assignment };
           },
         };
-        const result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+        let result: Awaited<ReturnType<typeof runSupervisedTaskLaunchAssistant>>;
+        let concurrentResult: typeof result | undefined;
+        if (parallel) {
+          let releaseStore!: () => void;
+          let enteredStore!: () => void;
+          const entered = new Promise<void>((resolve) => { enteredStore = resolve; });
+          const lock = withCrashRecoverableFileLock(file + '.lock', 1, () => {
+            enteredStore();
+            return new Promise<void>((resolve) => { releaseStore = resolve; });
+          });
+          await entered;
+          const first = runSupervisedTaskLaunchAssistant(launch, dependencies);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(calls).toEqual([]);
+          expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+          releaseStore();
+          await lock;
+          await atCreate;
+          const bytesBefore = readFileSync(file, 'utf8');
+          const beforeCensus = calls.filter((args) => args.includes('task-list')).length;
+          expect(nativeExists).toBe(false);
+          const second = runSupervisedTaskLaunchAssistant(mode === 'parallel-competing'
+            ? { ...launchInput('t2'), issueNumber: 1479, worktreeSelector: undefined, worktreeName: undefined }
+            : { ...launch, worktreeName: key.worktreeName }, dependencies);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(readFileSync(file, 'utf8')).toBe(bytesBefore);
+          expect(calls.filter((args) => args.includes('task-list'))).toHaveLength(beforeCensus);
+          expect(placements).not.toHaveBeenCalled();
+          releaseCreate();
+          [result, concurrentResult] = await Promise.all([first, second]);
+        } else {
+          result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+        }
         if (mode === 'multiple' || mode === 'mismatched-name') {
           expect(result).toMatchObject({ outcome: 'continue',
             observedCause: mode === 'multiple' ? 'launch_task_ambiguous' : 'launch_worktree_name_mismatch',
@@ -10027,8 +10069,11 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
           else expect(args).not.toContain('--retry-request');
         }
         expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
-        const again = await runSupervisedTaskLaunchAssistant({ ...launch, worktreeName: key.worktreeName }, dependencies);
-        expect(again).toMatchObject({ outcome: 'ready', resources: {
+        const again = concurrentResult ?? await runSupervisedTaskLaunchAssistant({ ...launch, worktreeName: key.worktreeName }, dependencies);
+        if (mode === 'parallel-competing') {
+          expect(again).toMatchObject({ outcome: 'continue', observedCause: 'fresh_manager_issue_assignment_present' });
+          expect(currentWorkerAssignment(file, 1479)).toMatchObject({ taskId, bindingKey: 'dispatch-1', role: 'orchestrator' });
+        } else expect(again).toMatchObject({ outcome: 'ready', resources: {
           taskId, dispatchId: 'dispatch-1', worktreeId: 'repo::exact-worktree',
           worktreePath: worker.workspacePath, terminal: worker.identity,
         } });
@@ -10037,7 +10082,11 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         expect(starts).toHaveBeenCalledTimes(1);
         expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
       } finally { rmSync(root, { recursive: true, force: true }); }
-    });
+  };
+  it.each(['first', 'lost-with-request', 'lost-without-request', 'multiple', 'mismatched-name'] as const)(
+    'selects the exact native Task before placement: %s', exercise);
+  it.each(['parallel', 'parallel-competing'] as const)(
+    'Class A AC5 parallel launches wait and converge: %s', exercise, 15_000);
 
   it.each(['truncated', 'wrong-run', 'malformed', 'duplicate'] as const)(
     'never turns an incomplete Task census into zero: %s', async (kind) => {
