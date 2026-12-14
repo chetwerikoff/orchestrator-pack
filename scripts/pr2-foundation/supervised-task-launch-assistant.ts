@@ -235,6 +235,8 @@ export interface WorktreePreparationRequest {
   /** Only a previously setup-complete path recorded under this exact claim. */
   readonly recoverPreparedWorktree?: boolean;
   readonly recoverWorktreeMutation?: boolean;
+  /** Persist the owned mutation immediately before native create, not during read-only admission. */
+  readonly beforeWorktreeCreate?: () => Promise<EdgeResult<true>>;
   /** Read-only vacancy/settled-occupant admission before a fresh manager Task is allocated. */
   readonly inspectNamedOccupantOnly?: boolean;
 }
@@ -1900,11 +1902,6 @@ async function runLaunch(
       evidence: { taskId, worktreePath: launchIntent.worktreePath, request: launchIntent.request },
     }, resources, startedAtMs, timings, deps.now);
   }
-  if (launchIntent && !input.worktreeSelector && !recoverPreparedWorktree
-    && launchIntent.pendingMutation !== 'worktree-create') {
-    const pending = await rememberIntent({ pendingMutation: 'worktree-create' });
-    if (pending.status !== 'ok') return continued(input, 'worktree_prepare', pending, resources, startedAtMs, timings, deps.now);
-  }
   const prepareRequest: WorktreePreparationRequest = {
     repository: resources.repository,
     ...(input.issueNumber ? { issueNumber: input.issueNumber } : {}),
@@ -1924,6 +1921,7 @@ async function runLaunch(
     ...(launchIntent ? { launchIntent } : {}),
     ...(recoverPreparedWorktree ? { recoverPreparedWorktree } : {}),
     ...(recoverWorktreeMutation ? { recoverWorktreeMutation: true } : {}),
+    ...(launchIntent ? { beforeWorktreeCreate: () => rememberIntent({ pendingMutation: 'worktree-create' }) } : {}),
   };
   const prepareStep = async (): Promise<EdgeResult<PreparedWorktree>> => {
     if (input.existingTerminal) {
@@ -1988,7 +1986,9 @@ async function runLaunch(
   const prepared = await checkpoint('worktree_prepare', timings, deps.now, async (): Promise<EdgeResult<PreparedWorktree>> => {
     const placed = await prepareStep();
     if (launchIntent) {
-      const observedPath = placed.status === 'ok' ? placed.value.path : text(placed.evidence?.worktreePath);
+      // A refused pre-existing occupant is not an observed effect of our create.
+      const observedPath = placed.status === 'ok' ? placed.value.path
+        : launchIntent.pendingMutation === 'worktree-create' ? text(placed.evidence?.worktreePath) : '';
       const requestId = placed.status === 'continue' ? text(placed.evidence?.requestId) : '';
       if (observedPath && isAbsolute(observedPath)) {
         const saved = await rememberIntent({ worktreePath: observedPath,
@@ -4217,6 +4217,10 @@ export async function prepareWorktreeWithOrca(
     };
   }
 
+  if (request.beforeWorktreeCreate) {
+    const pending = await request.beforeWorktreeCreate();
+    if (pending.status !== 'ok') return pending;
+  }
   const creationEnvelope = envelope(await execute([
     'orca', 'worktree', 'create', '--repo', `id:${repositoryId}`, '--name', request.worktreeName!,
     ...(request.baseBranch ? ['--base-branch', request.baseBranch] : []),

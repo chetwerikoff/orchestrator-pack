@@ -10013,6 +10013,7 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
             }
             placements(request);
             expect(request.worktreeName).toBe(key.worktreeName);
+            expect((await request.beforeWorktreeCreate!()).status).toBe('ok');
             expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({
               taskId, pendingMutation: 'worktree-create', owner: { pid: process.pid },
             });
@@ -10599,6 +10600,80 @@ describe('Class A AC1 partial launch reuses identity — named worktree placemen
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.owner.nonce).toBe(claim.intent.owner.nonce);
       } finally { rmSync(root, { recursive: true, force: true }); }
     });
+
+  it('reclaims a dead owner after pre-create refusal and creates exactly one worktree', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2972-pre-create-'));
+    try {
+      const env = { ...profileEnv(), OPK_BASE_DIR: root };
+      const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 't2');
+      const file = resolveWorkerAssignmentStorePath(key.projectId, env);
+      const path = join(root, 'native-placement', key.worktreeName);
+      const id = 'repo::observed-worktree';
+      const taskId = 'task-1';
+      const target = { ...worker, workspacePath: path };
+      const spawn = vi.fn();
+      const adapter = runtimeAdapter({ worker: target, onSpawn: spawn });
+      const fixture = freshRepoFixture();
+      let registryUnavailable = true;
+      const create = vi.fn();
+      const execute: Parameters<typeof prepareWorktreeWithOrca>[1] = async (argv, timeout, childEnv, cwd) => {
+        if (argv.join(' ') === 'git worktree list --porcelain' && registryUnavailable) {
+          return { ok: false, stdout: '', stderr: 'transient registry failure' };
+        }
+        if (argv.slice(0, 3).join(' ') === 'orca worktree create') {
+          create(argv);
+          expect(argv).toContain(key.worktreeName);
+          expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({
+            taskId, pendingMutation: 'worktree-create', owner: { pid: process.pid },
+          });
+          return { ok: true, stdout: okEnvelope({ worktree: { id, path } }), stderr: '' };
+        }
+        if (argv.slice(0, 3).join(' ') === 'orca worktree show') {
+          return { ok: true, stdout: okEnvelope({ worktree: { id, path } }), stderr: '' };
+        }
+        return fixture.execute(argv, timeout, childEnv, cwd);
+      };
+      const start = vi.fn();
+      const dependencies: LaunchDependencies = {
+        ...deps({ adapter }),
+        assignmentStoreFile: file,
+        observeKeyedTasks: async () => ({ status: 'ok', value: [] }),
+        readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
+        prepareWorktree: request => prepareWorktreeWithOrca(request, execute),
+        runSupervisedStart: async request => {
+          start(request);
+          const published = await publishCurrentWorkerAssignment({
+            file, projectId: key.projectId, repository: key.repository, issueNumber: key.issueNumber,
+            taskId, bindingKey: 'dispatch-1', role: 'worker', kind: 'local', provider: 'orca',
+            launchIntent: request.launchIntent,
+          });
+          if (!published.ok) throw new Error(published.reason);
+          return { ...readyStart(taskId), assignment: published.assignment };
+        },
+      };
+      const launch = { ...launchInput('t2'), taskId, worktreeName: undefined, env };
+      const first = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+      expect(first).toMatchObject({ outcome: 'continue', stage: 'worktree_prepare', observedCause: 'worktree_registry_inspect_failed' });
+      expect(create).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      const store = readWorkerAssignmentStore(file)!;
+      const intent = store.launchIntents!['1479']!;
+      expect(intent.taskId).toBe(taskId);
+      expect(intent.pendingMutation).toBeUndefined();
+      expect(intent.worktreePath).toBeUndefined();
+      writeFileSync(file, JSON.stringify({ ...store, launchIntents: {
+        '1479': { ...intent, owner: { ...intent.owner, pid: 2147483647 } },
+      } }));
+      registryUnavailable = false;
+      const second = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+      expect(second, JSON.stringify(second)).toMatchObject({ outcome: 'ready', resources: { taskId, worktreeId: id, worktreePath: path } });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 
   it('refuses a dirty settled occupant before allocating a fresh manager Task', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opk-2972-preflight-'));
