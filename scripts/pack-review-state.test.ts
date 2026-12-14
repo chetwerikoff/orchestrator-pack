@@ -2078,6 +2078,7 @@ describe('class B architect DEFER reuse — delta state authority', () => {
     const sourceSlotIds = round.sourceSlots.map(slot => slot.slotId);
     const delta = createPackReviewRun({
       ...common, headSha: h2, reviewRound: planned, automaticBudgetDisposition: 'non_consuming_explicit',
+      surface: 'pack-review-runner', startReason: 'final-cap-delta',
       allowRunnerFinalCapDeltaStart: true,
       finalCapDelta: {
         originalRunId: original.id, originalCycleId: initial.cycle!.cycleId,
