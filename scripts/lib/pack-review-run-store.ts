@@ -39,6 +39,7 @@ import {
   readPackReviewAuthorityUnderHeldStoreLock,
   stableJson,
   type PackReviewAutomaticBudgetDisposition,
+  type PackReviewAuthorityDocument,
 } from '../pack-review-state.ts';
 
 export const PACK_REVIEW_RUN_STORE_SCHEMA_VERSION = 1;
@@ -2068,6 +2069,43 @@ export function packReviewFinalCapDeltaProvesNoInvocation(record: PackReviewRunR
       && slot.terminalResult === undefined && slot.attemptHistory === undefined));
 }
 
+/** #2973: one delivered findings delta at the required GPT T3 round-2
+ * cap is the only frontier that may receive another non-consuming review.
+ * The caller still proves exact current-head CI and strict Git ancestry.
+ */
+export function isFinalCapFixVerificationFrontier(
+  authority: PackReviewAuthorityDocument,
+  original: PackReviewRunRecord,
+  prior: PackReviewRunRecord,
+): boolean {
+  const cycle = authority.cycle;
+  const delta = prior.finalCapDelta;
+  return Boolean(cycle && cycle.frozenTier === 'T3' && cycle.frozenCap === 2
+    && cycle.capMapVersion === PACK_REVIEW_LOGICAL_CAP_MAP_VERSION
+    && ['at_cap_open_findings', 'at_cap_continuation_required'].includes(cycle.state)
+    && cycle.reviewStageComplete !== true
+    && isDeepStrictEqual(cycle.consumedRoundOrdinals, [1, 2])
+    && authority.terminal?.runId === original.id
+    && authority.terminal.logicalRoundOrdinal === 2
+    && authority.terminal.reviewStatus === 'changes_requested'
+    && authority.terminal.reviewVerdict === 'findings'
+    && original.resolvedReviewer === 'gpt'
+    && original.reviewRound?.roundOrdinal === 2
+    && prior.resolvedReviewer === 'gpt'
+    && prior.automaticBudgetDisposition === 'non_consuming_explicit'
+    && prior.reviewerInvokedForThisRun === true
+    && prior.reviewerExecutionRunId === prior.id
+    && PACK_REVIEW_VERDICT_TERMINAL_STATUSES.has(prior.status)
+    && prior.reviewVerdict === 'findings' && hasPersistedPackReviewVerdict(prior)
+    && prior.deliveryOutcomes.githubComment?.state === 'succeeded'
+    && delta && delta.originalRunId === original.id && delta.originalCycleId === cycle.cycleId
+    && delta.fromSha === original.targetSha && delta.toSha === prior.targetSha
+    && delta.fromSha !== delta.toSha
+    && delta.repository === original.canonicalRepository
+    && delta.prNumber === original.prNumber
+    && isDeepStrictEqual(delta.sourceSlotIds, original.reviewRound.sourceSlots.map(slot => slot.slotId)));
+}
+
 function writeRecordUnlocked(storeRoot: string, record: PackReviewRunRecord, createOnly = false): void {
   const path = recordPath(storeRoot, record.id);
   if (createOnly && existsSync(path)) throw new Error(`pack review run already exists: ${record.id}`);
@@ -2318,25 +2356,32 @@ export function createPackReviewRun(input: CreatePackReviewRunInput): {
           || (delta.reviewer === 'gpt' && input.reviewRound?.boundIssueSnapshotDigest !== delta.issueDigest)) {
         throw new Error('runner final-cap delta admission does not match original review and current authority');
       }
-    }
-    const key = packReviewRunKey(input.prNumber, headSha, canonicalRepository);
-    if (input.finalCapDelta) {
-      const requested = normalizePackReviewFinalCapDelta(input.finalCapDelta);
-      // The logical delta budget belongs to the cycle, not the head or
-      // mutable context. Elect under the existing store lock so different-head
-      // claims cannot create two reviewer batches. Old records remain intact.
+      // The cycle-wide election remains under the existing store lock.
+      // Exact reuse always wins, including a partially delivered H3. A
+      // distinct second allocation is legal only from the completed H2
+      // findings frontier of the original active required T3 round 2.
       const incumbents = boundRecords.filter((record) =>
         record.projectId === projectId && record.prNumber === input.prNumber
         && record.canonicalRepository === canonicalRepository
-        && record.finalCapDelta?.originalCycleId === requested.originalCycleId
+        && record.finalCapDelta?.originalCycleId === delta.originalCycleId
         && !packReviewFinalCapDeltaProvesNoInvocation(record));
-      if (incumbents.length) {
-        const incumbent = incumbents.find((record) =>
-          isDeepStrictEqual(record.finalCapDelta, requested)) ?? incumbents[0]!;
+      const exact = incumbents.find((record) => isDeepStrictEqual(record.finalCapDelta, delta));
+      const first = incumbents[0];
+      const admitsVerification = !exact && incumbents.length === 1 && first
+        && isFinalCapFixVerificationFrontier(authority, original, first)
+        && delta.fromSha === first.targetSha && delta.toSha !== first.targetSha
+        && delta.selectedBaseRef === first.finalCapDelta?.selectedBaseRef
+        && isDeepStrictEqual(delta.priorFindings, [...first.finalCapDelta.priorFindings, ...first.findings]);
+      if (exact || (first && !admitsVerification)) {
+        // After H3 allocation, even an unfinished record owns the existing
+        // election; another competing head cannot allocate a replacement.
+        const incumbent = exact ?? incumbents.find(record =>
+          record.finalCapDelta?.fromSha !== original.targetSha) ?? first!;
         return { created: false, reused: true, reason: 'final_cap_delta_cycle_incumbent',
           run: consumerRow(incumbent), storeRoot };
       }
     }
+    const key = packReviewRunKey(input.prNumber, headSha, canonicalRepository);
     const matchesTargetIdentity = (record: PackReviewRunRecord) => matchesPackReviewRunInput(
       record,
       projectId,
