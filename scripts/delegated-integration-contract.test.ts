@@ -223,7 +223,10 @@ describe('Issue #926 delegated integration tracked procedure', () => {
     expect(apply).toContain('the same lifecycle command with `--apply`');
     expect(dryRun).toContain('Never derive H0 from `WT_INITIAL_HEAD`');
     expect(dryRun).toContain('preserve the tree and ref');
-    expect(finalReadback).toContain('final read-back cannot authorize it or retry removal/CAS using a new OID');
+    expect(finalReadback).toContain('final read-back never authorizes them or retries CAS');
+    expect(dryRun).toContain('no launch-copy removal, tree removal');
+    expect(dryRun).toContain('or CAS delete.');
+    expect(apply).toContain("apply 9a's H0/H1 refusal/report before any");
   });
 
   it('requires independent local adoption discovery and report-only operational outcomes', () => {

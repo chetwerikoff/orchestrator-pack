@@ -701,20 +701,16 @@ The two proven disposable ignored launch copies and every exact listed tree foll
 
 ### 9a — Ordinary lifecycle attempt
 
-For ordinary cleanup, the authorized set is the independently saved `TASK_INITIAL_HEAD` (H0),
-if present for this exact PR, and the verified `MERGED_PR_HEAD` (H1) from Step 5 (or the
-verified per-member train read-back). For a train member use its own original authorized head
-from the Task stanza; never reuse another member's values. If no separately authorized Task head
-exists for this PR, leave `TASK_INITIAL_HEAD` unset and only H1 qualifies. Never derive H0 from `WT_INITIAL_HEAD` or the actual
-associated branch OID. Compare both observed values (where present) with that set. An observed
-worktree tip or associated OID outside H0/H1 is a refusal: preserve the tree and ref, do not
-remove launch copies, detach the tree or CAS-delete the ref, and report `CLEANUP_BLOCKED` /
-`operationally_incomplete` with the exact path/ref, observed and authorized OIDs, owner and
-next safe action (the branch owner preserves/reconciles the unpushed work; the orchestrator
-obtains fresh authorized cleanup admission). This is the ordinary path, not Step 9b's separate
-explicit direct-user override.
+Use only independently saved PR-specific Task H0 (`TASK_INITIAL_HEAD`, unset if none)
+and verified merged PR H1 (`MERGED_PR_HEAD`) from Step 5; for train members use their own
+Task stanza and merged read-back. Never derive H0 from `WT_INITIAL_HEAD` or the branch OID. If either observed
+value is outside H0/H1, preserve the tree and ref: no launch-copy removal, tree removal
+or CAS delete. Report `CLEANUP_BLOCKED` / `operationally_incomplete` with exact path/ref,
+observed and authorized OIDs, owner and next action: branch owner preserves/reconciles
+unpushed work; orchestrator obtains fresh cleanup admission. Only 9b is an explicit
+direct-user override.
 
-Run the normal dry-run for selected-target census and diagnostics:
+Run the dry-run:
 
 ```bash
 node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
@@ -727,20 +723,17 @@ node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
   --json
 ```
 
-Use `--detached` for a saved detached target. Retain its exact-target classification,
-disagreeing fields, processes, terminals and errors. `cleanup_eligible` or
-`already_absent` permits the ordinary path; `already_absent` alone does not
-prove associated branch cleanup. A lifecycle `cleanup_complete` is also insufficient if
-its embedded `standardTeardown` reports a refused branch, missing directory/pane/process
-read-back or another selected-target residual: follow the final exact-ref read-back below.
+Use `--detached` for a saved detached target. Record classification, mismatches, processes,
+terminals and errors. `cleanup_eligible` or `already_absent` permits ordinary cleanup;
+`already_absent` alone never proves branch cleanup. `cleanup_complete` is insufficient if
+`standardTeardown` reports refused refs, missing directory/pane/process read-back or other residuals.
 
-`cleanup_deferred`, `quiesced_cleanup_deferred`,
-`unsupported_runtime_preflight`, and `task_degraded` are diagnostics, not
-proof of either deletion or survival. Unrelated fleet/sibling `task_degraded` cannot veto the three independently verified
-target facts or waive actual target refusal, live process, unknown identity or branch-CAS
-mismatch. Only direct-user mode may use Step 9b. Task and delegated modes preserve genuine
-residuals, reporting `CLEANUP_BLOCKED` / `operationally_incomplete` and the orchestrator's
-next safe action for fresh admission or an exact authorized cleanup decision.
+`cleanup_deferred`, `quiesced_cleanup_deferred`, `unsupported_runtime_preflight`, and
+`task_degraded` are diagnostics, not proof of deletion or survival. Unrelated fleet/sibling
+`task_degraded` neither vetoes verified target facts nor waives actual refusal, live holders,
+unknown identity or CAS mismatch. Task/delegated modes preserve residuals and report
+`CLEANUP_BLOCKED` / `operationally_incomplete` with the orchestrator's next safe action
+(fresh admission or exact authorized cleanup decision).
 
 ### 9b — Direct-user exact-target override
 
@@ -790,50 +783,35 @@ Never override a real GitHub/OS permission failure or ambiguous destructive targ
 
 ### 9c — Ordinary apply path
 
-When the dry-run is eligible, re-read the selected tip and associated ref/OID and revalidate
-against the same independently authorized H0/H1 set from 9a. If either is outside the set,
-preserve the tree and ref and report the same exact residual; do not apply. Otherwise run
-the same lifecycle command with `--apply`, retaining `--expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}"`.
-Never substitute an observed tip/OID. Its internal quiescence, discard-manifest, removal, branch-CAS and dual read-back
-remain the preferred path. Only direct-user authority permits Step 9b after refusal; otherwise report the
-residual and the owning orchestrator's next safe action.
+After eligible dry-run, re-read tip and ref/OID; apply 9a's H0/H1 refusal/report before any
+removal; if refused, do not apply. Otherwise run the same lifecycle command with `--apply` and
+`--expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}"`. Never substitute observed OIDs.
+Keep internal quiescence, discard-manifest, removal, branch-CAS and dual read-back.
+Only direct-user authority permits 9b after refusal.
 
 ### Final selected-target worktree and branch read-back
 
-Retain the actual selected worktree initial head `WT_INITIAL_HEAD`, its associated
-local ref and captured expected OID from before detachment as evidence only. Ordinary and
-listed cleanup use the same independently authorized H0/H1 set from 9a and the existing
-`branchDecision()` proof of authorized H0/H1, merged PR and exclusive branch ownership.
-An outside-set observed worktree tip or associated branch OID preserves the tree and ref:
-report the exact `CLEANUP_BLOCKED` / `operationally_incomplete` residual with owner and next
-action as in 9a; final read-back cannot authorize it or retry removal/CAS using a new OID.
-Detach from every worktree before compare-and-delete; revalidate proof and captured OID.
-The final observed state controls completion.
-Do not delete a branch still attached to a worktree. If an actual associated
-local branch remains after safe detachment, delete it only using its captured
-expected-old-OID compare-and-delete:
+Retain pre-detach `WT_INITIAL_HEAD`, actual ref and captured OID as evidence only.
+Ordinary and listed cleanup reuse 9a's independent H0/H1 and `branchDecision()` proof
+of authorized H0/H1, merged PR and exclusive branch ownership. Outside-set values
+trigger 9a's preservation/report; final read-back never authorizes them or retries CAS
+or removal with a new OID. Delete a surviving associated local branch only after detachment from
+every worktree and revalidation of proof and captured expected-old-OID:
 
 ```bash
 git -C REPO update-ref -d "refs/heads/$ACTUAL_BRANCH" "$ACTUAL_BRANCH_OID"
 ```
 
-Re-read the associated local branch ref and the actual PR source remote/ref.
-Step 5's `--delete-branch` may already have removed the remote PR branch;
-if it survives, use only an existing authorized exact-ref/expected-OID-safe
-deletion route. Do not force/delete an unbound or moved branch; a CAS mismatch
-preserves that ref and requires the branch owner to reconcile or explicitly
-authorize the changed target. Inability to delete a surviving associated
-remote branch safely is a reported residual, not a claim of deletion.
+Re-read local ref and actual PR source remote/ref. If Step 5 left the remote branch,
+use only an authorized exact-ref/expected-OID-safe deletion route. Never force/delete
+unbound or moved refs; CAS mismatch preserves the ref for owner reconciliation or
+explicit authorization of the changed target. Unsafe remote deletion is a residual.
 
-Finally, read back Git worktrees, Orca worktrees, selected terminals/processes,
-associated local and remote branch refs, and the selected primary checkout.
-Require the exact `WT` and each selected listed tree absent from Git and Orca, its
-directory, exact panes and process holders absent, and each actually associated branch cleaned
-(where present), with no primary/sibling damage. A global fleet
-`task_degraded` warning can be reported separately but is not itself a
-fourth completion fact. An actual surviving selected worktree/ref, ambiguous
-binding, unsafe moved branch, or unconfirmed removal is
-`operationally_incomplete`, with the factual residual and next allowed action.
+Read back Git/Orca, directories, terminals/processes, associated local/remote refs and
+primary checkout. Require `WT` and each listed tree absent from Git/Orca, directory,
+panes, holders and associated refs absent, primary/siblings unharmed. Surviving target/ref,
+ambiguous binding, moved OID or unconfirmed removal means `operationally_incomplete`
+with exact residual, owner and next action.
 
 ## Step 10 — Report
 
@@ -853,12 +831,9 @@ Report in the user's language:
 - exact-target terminal/process quiescence, worktree removal, actual local
   expected-OID CAS and associated remote branch-ref read-back, including all
   real destructive-target or GitHub/OS refusals;
-- independently observed target runtime, wiki, fleet, consumer, live-check or
-  other diagnostics with their own owner/next action. An unrelated
-  `task_degraded`, missing post-merge Issue live check, failed/missing canary,
-  or post-adoption verifier outcome is **not** a merge completion veto. Never
-  claim consumer freshness, a check PASS, a runtime restart, or a removed
-  manager worktree without corresponding observation.
+- separately observed runtime, wiki, fleet, consumer/live-check diagnostics and owner/action;
+  unrelated `task_degraded`, missing live check, failed/missing canary or verifier outcome
+  is not a completion veto. Never claim unobserved freshness, PASS, restart or manager removal.
 
 Exactly three terminal facts determine the one report outcome:
 
@@ -870,12 +845,10 @@ Exactly three terminal facts determine the one report outcome:
    branches absent where present. The merging manager's separate worktree is
    excluded and handed to the orchestrator for post-termination teardown.
 
-Only when **all three** are observed report `operationally_complete`.
-Later-advanced primary HEAD is valid; no extra fleet, smoke/live check, canary,
-verifier or cleanup-ordering gate changes this outcome. For any false/unobserved fact,
-report `operationally_incomplete`, the residual, owner and next authorized step:
-repair merge refusal, adopt without discarding operator changes, or reconcile ambiguous
-targets/surviving trees/moved OIDs before deletion. Never fabricate evidence.
+Only when **all three** are observed report `operationally_complete`. Later-advanced primary
+HEAD is valid; no extra fleet, smoke/live check, canary, verifier or cleanup-ordering gate.
+Otherwise report `operationally_incomplete`: residual, owner and next authorized step
+(repair merge refusal, adopt preserving operator changes, or reconcile target/ref before deletion).
 
 **Final own-response line (already-invoked actors only):** Preserve the
 evidence-backed report above, then end the merging actor's standalone final
