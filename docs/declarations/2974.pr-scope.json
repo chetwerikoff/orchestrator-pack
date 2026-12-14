@@ -6,6 +6,7 @@
     "docs/declarations/2974.pr-scope.json",
     "docs/pack-review-waiver-merge-runbook.md",
     "scripts/delegated-integration-contract.test.ts",
+    "scripts/gh-wrapper.test.ts",
     "scripts/worktree-lifecycle/launch-copies.ts",
     "scripts/worktree-lifecycle/merge-cleanup.ts",
     "scripts/worktree-lifecycle/operations.test.ts",
@@ -27,6 +28,7 @@
     "docs/pack-review-waiver-merge-runbook.md",
     "scripts/delegated-integration-contract.test.ts",
     "scripts/gen-merge-spec.test.ts",
+    "scripts/gh-wrapper.test.ts",
     "scripts/worktree-lifecycle/launch-copies.ts",
     "scripts/worktree-lifecycle/merge-cleanup.ts",
     "scripts/worktree-lifecycle/operations.test.ts",
@@ -34,5 +36,5 @@
     "scripts/worktree-teardown.test.ts",
     "scripts/worktree-teardown.ts"
   ],
-  "source_revision": "d4571c61e92d1464d9f231c8e4e201dc21daf53d"
+  "source_revision": "5e6a877efa65bbb18a007457559591a579113a3c"
 }
