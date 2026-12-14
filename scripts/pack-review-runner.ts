@@ -123,6 +123,7 @@ import {
   isPackReviewRunStale,
   isPackReviewUnfinishedTerminalRun,
   packReviewFinalCapDeltaProvesNoInvocation as finalCapDeltaProvesNoInvocation,
+  isFinalCapFixVerificationFrontier,
   listPackReviewRunRecordsRaw,
   listPackReviewRunRecordsReadonly,
   listPackReviewRuns,
@@ -7333,7 +7334,12 @@ const finalCapSmokeMergeSteps = (prNumber: number, first: number): string =>
   + ' без ревью" via --merge-waiver-line';
 
 /** First persisted delta findings: the whole ordered route, starting at the fix. */
-export function finalCapFindingsNextAction(prNumber: number, handoffState?: string): string {
+export function finalCapFindingsNextAction(prNumber: number, handoffState?: string, fixVerificationAvailable = false): string {
+  if (fixVerificationAvailable) {
+    return 'final-cap delta findings persisted for PR #' + prNumber + finalCapNotificationNote(handoffState)
+      + '. Use the existing fixer to commit a strict descendant with green required CI, then reconcile for one non-consuming F..T fix-verification batch. '
+      + 'Fixer submission is not clean; wait for the exact-head verdict. If findings remain, fix them and use order C on the next non-equivalent head. No logical round 3.';
+  }
   return 'final-cap delta findings persisted for PR #' + prNumber + finalCapNotificationNote(handoffState)
     + '. Continue in this order, with no new review on the same head: '
     + '(1) make one final fix commit for the persisted delta findings; '
@@ -7486,6 +7492,7 @@ interface FinalCapDeltaOutcome {
   fromSha?: string;
   zeroCall?: boolean;
   storeAccessFailed?: boolean;
+  fixVerificationAvailable?: boolean;
 }
 
 /** The existing run-store, source identities, review parser and PR-led start
@@ -7625,10 +7632,18 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     lastComplete = r;
     unresolved = r.reviewVerdict === 'clean' ? [] : [...unresolved, ...r.findings];
   }
+  const invokedOrUncertainCount = cycleDeltas.length - spentUninvokedFailures.length;
+  const firstFindingsFrontier = previous.length === 1 && lastComplete
+    && isFinalCapFixVerificationFrontier(currentAuthority, original, lastComplete);
   if (frontier === opts.targetSha && lastComplete) {
+    const exhaustedVerification = invokedOrUncertainCount === 2 && previous.length === 2
+      && lastComplete.reviewVerdict === 'findings'
+      && previous[0]!.reviewVerdict === 'findings'
+      && lastComplete.finalCapDelta?.fromSha === previous[0]!.targetSha;
     return { state: lastComplete.reviewVerdict === 'clean' ? 'clean' : 'findings',
-      reason: 'final_cap_delta_exact_result_reused', runId: lastComplete.id,
-      fromSha: lastComplete.finalCapDelta!.fromSha };
+      reason: exhaustedVerification ? 'final_cap_delta_findings_bound_reached' : 'final_cap_delta_exact_result_reused',
+      runId: lastComplete.id, fromSha: lastComplete.finalCapDelta!.fromSha,
+      fixVerificationAvailable: invokedOrUncertainCount === 1 && Boolean(firstFindingsFrontier) };
   }
   // S is the exact authenticated settled head: the last completed clean
   // delta (`lastComplete`), else the reviewed H1 itself. T === S needs no
@@ -7667,7 +7682,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   // Only a reviewer-invoked delta spends the cycle-wide budget. A terminal
   // allocation proven never to have invoked the reviewer stays historical and
   // cannot block the first actual batch after its concrete failure is fixed.
-  if (cycleDeltas.length > spentUninvokedFailures.length && !journaledIncumbent) {
+  const admitFixVerification = invokedOrUncertainCount === 1 && Boolean(firstFindingsFrontier)
+    && frontier !== opts.targetSha && lastComplete?.targetSha === frontier;
+  if (invokedOrUncertainCount > 0 && !journaledIncumbent && !admitFixVerification) {
     return { state: 'findings', reason: 'final_cap_delta_findings_bound_reached', fromSha: frontier };
   }
   const contextDigest = sha256Bytes(stableJson({
@@ -7809,8 +7826,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         return refused('final_cap_delta_original_comment_delivery_unconfirmed');
       }
     }
+    const verification = previous.length === 1 && Boolean(firstFindingsFrontier);
     return { state: persisted.reviewVerdict === 'clean' ? 'clean' : 'findings',
-      reason: 'final_cap_delta_exact_result_reused', runId: persisted.id, fromSha: frontier };
+      reason: verification && persisted.reviewVerdict === 'findings'
+        ? 'final_cap_delta_findings_bound_reached' : 'final_cap_delta_exact_result_reused',
+      runId: persisted.id, fromSha: frontier,
+      fixVerificationAvailable: !verification && invokedOrUncertainCount <= 1
+        && isFinalCapFixVerificationFrontier(currentAuthority, original, persisted) };
   }
   let run = created.run;
   ownedRunId = run.id;
@@ -7943,8 +7965,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     }
     return { state: payload.verdict === 'clean' ? 'clean' : 'findings',
       reason: payload.verdict === 'clean' ? 'final_cap_delta_clean'
-        : 'final_cap_delta_findings_existing_fixer_required',
-      runId: run.id, fromSha: frontier };
+        : admitFixVerification ? 'final_cap_delta_findings_bound_reached'
+        : isFinalCapFixVerificationFrontier(currentAuthority, original, final)
+          ? 'final_cap_delta_findings_fixer_verification_required'
+          : 'final_cap_delta_findings_existing_fixer_required',
+      runId: run.id, fromSha: frontier,
+      fixVerificationAvailable: invokedOrUncertainCount === 0
+        && isFinalCapFixVerificationFrontier(currentAuthority, original, final) };
   } catch {
     // Store access can fail after a source was possibly sent. Retain the
     // stable primary refusal even when the failed run cannot be read back.
@@ -8864,7 +8891,9 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
               state: deltaOutcome.state === 'findings' ? 'failure' : 'pending',
               context: PACK_REVIEW_REQUIRED_STATUS_CONTEXT,
               description: boundReached
-                ? 'Final-cap delta findings bound reached; architect diff check required.'
+                ? deltaOutcome.runId
+                  ? 'Final-cap fix-verification findings; fix before the architect diff check.'
+                  : 'Final-cap delta findings bound reached; architect diff check required.'
                 : deltaOutcome.state === 'findings'
                 ? 'Final-cap ordinary delta has unresolved review findings.'
                 : 'Final-cap F..T ordinary review unresolved; no ancestry shortcut.',
@@ -8896,10 +8925,10 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             ? { finalCapProgress: true } : {}),
           ...(deltaOutcome.runId ? { deltaRunId: deltaOutcome.runId } : {}),
           ...(findingsHandoff ? { findingsHandoff } : {}),
-          nextAction: boundReached
+          nextAction: boundReached && !deltaOutcome.runId
             ? finalCapBoundReachedNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'findings'
-            ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state)
+            ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state, deltaOutcome.fixVerificationAvailable)
             : deltaOutcome.state === 'observing'
             ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
             : finalCapDeltaRefusalNextAction(deltaOutcome.reason),
