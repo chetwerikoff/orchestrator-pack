@@ -2107,15 +2107,13 @@ async function runLaunch(
       if (profile.family === 'opencode') {
         // Recover only the producer's two nonce forms. Everything else must be
         // reproduced byte-for-byte from the selected profile and current baseline.
-        const stateIds = new Set([...reusedCommand.matchAll(/(?:^| )XDG_STATE_HOME='[^']*\/opk-opencode-state-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'(?= |$)/gu)].map((match) => match[1]!));
-        const agentIds = new Set([...reusedCommand.matchAll(/(?:^|["'])pack-opk-([0-9a-f]{32})(?=["']|$)/gu)].map((match) => match[1]!));
-        if (stateIds.size !== 1 || agentIds.size !== 1) {
+        reusedOpenCodeIds = recoverOpenCodeLaunchIds(reusedCommand);
+        if (!reusedOpenCodeIds) {
           return Promise.resolve({ status: 'continue' as const,
             cause: 'existing_terminal_generation_changed', actor: 'orchestrator' as const,
             nextAction: { kind: 'remediate_terminal' as const,
               note: 'inspect the exact native command: require one distinct original OpenCode state ID and agent ID before reproducing its launch' } });
         }
-        reusedOpenCodeIds = { stateId: [...stateIds][0]!, agentId: [...agentIds][0]! };
       }
       // Read-only worktree reuse. Supervised start re-proves the native
       // terminal/worktree placement and publishes only after a ready receipt.
@@ -2196,6 +2194,66 @@ async function runLaunch(
     ...(prepared.value.path ? { worktreePath: prepared.value.path } : {}),
   };
 
+  const retryTree = ownedRetryOf && prepared.value.id && prepared.value.path
+    ? { id: prepared.value.id, path: prepared.value.path } : undefined;
+  const pinnedRetry = retryTree && earlyCurrent
+    ? admittedRetryPlacement(launchIntent, earlyCurrent, retryTree, claimCurrent) : undefined;
+  // Re-read the durable intent and predecessor, not just its process/nonce.
+  // An absent pin is first placement only if the adapter also proves there is
+  // no prior replacement owner; a malformed or conflicting pin never creates.
+  const retryPinCurrent = (): boolean => {
+    if (!ownedRetryOf) return true;
+    if (!retryTree || !claimFile || !launchIntent || !earlyCurrent || !claimCurrent()) return false;
+    const store = readWorkerAssignmentStore(claimFile);
+    const saved = store?.launchIntents?.[String(launchIntent.issueNumber)];
+    const current = observeSelectedIssueAssignment(claimFile, launchIntent.issueNumber, launchIntent.projectId, launchIntent.repository);
+    if (!saved || !current || 'status' in current
+      || current.assignmentId !== earlyCurrent.assignmentId || current.generation !== earlyCurrent.generation
+      || current.taskId !== taskId || current.bindingKey !== ownedRetryOf
+      || saved.taskId !== taskId || saved.runId !== launchIntent.runId
+      || (saved.runId && input.runId && saved.runId !== input.runId)
+      || saved.pendingMutation !== undefined || saved.request !== undefined
+      || saved.worktreePath !== retryTree.path || !claimCurrent()) return false;
+    if (Object.values(store?.launchIntents ?? {}).some(other =>
+      other.issueNumber !== saved.issueNumber && (other.taskId === taskId
+        || (other.worktreePath && resolve(other.worktreePath) === resolve(retryTree.path))
+        || (pinnedRetry && other.startPlacement?.terminalId === pinnedRetry.terminalId)))) return false;
+    const actual = admittedRetryPlacement(saved, current, retryTree, claimCurrent);
+    return pinnedRetry
+      ? actual?.terminalId === pinnedRetry.terminalId && actual.terminalGeneration === pinnedRetry.terminalGeneration
+      : saved.startPlacement === undefined && launchIntent.startPlacement === undefined;
+  };
+  const verifyRetryUnbound = async (): Promise<EdgeResult<true>> => {
+    if (!retryPinCurrent()) return intentRefusal('launch_retry_placement_unproven');
+    if (!pinnedRetry || !retryTree) return { status: 'ok', value: true };
+    if (!deps.observeRetryPlacementUnbound) return intentRefusal('launch_retry_placement_unbound_unobserved');
+    const unbound = await deps.observeRetryPlacementUnbound(retryTree.path, pinnedRetry.terminalId, taskId);
+    if (unbound.status !== 'ok') return unbound;
+    return retryPinCurrent() ? { status: 'ok', value: true } : intentRefusal('launch_retry_placement_changed');
+  };
+  // Recover nonce-bearing commands only from the exact durably admitted pane.
+  // The ordinary final admission and pinned adapter still recheck ownership,
+  // competing bindings, inventory, tree, incarnation and full command equality.
+  if (ownedRetryOf && launchIntent?.startPlacement && profile.family === 'opencode') {
+    const admission = await verifyRetryUnbound();
+    if (admission.status !== 'ok') return continued(input, 'dispatch_admission_final', admission, resources, startedAtMs, timings, deps.now);
+    const refuse = () => continued(input, 'dispatch_admission_final',
+      intentRefusal('launch_retry_placement_identity_or_executor_unproven'), resources, startedAtMs, timings, deps.now);
+    if (!pinnedRetry || !retryTree) return refuse();
+    const exact: RuntimeWorkerIdentity = { runtime: deps.adapter.id,
+      id: pinnedRetry.terminalId, generation: pinnedRetry.terminalGeneration };
+    const observed = deps.adapter.findWorkerById(exact.id);
+    if (observed.status !== 'ok' || !observed.value
+      || !sameIdentity(observed.value.identity, exact) || observed.value.workspacePath !== retryTree.path) return refuse();
+    const selection = deps.adapter.observeComposerFamily?.(exact);
+    if (selection?.status !== 'known' || selection.family !== 'opencode'
+      || !selection.command?.startsWith(`OPK_PROJECT_ID=${quote(projectId)} `)
+      || !retryPinCurrent()) return refuse();
+    reusedCommand = selection.command;
+    reusedOpenCodeIds = recoverOpenCodeLaunchIds(reusedCommand);
+    if (!reusedOpenCodeIds) return refuse();
+  }
+
   if (profile.family === 'opencode') {
     if (!prepared.value.path) return continued(input, 'worktree_prepare', contextualRefusalDetails(profile, 'executor_effort_channel_unavailable'), resources, startedAtMs, timings, deps.now);
     if (!deps.finalizeProfile) {
@@ -2208,13 +2266,14 @@ async function runLaunch(
   }
   const projectPrefix = `OPK_PROJECT_ID=${quote(projectId)} `;
   profile = { ...profile, launchCommand: projectPrefix + profile.launchCommand };
-  if (input.existingTerminal) {
+  if (input.existingTerminal || (pinnedRetry && profile.family === 'opencode')) {
     const normalizedReusedCommand = profile.family === 'claude' && reusedCommand
       ? normalizedOrcaClaudeCommand(reusedCommand) : reusedCommand;
     const unprefixedSonnet = profile.family === 'claude' && profile.model === 'claude-sonnet-5-5'
       && profile.effort === 'high' && normalizedReusedCommand === canonicalClaudeCommand(profile);
     if (!reusedCommand || (profile.launchCommand !== normalizedReusedCommand && !unprefixedSonnet)) return continued(input, 'dispatch_admission_final', {
-      cause: 'existing_terminal_generation_changed', actor: 'orchestrator', evidence: {},
+      cause: input.existingTerminal ? 'existing_terminal_generation_changed' : 'launch_retry_placement_identity_or_executor_unproven',
+      actor: 'orchestrator', evidence: {},
       nextAction: { kind: 'remediate_terminal',
         note: 'the original native command does not reproduce the selected profile and current baseline; inspect read-only rather than replacing its process environment' },
     }, resources, startedAtMs, timings, deps.now);
@@ -2362,43 +2421,6 @@ async function runLaunch(
   }
 
   if (!claimCurrent()) return continued(input, 'dispatch_admission_final', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
-  const retryTree = ownedRetryOf && prepared.value.id && prepared.value.path
-    ? { id: prepared.value.id, path: prepared.value.path } : undefined;
-  const pinnedRetry = retryTree && earlyCurrent
-    ? admittedRetryPlacement(launchIntent, earlyCurrent, retryTree, claimCurrent) : undefined;
-  // Re-read the durable intent and predecessor, not just its process/nonce.
-  // An absent pin is first placement only if the adapter also proves there is
-  // no prior replacement owner; a malformed or conflicting pin never creates.
-  const retryPinCurrent = (): boolean => {
-    if (!ownedRetryOf) return true;
-    if (!retryTree || !claimFile || !launchIntent || !earlyCurrent || !claimCurrent()) return false;
-    const store = readWorkerAssignmentStore(claimFile);
-    const saved = store?.launchIntents?.[String(launchIntent.issueNumber)];
-    const current = observeSelectedIssueAssignment(claimFile, launchIntent.issueNumber, launchIntent.projectId, launchIntent.repository);
-    if (!saved || !current || 'status' in current
-      || current.assignmentId !== earlyCurrent.assignmentId || current.generation !== earlyCurrent.generation
-      || current.taskId !== taskId || current.bindingKey !== ownedRetryOf
-      || saved.taskId !== taskId || saved.runId !== launchIntent.runId
-      || (saved.runId && input.runId && saved.runId !== input.runId)
-      || saved.pendingMutation !== undefined || saved.request !== undefined
-      || saved.worktreePath !== retryTree.path || !claimCurrent()) return false;
-    if (Object.values(store?.launchIntents ?? {}).some(other =>
-      other.issueNumber !== saved.issueNumber && (other.taskId === taskId
-        || (other.worktreePath && resolve(other.worktreePath) === resolve(retryTree.path))
-        || (pinnedRetry && other.startPlacement?.terminalId === pinnedRetry.terminalId)))) return false;
-    const actual = admittedRetryPlacement(saved, current, retryTree, claimCurrent);
-    return pinnedRetry
-      ? actual?.terminalId === pinnedRetry.terminalId && actual.terminalGeneration === pinnedRetry.terminalGeneration
-      : saved.startPlacement === undefined && launchIntent.startPlacement === undefined;
-  };
-  const verifyRetryUnbound = async (): Promise<EdgeResult<true>> => {
-    if (!retryPinCurrent()) return intentRefusal('launch_retry_placement_unproven');
-    if (!pinnedRetry || !retryTree) return { status: 'ok', value: true };
-    if (!deps.observeRetryPlacementUnbound) return intentRefusal('launch_retry_placement_unbound_unobserved');
-    const unbound = await deps.observeRetryPlacementUnbound(retryTree.path, pinnedRetry.terminalId, taskId);
-    if (unbound.status !== 'ok') return unbound;
-    return retryPinCurrent() ? { status: 'ok', value: true } : intentRefusal('launch_retry_placement_changed');
-  };
   const pinAdmission = await verifyRetryUnbound();
   if (pinAdmission.status !== 'ok') return continued(input, 'dispatch_admission_final', pinAdmission, resources, startedAtMs, timings, deps.now);
   let creationTerminals: readonly CreationTerminal[] = [];
@@ -2550,7 +2572,7 @@ async function runLaunch(
     }, resources, startedAtMs, timings, deps.now);
   }
 
-  if (input.existingTerminal && terminal) {
+  if ((input.existingTerminal || (pinnedRetry && profile.family === 'opencode')) && terminal) {
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
     const lookupBudget = profile.family === 'claude' ? nativeBudget(2_000) : undefined;
     const current = deps.adapter.findWorkerById(terminal.identity.id,
@@ -2563,9 +2585,10 @@ async function runLaunch(
       || current.value.workspacePath !== terminal.workspacePath
       || commandObservation?.status !== 'known' || commandObservation.command !== profile.launchCommand) {
       return continued(input, 'dispatch_admission_final', {
-        cause: 'existing_terminal_generation_changed', actor: 'orchestrator', evidence: {},
+        cause: input.existingTerminal ? 'existing_terminal_generation_changed' : 'launch_retry_placement_identity_or_executor_unproven',
+        actor: 'orchestrator', evidence: {},
         nextAction: { kind: 'remediate_terminal',
-          note: 'do not launch the new Task onto a replaced or unresolvable terminal' },
+          note: 'do not launch onto a replaced, changed-command or unresolvable terminal' },
       }, resources, startedAtMs, timings, deps.now);
     }
   }
@@ -3071,6 +3094,13 @@ function contextualRefusal(profile: ExecutorProfile, cause: 'executor_effort_cha
 export interface OpenCodeLaunchIds {
   readonly stateId: string;
   readonly agentId: string;
+}
+
+function recoverOpenCodeLaunchIds(command: string): OpenCodeLaunchIds | undefined {
+  const stateIds = new Set([...command.matchAll(/(?:^| )XDG_STATE_HOME='[^']*\/opk-opencode-state-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'(?= |$)/gu)].map((match) => match[1]!));
+  const agentIds = new Set([...command.matchAll(/(?:^|["'])pack-opk-([0-9a-f]{32})(?=["']|$)/gu)].map((match) => match[1]!));
+  return stateIds.size === 1 && agentIds.size === 1
+    ? { stateId: [...stateIds][0]!, agentId: [...agentIds][0]! } : undefined;
 }
 
 export async function finalizeOpenCodeExecutorProfile(

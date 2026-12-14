@@ -10507,6 +10507,7 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
     ['exact', 'live-ready'], ['provider', 'live-ready'],
     ['exact', 'not-sent'], ['exact', 'not-sent-foreign-terminal'], ['exact', 'not-sent-stale-generation'],
     ['exact', 'not-sent-process'], ['exact', 'not-sent-stale-tuple'],
+    ['exact', 'not-sent-opencode'], ['exact', 'not-sent-opencode-baseline'],
     ['exact', 'not-sent-repaint'], ['exact', 'not-sent-stale-heartbeat'], ['exact', 'not-sent-null-heartbeat'],
     ['exact', 'not-sent-absent-placement'], ['exact', 'not-sent-missing-record'],
     ['exact', 'not-sent-foreign-owner'], ['exact', 'not-sent-missing-pane'],
@@ -10514,7 +10515,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
   ] as const)('%s / %s', async (route, scenario) => {
     const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac4-'));
     try {
-      const env = { ...profileEnv(), OPK_BASE_DIR: root, OPK_WAKE_SUPERVISOR_STATE_DIR: root };
+      const openCode = scenario === 'not-sent-opencode' || scenario === 'not-sent-opencode-baseline';
+      const env = { ...(openCode ? opencodeProfileEnv('manager') : profileEnv()), OPK_BASE_DIR: root, OPK_WAKE_SUPERVISOR_STATE_DIR: root };
       const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
       const file = resolveWorkerAssignmentStorePath(key.projectId, env);
       const taskId = 'task-1', predecessor = 'dispatch-old', successor = 'dispatch-new', id = 'repo::native-worktree';
@@ -10529,11 +10531,23 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       const retryProc = foregroundPaneProcFixture(path, nextWorker.identity.id);
       let creates = 0;
       let createdCommand = '';
+      let baselinePrompt = 'original baseline';
+      const contextualProbe: Parameters<typeof finalizeOpenCodeExecutorProfile>[2] = async (args, _timeout, probeEnv) => {
+        if (args[2] === 'config') return { ok: true, stdout: '{"default_agent":"build"}', stderr: '' };
+        if (args[2] === 'paths') return { ok: true, stdout: probeEnv?.XDG_STATE_HOME ?? '', stderr: '' };
+        const baseline = { name: 'build', mode: 'primary', prompt: baselinePrompt, permission: [] };
+        if (!probeEnv?.OPENCODE_CONFIG_CONTENT) return { ok: true, stdout: JSON.stringify(baseline), stderr: '' };
+        const overlay = JSON.parse(probeEnv.OPENCODE_CONFIG_CONTENT);
+        const agent = overlay.agent[args[3]!];
+        return { ok: true, stdout: JSON.stringify({ ...baseline, ...agent,
+          model: { providerID: 'opencode', modelID: agent.model ?? 'fixture-opencode-model' },
+        }), stderr: '' };
+      };
       let nativeTitle = 'opk-manager-' + taskId;
       let nativePresent = true;
       let lateRace = false;
       let heartbeat: 'fresh' | 'stale' | 'null' = 'fresh';
-      const successfulRetry = ['not-sent', 'not-sent-repaint', 'not-sent-stale-heartbeat', 'not-sent-null-heartbeat'].includes(scenario);
+      const successfulRetry = ['not-sent', 'not-sent-opencode', 'not-sent-repaint', 'not-sent-stale-heartbeat', 'not-sent-null-heartbeat'].includes(scenario);
       const delayed = scenario === 'not-sent-stale-heartbeat' || scenario === 'not-sent-null-heartbeat';
       const ownershipPath = join(root, 'launch-task-terminals', createHash('sha256').update(nativeTitle).digest('hex') + '.json');
       const nativeTerminal = () => ({ handle: nextWorker.identity.id,
@@ -10578,6 +10592,10 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       };
       const adapter: RuntimeAdapter = {
         ...runtimeAdapter({ worker: nextWorker, liveness: scenario === 'admission-failed' ? 'busy' : 'idle' }),
+        ...(openCode ? {
+          findWorkerById: (terminalId, options) => native.findWorkerById(terminalId, options),
+          observeComposerFamily: (terminalIdentity, options) => native.observeComposerFamily(terminalIdentity, options),
+        } : {}),
         resolveAssignmentWorker: (request, options) => notSent && request.bindingKey === predecessor
           ? native.resolveAssignmentWorker(request, options)
           : request.bindingKey === predecessor && !oldLive
@@ -10685,6 +10703,12 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       const launch = { ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id };
       const dependencies: LaunchDependencies = {
         ...deps({ adapter, onManagerCreate: () => { throw new Error('replacement Task'); } }),
+        ...(openCode ? {
+          resolveProfile: (workClass, selectedEnv, mode) => resolveLiveExecutorProfile(workClass, selectedEnv, mode,
+            async args => opencodeProbeResult(args)),
+          finalizeProfile: (profile, selectedPath, session, dataRoot, ids) => finalizeOpenCodeExecutorProfile(
+            profile, selectedPath, contextualProbe, () => true, session, dataRoot, ids),
+        } : {}),
         assignmentStoreFile: file,
         readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
         observeKeyedTasks: (run, title) => observeKeyedLaunchTasksWithOrca(run, title, execute),
@@ -10746,6 +10770,11 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         expect(intent.startPlacement).toMatchObject({ terminalId: nextWorker.identity.id,
           terminalGeneration: nextWorker.identity.generation, worktreeSelector: 'id:' + id,
           retryOf: predecessor, retryAssignmentId: old.assignment.assignmentId, retryAssignmentGeneration: old.assignment.generation });
+        const originalCommand = createdCommand;
+        if (openCode) {
+          expect(originalCommand).toMatch(/XDG_STATE_HOME='[^']*\/opk-opencode-state-[a-f0-9-]{36}'/u);
+          expect(openCodeControlFromCommand(originalCommand)?.agent).toMatch(/^pack-opk-[a-f0-9]{32}$/u);
+        }
         const ownershipBefore = readFileSync(ownershipPath, 'utf8');
         writeFileSync(file, JSON.stringify({ ...store, launchIntents: { '1479': {
           ...intent, owner: { ...intent.owner, pid: 2147483647 },
@@ -10761,11 +10790,13 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
           JSON.stringify({ ...JSON.parse(ownershipBefore), title: 'opk-manager-task-foreign' }));
         if (scenario === 'not-sent-missing-pane') nativePresent = false;
         if (scenario === 'not-sent-repaint' || delayed) nativeTitle = 'Cursor Agent';
+        if (scenario === 'not-sent-opencode-baseline') baselinePrompt = 'changed baseline';
         if (delayed) heartbeat = scenario === 'not-sent-stale-heartbeat' ? 'stale' : 'null';
         rerunning = true;
         native = makeNative(); // A new invocation cannot rely on adapter-instance ownership.
         const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
         expect(creates).toBe(1);
+        expect(createdCommand).toBe(originalCommand);
         if (successfulRetry) {
           // Predecessor preparation, early/final restore and the last
           // pre-start census all prove this same admitted pane.
@@ -10815,7 +10846,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
           expect(currentWorkerAssignment(file, 1479)).toEqual(committed);
           expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
         } else {
-          const cause = scenario === 'not-sent-process' ? 'worktree_restore_target_process_retained'
+          const cause = scenario === 'not-sent-opencode-baseline' ? 'launch_retry_placement_identity_or_executor_unproven'
+            : scenario === 'not-sent-process' ? 'worktree_restore_target_process_retained'
             : scenario === 'not-sent-race' ? 'launch_retry_placement_changed'
             : scenario === 'not-sent-pending' ? 'launch_retry_route_unproven'
             : scenario === 'not-sent-ambiguous' ? 'launch_start_replay_unavailable'
