@@ -1055,6 +1055,51 @@ function admittedRetryPlacement(
   return { terminalId: placement.terminalId, terminalGeneration: placement.terminalGeneration };
 }
 
+/** Prove a selected PID's pane ownership from its environment or kernel parent chain. */
+function admittedPaneOwnsProcess(row: unknown, terminalId: string, procRoot: string): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  const { pid, starttime } = row as { pid?: unknown; starttime?: unknown };
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+
+  const handle = 'ORCA_TERMINAL_HANDLE=' + terminalId;
+  const seen = new Set<number>();
+  const readIdentity = (current: number) => {
+    const stat = readFileSync(join(procRoot, String(current), 'stat'), 'utf8');
+    const end = stat.lastIndexOf(')');
+    if (!stat.startsWith(current + ' (') || end < 0) throw new Error('invalid process stat');
+    const fields = stat.slice(end + 2).split(' ');
+    const parent = Number(fields[1]);
+    const started = fields[19];
+    if (!Number.isSafeInteger(parent) || parent < 0 || !started || !/^\d+$/u.test(started)) {
+      throw new Error('invalid process identity');
+    }
+    return { parent, started };
+  };
+
+  let current = pid;
+  try {
+    while (current > 1 && !seen.has(current)) {
+      seen.add(current);
+      const identity = readIdentity(current);
+      if (current === pid && starttime !== undefined && starttime !== identity.started) return false;
+      let matches = false;
+      try {
+        matches = readFileSync(join(procRoot, String(current), 'environ'), 'utf8').split('\0').includes(handle);
+      } catch {
+        // A selected row with unreadable environment is never exempt, even via ancestry.
+        if (current === pid) return false;
+      }
+      const confirmed = readIdentity(current);
+      if (confirmed.started !== identity.started || confirmed.parent !== identity.parent) return false;
+      if (matches) return true;
+      current = identity.parent;
+    }
+  } catch {
+    // A vanished or malformed kernel identity is not proof of ownership.
+  }
+  return false;
+}
+
 /** Reobserve selected-worktree terminals and Linux /proc processes, ignoring other fleets. */
 export async function observeQuiescentRestoreCensus(
   adapter: RuntimeAdapter,
@@ -1062,6 +1107,7 @@ export async function observeQuiescentRestoreCensus(
   processCensus: (path: string) => readonly unknown[] = collectProcessEvidence,
   platform: string = process.platform,
   admittedPlacement?: AdmittedRetryPlacement,
+  procRoot = '/proc',
 ): Promise<EdgeResult<true>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): EdgeResult<true> => ({
     status: 'continue', cause, actor: 'operator', evidence,
@@ -1099,7 +1145,10 @@ export async function observeQuiescentRestoreCensus(
   catch (error) { return refusal('worktree_restore_process_census_unavailable',
     { diagnostic: error instanceof Error ? error.message : String(error) }); }
   if (!Array.isArray(processes)) return refusal('worktree_restore_process_census_unavailable');
-  if (processes.length !== 0) return refusal('worktree_restore_target_process_retained', { processCount: processes.length });
+  const foreign = admittedSeen && admittedPlacement
+    ? processes.filter((row) => !admittedPaneOwnsProcess(row, admittedPlacement.terminalId, procRoot))
+    : processes;
+  if (foreign.length !== 0) return refusal('worktree_restore_target_process_retained', { processCount: foreign.length });
   return { status: 'ok', value: true };
 }
 

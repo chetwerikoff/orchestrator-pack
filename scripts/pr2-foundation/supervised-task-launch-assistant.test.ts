@@ -1,5 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -147,7 +149,7 @@ describe('Issue #2754 AC5 serialized worktree restoration', () => {
       expect(await observeQuiescentRestoreCensus(native([atTarget, { ...atTarget, identity: { ...atTarget.identity, id: 'term-other' } }]),
         root, () => [], 'linux', placement))
         .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
-      expect(await observeQuiescentRestoreCensus(native([atTarget]), root, () => [{ pid: 15 }], 'linux', placement))
+      expect(await observeQuiescentRestoreCensus(native([atTarget]), root, () => [{ pid: 15 }], 'linux', placement, join(root, 'missing-proc')))
         .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained' });
       const process = await observeQuiescentRestoreCensus(native([]), root,
         () => [{ pid: 15, ppid: 1, starttime: '1', cwd: root }], 'linux');
@@ -160,6 +162,66 @@ describe('Issue #2754 AC5 serialized worktree restoration', () => {
       const platform = await observeQuiescentRestoreCensus(native([]), root, () => [], 'win32');
       expect(platform).toMatchObject({ status: 'continue', cause: 'worktree_restore_census_unsupported' });
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('Issue #2982 proves process ownership by exact environment or kernel ancestry, failing closed on unknown rows', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2982-proc-evidence-'));
+    const procRoot = join(root, 'proc');
+    const atTarget: RuntimeWorker = { ...worker, workspacePath: root };
+    const placement = { terminalId: atTarget.identity.id, terminalGeneration: atTarget.identity.generation };
+    const adapter: RuntimeAdapter = { ...runtimeAdapter(), listWorkersAsync: async () => ({ status: 'ok', value: [atTarget] }) };
+    const fakeProcess = (pid: number, ppid: number, environ?: string) => {
+      const dir = join(procRoot, String(pid));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'stat'), pid + ' (fixture) ' + ['S', String(ppid), ...Array(17).fill('0'), '123'].join(' '));
+      if (environ !== undefined) writeFileSync(join(dir, 'environ'), environ);
+    };
+    const observe = (rows: readonly unknown[]) =>
+      observeQuiescentRestoreCensus(adapter, root, () => rows, 'linux', placement, procRoot);
+    try {
+      fakeProcess(101, 1, 'ORCA_TERMINAL_HANDLE=' + placement.terminalId + '\0');
+      fakeProcess(102, 101, 'OTHER=fixture\0');
+      fakeProcess(103, 1, 'ORCA_TERMINAL_HANDLE=' + placement.terminalId + '-foreign\0');
+      fakeProcess(104, 101); // Unreadable selected environ, despite a proven parent.
+      expect(await observe([{ pid: 101, starttime: '123' }, { pid: 102, ppid: 1 }]))
+        .toEqual({ status: 'ok', value: true });
+      expect(await observe([{ pid: 102 }])).toEqual({ status: 'ok', value: true });
+      expect(await observe([{ pid: 101 }, { pid: 103 }, { pid: 104 }, { pid: '101' }, null, { pid: 101, starttime: 'stale' }]))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained', evidence: { processCount: 5 } });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform !== 'linux')('Issue #2982 accepts only the admitted pane in the real Linux process census', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2982-real-census-'));
+    const terminalId = 'term-admitted-pane-' + randomUUID();
+    const terminalGeneration = 'gen-admitted-pane';
+    const placement = { terminalId, terminalGeneration };
+    const atTarget: RuntimeWorker = { ...worker, workspacePath: root,
+      identity: { ...worker.identity, id: terminalId, generation: terminalGeneration } };
+    const adapter: RuntimeAdapter = { ...runtimeAdapter(), listWorkersAsync: async () => ({ status: 'ok', value: [atTarget] }) };
+    const children: { child: ChildProcess; closed: Promise<void> }[] = [];
+    const start = async (handle: string) => {
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        cwd: root, env: { ...process.env, ORCA_TERMINAL_HANDLE: handle }, stdio: 'ignore',
+      });
+      const closed = new Promise<void>((done) => child.once('close', () => done()));
+      children.push({ child, closed });
+      await once(child, 'spawn');
+    };
+    try {
+      await start(terminalId);
+      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux', placement))
+        .toEqual({ status: 'ok', value: true });
+      await start('term-foreign-pane');
+      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux', placement))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained', evidence: { processCount: 1 } });
+      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux'))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+    } finally {
+      for (const { child } of children) if (child.pid !== undefined) child.kill('SIGKILL');
+      await Promise.all(children.map(({ closed }) => closed));
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it.each(['same-task', 'new-task', 'failed-same-task'] as const)('Issue #2810 restoration admission before effects: %s', async (mode) => {
@@ -10503,7 +10565,7 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         });
         if (rerunning && scenario === 'not-sent-stale-tuple') expect(admittedPlacement).toBeUndefined();
         return observeQuiescentRestoreCensus(listed, selected,
-          () => rerunning && scenario === 'not-sent-process' ? [{ pid: 15 }] : [], 'linux', admittedPlacement);
+          () => rerunning && scenario === 'not-sent-process' ? [{ pid: 15 }] : [], 'linux', admittedPlacement, join(selected, 'missing-proc'));
       };
       const launch = { ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id };
       const dependencies: LaunchDependencies = {
