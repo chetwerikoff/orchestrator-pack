@@ -903,6 +903,7 @@ use the existing claim and incumbent observation/recovery; do not resend uncerta
 sources. Exact-head results may be reused, and proven equivalent pure-base merges
 may carry a clean result. After the delta budget is spent, a later non-equivalent
 head requires the existing order-C architect check, not another automatic batch.
+Exception: in the active T3 GPT round-2 CHANGES_REQUESTED cycle, exactly one prior reviewer-invoked, persisted and delivered findings delta H2 permits the existing fixer to commit any green strict descendant H3 (no fixer-authorship/provenance gate), then one additional non-consuming H2..H3 verification with the original slots. Fixer submission is not clean; a clean verification settles, findings exhaust the cycle budget and lead to order C at the next non-equivalent head. Proven uninvoked failures do not spend this budget; no logical round 3.
 A verified **behavior-criteria amendment** requires current-head non-success status
 write/read-back, then an ordinary digest-bound continuation cycle, without rewriting
 the historical snapshot or terminal. The criteria section is one nonempty `## Acceptance criteria` or
