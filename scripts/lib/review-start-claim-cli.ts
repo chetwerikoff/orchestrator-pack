@@ -1149,7 +1149,13 @@ export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[]
     if (settled.ok === true) return settled;
     if (settled.reason === 'lost_ownership' || settled.reason === 'no_active_claim') return settled;
   }
-  if (!asString(required.claim.boundRunId)
+  const boundRunId = asString(required.claim.boundRunId);
+  const boundGptRun = Boolean(boundRunId && reviewRuns.some(value => {
+    const run = asRecord(value);
+    return asString(run.id ?? run.runId) === boundRunId
+      && asRecord(run.reviewRound).reviewer === 'gpt';
+  }));
+  if (!settlement && !boundGptRun
       && !visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {
     return completeReviewStartClaim(input, 'released_for_retry', reviewRuns, { failure });
   }
