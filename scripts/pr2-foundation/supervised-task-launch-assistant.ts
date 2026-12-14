@@ -48,7 +48,7 @@ import {
   type SemanticExecutorProfile,
 } from '../executor-profile-policy.ts';
 import { installManagerPushGuard, restoreManagerPushGuardForClaude } from './manager-push-guard.ts';
-import { runSupervisedWorkerStart, readTerminalGoneDispatch, type SupervisedWorkerStartResult, type WorkerStartMode } from './supervised-worker-start.ts';
+import { runSupervisedWorkerStart, readTerminalGoneDispatch, ownedPredecessorRoute, type SupervisedWorkerStartResult, type WorkerStartMode } from './supervised-worker-start.ts';
 import { observeCurrentWorkerAssignmentLifecycle, type TerminalGoneAssignmentEvidence, type RuntimeAssignmentLifecycleObservation } from '../lib/worker-assignment-runtime.ts';
 import { collectProcessEvidence } from '../worktree-lifecycle/operations.ts';
 import { parseGitWorktreePorcelain } from '../worktree-lifecycle/core.ts';
@@ -392,7 +392,7 @@ export interface LaunchDependencies {
   readonly observeRestoreQuiescence?: (path: string) => Promise<EdgeResult<true>>;
   /** Native exact-Dispatch/worker-absent witness, not an assignment/store guess. */
   readonly proveTerminalGone?: (assignment: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
-  readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean) => Promise<EdgeResult<RestoreWorktreeIdentity>>;
+  readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean) => Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>>;
   readonly prepareWorktree: (input: WorktreePreparationRequest) => Promise<EdgeResult<PreparedWorktree>>;
   readonly captureLaunchShells?: (worktree: PreparedWorktree) => Promise<readonly CreationTerminal[]>;
   readonly cleanupLaunchShells?: (worktree: PreparedWorktree, unitTerminalId: string) => Promise<void>;
@@ -1591,12 +1591,15 @@ async function runLaunch(
   // committed. Only the current Task/Dispatch and complete native workspace
   // census, under this owned claim, can authorize a first publication.
   const retryPlacement = launchIntent?.startPlacement;
-  const recoverRetry = Boolean(earlyCurrent && retryPlacement?.retryOf && launchIntent?.pendingMutation === 'worker-start'
-    && earlyCurrent.bindingKey === retryPlacement.retryOf && earlyCurrent.assignmentId === retryPlacement.retryAssignmentId
-    && earlyCurrent.generation === retryPlacement.retryAssignmentGeneration && earlyCurrent.taskId === taskId
+  const retryDispatch = retryPlacement?.retryOf ?? launchIntent?.providerRetry?.dispatchId;
+  const retryAssignmentId = retryPlacement?.retryAssignmentId ?? launchIntent?.providerRetry?.assignmentId;
+  const retryGeneration = retryPlacement?.retryAssignmentGeneration ?? launchIntent?.providerRetry?.generation;
+  const recoverRetry = Boolean(earlyCurrent && retryDispatch && launchIntent?.pendingMutation === 'worker-start'
+    && earlyCurrent.bindingKey === retryDispatch && earlyCurrent.assignmentId === retryAssignmentId
+    && earlyCurrent.generation === retryGeneration && earlyCurrent.taskId === taskId
     && earlyCurrent.projectId === identity?.projectId && earlyCurrent.repository === identity?.repository
     && earlyCurrent.role === identity?.role && earlyCurrent.kind === 'local' && earlyCurrent.provider === deps.adapter.id
-    && early.value.kind === 'present' && early.value.dispatchId !== retryPlacement.retryOf);
+    && early.value.kind === 'present' && early.value.dispatchId !== retryDispatch);
   if (launchIntent && claimFile && identity && (!earlyCurrent || recoverRetry) && early.value.kind === 'present'
     && early.value.dispatchId && deps.observeRecoveredLaunch
     && (launchIntent.pendingMutation === 'worker-start' || recoveredIntent
@@ -1642,7 +1645,7 @@ async function runLaunch(
     && earlyCurrent.role === identity.role && earlyCurrent.taskId === taskId
     && earlyCurrent.bindingKey === early.value.dispatchId && earlyCurrent.kind === 'local'
     && earlyCurrent.provider === deps.adapter.id && !input.existingTerminal) {
-    if (!deps.prepareOwnedExactRetry || profile.route !== 'exact_terminal_worktree' || launchIntent.pendingMutation === 'worker-start') {
+    if (!deps.prepareOwnedExactRetry || launchIntent.pendingMutation === 'worker-start') {
       return continued(input, 'dispatch_admission_early', intentRefusal('launch_retry_route_unproven'), resources, startedAtMs, timings, deps.now);
     }
     const stillCurrent = () => {
@@ -1656,6 +1659,50 @@ async function runLaunch(
     const saved = await rememberIntent({ worktreePath: retry.value.path });
     if (saved.status !== 'ok' || !stillCurrent()) return continued(input, 'dispatch_admission_early',
       saved.status !== 'ok' ? saved : intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+    if (retry.value.route === 'provider_new_top_level') {
+      const prior = { dispatchId: earlyCurrent.bindingKey, assignmentId: earlyCurrent.assignmentId,
+        generation: earlyCurrent.generation, worktreeId: retry.value.id };
+      const pending = await rememberIntent({ pendingMutation: 'worker-start', providerRetry: prior });
+      if (pending.status !== 'ok' || !launchIntent || !stillCurrent()) return continued(input, 'supervised_start',
+        pending.status !== 'ok' ? pending : intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+      const result = await deps.runSupervisedStart({ repository: identity.repository, projectId: identity.projectId,
+        issueNumber: identity.issueNumber, role: identity.role, mode: 'provider_new_top_level',
+        launchIntent, retryPredecessor: { dispatchId: prior.dispatchId, worktreeId: prior.worktreeId },
+        env: input.env ? { ...input.env } : undefined, cwd: input.cwd, adapter: deps.adapter,
+        orcaArgs: ['--task', taskId, '--retry-of', prior.dispatchId] });
+      if (!result.ok) {
+        if (result.recovery?.requestId && claimCurrent()) {
+          const recorded = await rememberIntent({ request: { mutation: 'worker-start', id: result.recovery.requestId } });
+          if (recorded.status !== 'ok') return continued(input, 'supervised_start', recorded, resources, startedAtMs, timings, deps.now);
+        }
+        return continued(input, 'supervised_start', { ...intentRefusal(result.reason),
+          evidence: { taskId, dispatchId: prior.dispatchId, errorCode: result.errorCode, errorMessage: result.errorMessage },
+          nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the exact native provider retry of this Task and workspace; no replacement Task, worktree or terminal is authorized.' } },
+          resources, startedAtMs, timings, deps.now);
+      }
+      const dispatchId = text(result.receipt?.dispatchId);
+      const bound = result.assignment;
+      if (!bound || !dispatchId || dispatchId === prior.dispatchId || bound.taskId !== taskId || bound.bindingKey !== dispatchId
+        || bound.issueNumber !== identity.issueNumber || bound.projectId !== identity.projectId
+        || bound.repository !== identity.repository || bound.role !== identity.role || !deps.observeRecoveredLaunch) {
+        return continued(input, 'supervised_start', intentRefusal('launch_retry_binding_unverified'), resources, startedAtMs, timings, deps.now);
+      }
+      const observed = await deps.observeRecoveredLaunch(launchIntent, dispatchId, input.runId, `id:${retry.value.id}`);
+      const current = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: bound, adapter: deps.adapter });
+      if (observed.status !== 'ok' || observed.value.worktree.id !== retry.value.id
+        || observed.value.worktree.path !== retry.value.path || current.status !== 'active'
+        || !sameIdentity(current.worker.identity, observed.value.worker.identity) || current.worker.workspacePath !== retry.value.path) {
+        return continued(input, 'supervised_start', intentRefusal('launch_retry_binding_unverified'), resources, startedAtMs, timings, deps.now);
+      }
+      const finishedAtMs = deps.now();
+      return { schema: LAUNCH_ASSISTANT_SCHEMA, outcome: 'ready', workClass: input.workClass,
+        resources: { ...resources, taskId, dispatchId, worktreeId: retry.value.id, worktreePath: retry.value.path,
+          worktreeSelector: `id:${retry.value.id}`, terminal: current.worker.identity },
+        supervisedStart: { ok: true, reason: 'ready_and_assignment_bound', assignmentBound: true },
+        startedAtMs, finishedAtMs, elapsedMs: Math.max(0, finishedAtMs - startedAtMs), timings };
+    }
+    if (profile.route !== 'exact_terminal_worktree') return continued(input, 'dispatch_admission_early',
+      intentRefusal('launch_retry_route_unproven'), resources, startedAtMs, timings, deps.now);
     input = { ...input, worktreeSelector: `id:${retry.value.id}`, worktreeName: undefined };
     ownedRetryOf = earlyCurrent.bindingKey;
     early = await deps.observeDispatch(taskId);
@@ -4313,7 +4360,7 @@ export async function observeRecoveredLaunchWithOrca(
   const path = text(terminal?.worktreePath);
   const handle = text(terminal?.handle);
   const generation = text(terminal?.incarnationId);
-  if (!dispatch || dispatch.id !== dispatchId || dispatch.taskId !== intent.taskId
+  if (!dispatch || dispatch.id !== dispatchId || (dispatch.taskId ?? dispatch.task_id) !== intent.taskId
     || (runId && (dispatch.runId ?? dispatch.run_id) !== runId)
     || dispatch.status !== candidates[0]!.dispatchStatus
     || current.dispatch.status !== dispatch.status
@@ -4327,7 +4374,7 @@ export async function observeRecoveredLaunchWithOrca(
   const selected = await read(['worktree', 'show', '--worktree', selector ?? `path:${path}`, '--json']);
   const tree = selected && record(selected.worktree) ? selected.worktree : null;
   const id = text(tree?.id);
-  if (!id || text(tree?.path) !== path) return refuse('launch_worktree_identity_unproven', { worktreePath: path });
+  if (!id || text(tree?.path) !== path || (intent.providerRetry && id !== intent.providerRetry.worktreeId)) return refuse('launch_worktree_identity_unproven', { worktreePath: path });
   const ownership = await observeManagerWorktreeIdentity({ repository: intent.repository, issueNumber: intent.issueNumber,
     taskId: intent.taskId!, worktreeSelector: `id:${id}` }, id, path, execute, false);
   if (ownership.status !== 'ok') return ownership;
@@ -4337,7 +4384,7 @@ export async function observeRecoveredLaunchWithOrca(
     if (row.dispatchId === dispatchId) continue;
     const other = await read(['orchestration', 'worker-show', '--dispatch', text(row.dispatchId), '--full', '--json']);
     if (!record(other?.dispatch) || other.dispatch.id !== row.dispatchId
-      || other.dispatch.taskId !== row.taskId || !record(other.terminal)
+      || (other.dispatch.taskId ?? other.dispatch.task_id) !== row.taskId || !record(other.terminal)
       || !isAbsolute(text(other.terminal.worktreePath))) return refuse('launch_worker_census_unavailable');
     if (resolve(text(other.terminal.worktreePath)) === resolve(path)) {
       return refuse('launch_worktree_owned', { worktreePath: path, conflictingTaskId: row.taskId, conflictingDispatchId: row.dispatchId });
@@ -4354,13 +4401,12 @@ export async function observeRecoveredLaunchWithOrca(
   return { status: 'ok', value: { worker: lifecycle.value.worker, worktree: { id, path } } };
 }
 
-/** Recover only a producer-proven exact-terminal predecessor, never infer
- * a provider route from the selected new profile or absent native metadata. */
+/** Recover the producer-proven predecessor route, never infer it from the selected new profile. */
 export async function prepareOwnedExactRetryWithOrca(
   assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined,
   selector: string | undefined, stillCurrent: () => boolean,
   quiescence: (path: string) => Promise<EdgeResult<true>>, execute: ChildExecutor,
-): Promise<EdgeResult<RestoreWorktreeIdentity>> {
+): Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): Extract<EdgeResult<never>, { status: 'continue' }> => ({
     status: 'continue', cause, actor: 'provider', evidence: { taskId: assignment.taskId, dispatchId: assignment.bindingKey, ...evidence },
     nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the exact same Task, predecessor and observed workspace; never allocate a replacement Task or worktree.' },
@@ -4388,8 +4434,8 @@ export async function prepareOwnedExactRetryWithOrca(
     || (observedDispatch.taskId !== undefined && observedDispatch.taskId !== assignment.taskId)
     || text(observedDispatch.status).toLowerCase() !== state || !selectedRun || (nativeRun && nativeRun !== selectedRun)
     || ['done', 'completed', 'succeeded'].includes(state)) return refusal('launch_retry_predecessor_unproven');
-  if (resource?.kind !== 'external_terminal' || resource.originDispatchId !== assignment.bindingKey
-    || resource.ownerDispatchId !== assignment.bindingKey || !text(resource.worktreeId)
+  const route = ownedPredecessorRoute(worker, resource, assignment.bindingKey);
+  if (!route || !resource || !text(resource.worktreeId)
     || (worker?.worktree_id !== undefined && worker.worktree_id !== resource.worktreeId)
     || (worker?.agent_terminal_handle !== undefined && worker.agent_terminal_handle !== resource.terminalHandle)) {
     return refusal('launch_retry_route_unproven');
@@ -4431,10 +4477,21 @@ export async function prepareOwnedExactRetryWithOrca(
     const stopEnvelope = envelope(stopped);
     if (!stopped.ok || stopEnvelope?.ok !== true) return refusal('launch_retry_stop_refused', { nativeError: stopEnvelope?.error });
   }
-  const gone = await readTerminalGoneDispatch(assignment, args => execute(['orca', ...args]));
-  if (!gone?.workerAbsent || gone.worktreeId !== id || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) return refusal('launch_retry_predecessor_not_gone');
+  // A missing worker on a nonterminal Dispatch is not a zero census. Prove
+  // quiescence before abandoning the exact remaining Dispatch, then read back.
+  if (!live && !absent && !(observation?.exactWorker === true && observation.status === 'exited' && terminal?.orphaned === true)) {
+    return refusal('launch_retry_predecessor_not_gone');
+  }
   const quiet = await quiescence(path);
   if (quiet.status !== 'ok') return quiet;
+  if (!stillCurrent()) return refusal('assignment_stale');
+  if (!terminalDispatch && !live) {
+    const abandoned = await execute(['orca', 'orchestration', 'worker-abandon', '--dispatch', assignment.bindingKey, '--json']);
+    const abandonEnvelope = envelope(abandoned);
+    if (!abandoned.ok || abandonEnvelope?.ok !== true) return refusal('launch_retry_abandon_refused', { nativeError: abandonEnvelope?.error });
+  }
+  const gone = await readTerminalGoneDispatch(assignment, args => execute(['orca', ...args]));
+  if (!gone?.workerAbsent || gone.worktreeId !== id || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) return refusal('launch_retry_predecessor_not_gone');
   if (!stillCurrent()) return refusal('assignment_stale');
   if (status !== 'failed') {
     const cancelled = await execute(['orca', 'orchestration', 'task-update', '--id', assignment.taskId, '--status', 'failed', '--result', 'cancelled', '--json']);
@@ -4442,7 +4499,7 @@ export async function prepareOwnedExactRetryWithOrca(
     if (!cancelled.ok || cancelEnvelope?.ok !== true) return refusal('launch_retry_cancel_refused', { nativeError: cancelEnvelope?.error });
   }
   if (await taskState() !== 'failed' || !stillCurrent()) return refusal('launch_retry_cancel_unverified');
-  return { status: 'ok', value: { id, path } };
+  return { status: 'ok', value: { id, path, route } };
 }
 
 /** Native request replay is legal only with the exact original mutation inputs. */
@@ -4453,10 +4510,11 @@ export async function replayOwnedStartWithOrca(intent: WorkerLaunchIntent, execu
     status: 'continue', cause, actor: 'provider', evidence,
     nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the same native start request and Task; no replacement launch is authorized.' },
   });
-  if (!intent.taskId || !placement || request?.mutation !== 'worker-start') return refuse('launch_start_replay_unavailable');
+  if (!intent.taskId || (!placement && !intent.providerRetry) || request?.mutation !== 'worker-start') return refuse('launch_start_replay_unavailable');
   const response = await execute(['orca', 'orchestration', 'worker-start', '--task', intent.taskId,
-    ...(placement.retryOf ? ['--retry-of', placement.retryOf, '--terminal', placement.terminalId]
-      : ['--terminal', placement.terminalId, '--worktree', placement.worktreeSelector]), '--retry-request', request.id, '--full', '--json'], 120_000);
+    ...(intent.providerRetry ? ['--retry-of', intent.providerRetry.dispatchId]
+      : placement!.retryOf ? ['--retry-of', placement!.retryOf, '--terminal', placement!.terminalId]
+      : ['--terminal', placement!.terminalId, '--worktree', placement!.worktreeSelector]), '--retry-request', request.id, '--full', '--json'], 120_000);
   const value = envelope(response);
   const receipt = resultRecord(value);
   if (!response.ok || receipt?.state !== 'ready' || receipt.taskId !== intent.taskId || !text(receipt.dispatchId)) {

@@ -10232,8 +10232,9 @@ describe('Class A AC4 same Task restart and rebind — exact-terminal predecesso
           const dispatch = { id: dispatchId, taskId, runId: 'run-1', status: 'failed' };
           if (args[2] === 'dispatch-show') return ok({ dispatch });
           if (args[2] === 'worker-show') return ok({ dispatch,
-            worker: { worktree_id: id, agent_terminal_handle: 'term-old' },
-            terminalResource: { kind: mode === 'unknown-route' ? undefined : 'external_terminal',
+            worker: { worktree_id: id, agent_terminal_handle: 'term-old',
+              startOptions: mode === 'unknown-route' ? {} : { terminal: 'term-old', agent: null } },
+            terminalResource: { ownershipState: 'external', retainedReason: 'external_terminal',
               originDispatchId: dispatchId, ownerDispatchId: dispatchId, worktreeId: id, terminalHandle: 'term-old' },
             observation: { exactWorker: live, status: live ? 'live' : 'missing' },
             terminal: live ? { handle: 'term-old', incarnationId: 'old-generation', worktreePath: path } : null });

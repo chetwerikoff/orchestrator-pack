@@ -45,6 +45,23 @@ export interface SupervisedWorkerStartReceipt {
 
 export type WorkerStartMode = 'exact_terminal_worktree' | 'provider_new_top_level';
 
+/** worker-show --full exposes persisted worker.startOptions (terminal, agent) and
+ * terminalResource ownership. Producer: stablyai/orca@f5fd7303ab00bcfeff72c92f2bc33ba9364cd622,
+ * orchestration-workers.ts / orchestration-worker-observation.ts. A released
+ * resource alone does not distinguish routes; use the original start options. */
+export function ownedPredecessorRoute(worker: unknown, resource: unknown, dispatchId: string): WorkerStartMode | null {
+  if (!isRecord(worker) || !isRecord(worker.startOptions) || !isRecord(resource)
+    || resource.originDispatchId !== dispatchId || resource.ownerDispatchId !== dispatchId
+    || resource.retainedReason === 'legacy_ambiguous') return null;
+  const options = worker.startOptions;
+  if (nonEmpty(options.terminal) && ['external', 'released'].includes(nonEmpty(resource.ownershipState))) {
+    return 'exact_terminal_worktree';
+  }
+  if (options.terminal === null && nonEmpty(options.agent)
+    && ['owned', 'released'].includes(nonEmpty(resource.ownershipState))) return 'provider_new_top_level';
+  return null;
+}
+
 interface OrcaWorkerStartEnvelope {
   readonly ok?: boolean;
   readonly result?: unknown;
@@ -540,6 +557,44 @@ function validateReceiptPlacement(
   return null;
 }
 
+/** Provider retry must reuse the same actual native workspace, not fresh top-level setup. */
+async function validateProviderRetryReceipt(
+  receipt: SupervisedWorkerStartReceipt, worktreeId: string, path: string,
+  inspect: (args: readonly string[]) => Promise<ChildResult>,
+): Promise<string | null> {
+  if (!isAbsolute(path) || !Array.isArray(receipt.effects)) return 'supervised_start_retry_placement_unverified';
+  const effects = receipt.effects.filter(isRecord);
+  const trees = effects.filter(effect => effect.kind === 'worktree');
+  const terminals = effects.filter(effect => effect.kind === 'terminal' && effect.role === 'agent');
+  const inputs = effects.filter(effect => effect.kind === 'dispatch_input' && effect.role === 'agent');
+  const handle = nonEmpty(terminals[0]?.id);
+  if (trees.length !== 1 || trees[0]?.action !== 'reused' || trees[0]?.id !== worktreeId
+    || terminals.length !== 1 || !handle || !['created', 'created_agent_terminal', 'reused_agent_terminal'].includes(nonEmpty(terminals[0]?.action))
+    || inputs.length !== 1 || inputs[0]?.id !== handle || inputs[0]?.state !== 'accepted') {
+    return 'supervised_start_retry_placement_unverified';
+  }
+  const tree = parsePlacementEnvelope(await inspect(['worktree', 'show', '--worktree', `id:${worktreeId}`, '--json']));
+  const observedTree = isRecord(tree?.worktree) ? tree.worktree : null;
+  if (observedTree?.id !== worktreeId || !isAbsolute(nonEmpty(observedTree.path))
+    || resolve(nonEmpty(observedTree.path)) !== resolve(path)) return 'supervised_start_retry_placement_unverified';
+  const selected = parsePlacementEnvelope(await inspect(['orchestration', 'dispatch-show', '--task', receipt.taskId!, '--full', '--json']));
+  const dispatch = isRecord(selected?.dispatch) ? selected.dispatch : null;
+  const shown = parsePlacementEnvelope(await inspect(['orchestration', 'worker-show', '--dispatch', receipt.dispatchId!, '--full', '--json']));
+  const observed = isRecord(shown?.observation) ? shown.observation : null;
+  const terminal = isRecord(shown?.terminal) ? shown.terminal : null;
+  const worker = isRecord(shown?.worker) ? shown.worker : null;
+  const shownDispatch = isRecord(shown?.dispatch) ? shown.dispatch : null;
+  if (dispatch?.id !== receipt.dispatchId || (dispatch.taskId ?? dispatch.task_id) !== receipt.taskId
+    || shownDispatch?.id !== receipt.dispatchId || (shownDispatch.taskId ?? shownDispatch.task_id) !== receipt.taskId
+    || observed?.exactWorker !== true || !['live', 'running'].includes(nonEmpty(observed.status))
+    || terminal?.handle !== handle || !nonEmpty(terminal.incarnationId) || terminal.worktreePath !== path
+    || worker?.worktree_id !== worktreeId || worker.agent_terminal_handle !== handle
+    || ownedPredecessorRoute(worker, shown?.terminalResource, receipt.dispatchId!) !== 'provider_new_top_level') {
+    return 'supervised_start_retry_binding_unverified';
+  }
+  return null;
+}
+
 export async function runSupervisedWorkerStart(input: {
   readonly mode?: WorkerStartMode;
   readonly issueNumber?: number;
@@ -583,16 +638,17 @@ export async function runSupervisedWorkerStart(input: {
   const terminal = exactOption(args, '--terminal');
   const worktree = exactOption(args, '--worktree');
   const retry = input.retryPredecessor;
-  if (retry && (!input.launchIntent || mode !== 'exact_terminal_worktree' || !terminal || worktree
+  const providerRetry = Boolean(retry && mode === 'provider_new_top_level');
+  if (retry && (!input.launchIntent || worktree || (providerRetry ? Boolean(terminal) : !terminal)
     || delegatedIntegration || exactOption(args, '--retry-of') !== retry.dispatchId || !retry.worktreeId
-    || args.some(arg => ['--agent', '--model', '--effort'].includes(arg)))) {
+    || args.some(arg => ['--agent', '--model', '--effort', '--name', '--repo', '--setup', '--base-branch'].includes(arg)))) {
     return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
   }
   if (!retry && args.includes('--retry-of')) return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
   if (mode === 'exact_terminal_worktree' && (!terminal || (!worktree && !retry))) {
     return { ok: false, reason: 'supervised_start_exact_terminal_worktree_required' };
   }
-  if (mode === 'provider_new_top_level'
+  if (mode === 'provider_new_top_level' && !providerRetry
     && (terminal || worktree !== 'new-top-level'
       || !providerOption(args, '--repo')?.startsWith('id:')
       || !providerOption(args, '--name')
@@ -606,7 +662,7 @@ export async function runSupervisedWorkerStart(input: {
   // running. There is no authoritative pre-input clean status on that route.
   // Split worktree setup, native setup completion, Git clean read, then use
   // exact_terminal_worktree instead; refuse before worker-start effects here.
-  if (mode === 'provider_new_top_level') {
+  if (mode === 'provider_new_top_level' && !providerRetry) {
     return { ok: false, reason: 'supervised_start_provider_clean_witness_unavailable' };
   }
 
@@ -674,12 +730,20 @@ export async function runSupervisedWorkerStart(input: {
   });
 
   if (retry) {
-    if (!expectedCurrent || input.launchIntent?.startPlacement?.retryOf !== retry.dispatchId
-      || input.launchIntent.startPlacement.retryAssignmentId !== expectedCurrent.assignmentId
-      || input.launchIntent.startPlacement.retryAssignmentGeneration !== expectedCurrent.generation
+    const prior = input.launchIntent?.providerRetry;
+    const placement = input.launchIntent?.startPlacement;
+    if (!expectedCurrent || (providerRetry
+      ? prior?.dispatchId !== retry.dispatchId || prior.assignmentId !== expectedCurrent.assignmentId
+        || prior.generation !== expectedCurrent.generation || prior.worktreeId !== retry.worktreeId
+      : placement?.retryOf !== retry.dispatchId || placement.retryAssignmentId !== expectedCurrent.assignmentId
+        || placement.retryAssignmentGeneration !== expectedCurrent.generation)
       || expectedCurrent.taskId !== requestedTaskId || expectedCurrent.bindingKey !== retry.dispatchId
       || expectedCurrent.projectId !== input.projectId || expectedCurrent.role !== role || expectedCurrent.kind !== 'local') {
       return { ok: false, reason: 'assignment_stale' };
+    }
+    const shown = parsePlacementEnvelope(await inspect(['orchestration', 'worker-show', '--dispatch', retry.dispatchId, '--full', '--json']));
+    if (ownedPredecessorRoute(shown?.worker, shown?.terminalResource, retry.dispatchId) !== mode) {
+      return { ok: false, reason: 'supervised_start_retry_route_unproven' };
     }
     const gone = await readTerminalGoneDispatch(expectedCurrent, inspect);
     if (!gone?.workerAbsent || gone.worktreeId !== retry.worktreeId || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) {
@@ -715,7 +779,7 @@ export async function runSupervisedWorkerStart(input: {
       file,
       expected: expectedCurrent,
       adapter: selectedAdapter,
-      ...(mode === 'exact_terminal_worktree'
+      ...(mode === 'exact_terminal_worktree' || providerRetry
         ? { proveTerminalGone: (expected: WorkerAssignmentRecord) => readTerminalGoneDispatch(expected, inspect) }
         : {}),
       ...(admittedTerminalId
@@ -845,7 +909,8 @@ export async function runSupervisedWorkerStart(input: {
   }
   const placementReason = mode === 'exact_terminal_worktree'
     ? validateReceiptPlacement(receipt, placement.witness!)
-    : validateProviderTopLevelReceipt(receipt, args);
+    : providerRetry && retry ? await validateProviderRetryReceipt(receipt, retry.worktreeId, input.launchIntent!.worktreePath!, inspect)
+      : validateProviderTopLevelReceipt(receipt, args);
   if (placementReason) return rejectedStart(placementReason, receipt);
 
   const publishBase = {

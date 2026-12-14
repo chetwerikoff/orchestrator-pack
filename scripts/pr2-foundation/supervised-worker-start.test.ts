@@ -1630,8 +1630,9 @@ describe('Issue #2972 exact-terminal retry producer', () => {
         const dispatch = { id: dispatchId, taskId, status: 'failed' };
         if (argv[1] === 'dispatch-show') return { ok: true, stdout: envelope({ dispatch }) };
         if (argv[1] === 'worker-show') return { ok: true, stdout: envelope({ dispatch,
-          worker: { agent_terminal_handle: 'term-old', worktree_id: canonicalWorktree },
-          terminalResource: { kind: 'external_terminal', terminalHandle: 'term-old', worktreeId: canonicalWorktree,
+          worker: { agent_terminal_handle: 'term-old', worktree_id: canonicalWorktree,
+            startOptions: { terminal: 'term-old', agent: null } },
+          terminalResource: { ownershipState: 'external', retainedReason: 'external_terminal', terminalHandle: 'term-old', worktreeId: canonicalWorktree,
             originDispatchId: dispatchId, ownerDispatchId: dispatchId },
           observation: { exactWorker: false, status: 'missing' }, terminal: null }) };
         return placement(argv);

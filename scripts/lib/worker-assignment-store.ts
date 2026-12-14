@@ -124,6 +124,8 @@ export interface WorkerLaunchIntent extends WorkerLaunchKey {
   readonly pendingMutation?: 'task-create' | 'worktree-create' | 'worker-start';
   /** Exact-terminal mutation inputs, written before start for native request replay. */
   readonly startPlacement?: { readonly terminalId: string; readonly terminalGeneration: string; readonly worktreeSelector: string; readonly retryOf?: string; readonly retryAssignmentId?: string; readonly retryAssignmentGeneration?: number };
+  /** Native provider retry has no terminal or worktree flags; bind its predecessor CAS. */
+  readonly providerRetry?: { readonly dispatchId: string; readonly assignmentId: string; readonly generation: number; readonly worktreeId: string };
   readonly request?: { readonly mutation: 'task-create' | 'worktree-create' | 'worker-start'; readonly id: string };
 }
 export type WorkerLaunchIntentResult =
@@ -490,6 +492,10 @@ function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
         ? intent.startPlacement.retryAssignmentId === undefined && intent.startPlacement.retryAssignmentGeneration === undefined
         : exactString(intent.startPlacement.retryOf, 240) && exactString(intent.startPlacement.retryAssignmentId, 160)
           && Number.isSafeInteger(intent.startPlacement.retryAssignmentGeneration) && Number(intent.startPlacement.retryAssignmentGeneration) > 0)))
+    && (intent.providerRetry === undefined || (intent.providerRetry && !intent.startPlacement
+      && exactString(intent.providerRetry.dispatchId, 240) && exactString(intent.providerRetry.assignmentId, 160)
+      && Number.isSafeInteger(intent.providerRetry.generation) && intent.providerRetry.generation > 0
+      && exactString(intent.providerRetry.worktreeId, 4096) && Boolean(intent.worktreePath)))
     && (request === undefined || (request && ['task-create', 'worktree-create', 'worker-start'].includes(request.mutation)
       && exactString(request.id, 240))));
 }
@@ -855,6 +861,7 @@ export async function updateWorkerLaunchIntent(
     readonly pendingMutation?: WorkerLaunchIntent['pendingMutation'];
     readonly request?: WorkerLaunchIntent['request'];
     readonly startPlacement?: WorkerLaunchIntent['startPlacement'];
+    readonly providerRetry?: WorkerLaunchIntent['providerRetry'];
   },
 ): Promise<WorkerLaunchIntentResult> {
   try {
@@ -894,7 +901,7 @@ export async function discardPristineWorkerLaunchIntent(file: string, expected: 
       if (!migrated.ok) return false;
       const current = migrated.store.launchIntents?.[launchIssueKey(expected.issueNumber)];
       if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)
-        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement) return false;
+        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement || current.providerRetry) return false;
       return atomicReplaceReadBack(file, { ...withoutLaunchIntent(migrated.store, current.issueNumber),
         revision: migrated.store.revision + 1 });
     });
