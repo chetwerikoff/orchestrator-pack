@@ -9967,8 +9967,13 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         const spawn = vi.fn();
         const placements = vi.fn();
         const starts = vi.fn();
-        // The adapter's persisted Task ownership reuses the exact terminal on rerun.
-        const adapter = runtimeAdapter({ onSpawn: () => { if (!spawn.mock.calls.length) spawn(); } });
+        // Model the adapter's exact persisted Task terminal lookup only for the new retry case.
+        const adapter = runtimeAdapter({ onSpawn: () => {
+          if (mode === 'pre-start-refused' && startProbeFailed) {
+            expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.startPlacement)
+              .toMatchObject({ terminalId: worker.identity.id, terminalGeneration: worker.identity.generation });
+          } else spawn();
+        } });
         Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: () => ({ status: 'ok', value: { kind: 'active', worker } }) });
         const dependencies: LaunchDependencies = {
           ...deps({ adapter }),
@@ -10364,7 +10369,10 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
           expect(provider).toBe(false); claimHeld();
           expect(request.workspace).toBe(path);
           expect(request.terminalGoneRecovery).toMatchObject({ assignment: old.assignment, worktreeId: id });
-          if (!events.includes('spawn')) events.push('spawn');
+          if (scenario === 'native-refused' && nativeRefused) {
+            expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.startPlacement)
+              .toMatchObject({ terminalId: nextWorker.identity.id, terminalGeneration: nextWorker.identity.generation, retryOf: predecessor });
+          } else events.push('spawn');
           return { status: 'ok', value: nextWorker };
         },
       };
