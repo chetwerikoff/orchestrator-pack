@@ -34,5 +34,5 @@
     "scripts/pr2-foundation/supervised-worker-start.test.ts",
     "scripts/pr2-foundation/supervised-worker-start.ts"
   ],
-  "source_revision": "e729f7ced2ac33eda94e57340dbd8a18630b884d"
+  "source_revision": "b1bf07ef021e12691ad3586bf6308b8edf7388f4"
 }
