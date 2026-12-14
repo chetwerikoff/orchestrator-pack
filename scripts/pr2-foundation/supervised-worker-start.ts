@@ -108,6 +108,8 @@ export interface SupervisedWorkerStartRecoveryEvidence {
 
 export interface SupervisedWorkerStartResult {
   readonly ok: boolean;
+  /** Owned launch only: proof that this attempt sent no start, or was definitively rejected before effects. */
+  readonly nativeStartOutcome?: 'not_sent' | 'refused';
   readonly reason: string;
   readonly cause?: WorkerAssignmentStoreTrustCause;
   /** Exact provider error code from a structurally valid Orca error envelope. */
@@ -611,6 +613,7 @@ export async function runSupervisedWorkerStart(input: {
   readonly execute?: (args: readonly string[]) => Promise<ChildResult>;
   readonly inspect?: (args: readonly string[]) => Promise<ChildResult>;
 }): Promise<SupervisedWorkerStartResult> {
+  const notSent = input.launchIntent ? { nativeStartOutcome: 'not_sent' as const } : {};
   const repository = input.repository.trim().toLowerCase();
   const role = parseWorkerAssignmentRole(input.role);
   const delegatedIntegration = input.delegatedIntegration === undefined
@@ -618,21 +621,21 @@ export async function runSupervisedWorkerStart(input: {
     : parseDelegatedIntegrationMarker(input.delegatedIntegration);
   const mode = input.mode ?? 'exact_terminal_worktree';
   if (mode !== 'exact_terminal_worktree' && mode !== 'provider_new_top_level') {
-    return { ok: false, reason: 'supervised_start_mode_invalid' };
+    return { ok: false, ...notSent, reason: 'supervised_start_mode_invalid' };
   }
   if (!repository
     || (input.issueNumber !== undefined
       && (!Number.isInteger(input.issueNumber) || input.issueNumber <= 0))
     || (input.delegatedIntegration !== undefined && !delegatedIntegration)
     || (delegatedIntegration && (input.issueNumber === undefined || role !== 'worker'))) {
-    return { ok: false, reason: 'supervised_start_input_invalid' };
+    return { ok: false, ...notSent, reason: 'supervised_start_input_invalid' };
   }
   if (!role) {
-    return { ok: false, reason: 'assignment_role_invalid' };
+    return { ok: false, ...notSent, reason: 'assignment_role_invalid' };
   }
   const args = [...input.orcaArgs];
   if (args.length === 0 || args[0] !== '--task' || !String(args[1] ?? '').trim()) {
-    return { ok: false, reason: 'supervised_start_task_must_be_first' };
+    return { ok: false, ...notSent, reason: 'supervised_start_task_must_be_first' };
   }
   const requestedTaskId = String(args[1]).trim();
   const terminal = exactOption(args, '--terminal');
@@ -644,11 +647,11 @@ export async function runSupervisedWorkerStart(input: {
   if (retry && (!input.launchIntent || delegatedIntegration || !retry.worktreeId
     || (!providerRetry && !terminal)
     || args.filter(arg => arg !== '--full' && arg !== '--json').join('\0') !== retryArgs.join('\0'))) {
-    return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
+    return { ok: false, ...notSent, reason: 'supervised_start_retry_identity_invalid' };
   }
-  if (!retry && args.includes('--retry-of')) return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
+  if (!retry && args.includes('--retry-of')) return { ok: false, ...notSent, reason: 'supervised_start_retry_identity_invalid' };
   if (mode === 'exact_terminal_worktree' && (!terminal || (!worktree && !retry))) {
-    return { ok: false, reason: 'supervised_start_exact_terminal_worktree_required' };
+    return { ok: false, ...notSent, reason: 'supervised_start_exact_terminal_worktree_required' };
   }
   if (mode === 'provider_new_top_level' && !providerRetry
     && (terminal || worktree !== 'new-top-level'
@@ -658,14 +661,14 @@ export async function runSupervisedWorkerStart(input: {
       || !providerOption(args, '--model')
       || args.includes('--effort')
       || providerOption(args, '--setup') !== 'run')) {
-    return { ok: false, reason: 'supervised_start_provider_request_invalid' };
+    return { ok: false, ...notSent, reason: 'supervised_start_provider_request_invalid' };
   }
   // Atomic provider worker-start can accept dispatch input while setup is still
   // running. There is no authoritative pre-input clean status on that route.
   // Split worktree setup, native setup completion, Git clean read, then use
   // exact_terminal_worktree instead; refuse before worker-start effects here.
   if (mode === 'provider_new_top_level' && !providerRetry) {
-    return { ok: false, reason: 'supervised_start_provider_clean_witness_unavailable' };
+    return { ok: false, ...notSent, reason: 'supervised_start_provider_clean_witness_unavailable' };
   }
 
   const file = resolveWorkerAssignmentStorePath(input.projectId, input.env ?? process.env);
@@ -673,25 +676,25 @@ export async function runSupervisedWorkerStart(input: {
     let raw: string;
     try { raw = readFileSync(file, 'utf8'); }
     catch {
-      return { ok: false, reason: 'assignment_store_untrusted', cause: 'json_invalid' };
+      return { ok: false, ...notSent, reason: 'assignment_store_untrusted', cause: 'json_invalid' };
     }
     const inspected = inspectWorkerAssignmentStore(raw);
     if (!inspected.ok) {
-      return { ok: false, reason: 'assignment_store_untrusted', cause: inspected.cause };
+      return { ok: false, ...notSent, reason: 'assignment_store_untrusted', cause: inspected.cause };
     }
     const intent = input.issueNumber === undefined ? undefined : inspected.store.launchIntents?.[String(input.issueNumber)];
-    if (intent && !input.launchIntent) return { ok: false, reason: 'assignment_store_busy' };
+    if (intent && !input.launchIntent) return { ok: false, ...notSent, reason: 'assignment_store_busy' };
   }
   const claimCurrent = () => !input.launchIntent || (input.launchIntent.taskId === requestedTaskId
     && input.launchIntent.issueNumber === input.issueNumber && input.launchIntent.repository === repository
     && input.launchIntent.projectId === input.projectId && input.launchIntent.role === role
     && workerLaunchIntentStillCurrent(file, input.launchIntent));
-  if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
+  if (!claimCurrent()) return { ok: false, ...notSent, reason: 'assignment_stale' };
   const expectedCurrent = input.issueNumber === undefined
     ? null
     : currentWorkerAssignment(file, input.issueNumber);
   if (expectedCurrent?.repository !== undefined && expectedCurrent.repository !== repository) {
-    return { ok: false, reason: 'assignment_stale' };
+    return { ok: false, ...notSent, reason: 'assignment_stale' };
   }
   const sameCurrentDelegatedIntegration = Boolean(
     delegatedIntegration
@@ -713,10 +716,10 @@ export async function runSupervisedWorkerStart(input: {
   if (delegatedIntegration
     && !sameCurrentDelegatedIntegration
     && !exactImplementationPredecessor) {
-    return { ok: false, reason: 'delegated_integration_predecessor_mismatch' };
+    return { ok: false, ...notSent, reason: 'delegated_integration_predecessor_mismatch' };
   }
   if (expectedCurrent && expectedCurrent.taskId !== requestedTaskId && expectedCurrent.kind !== 'local') {
-    return { ok: false, reason: 'assignment_stale' };
+    return { ok: false, ...notSent, reason: 'assignment_stale' };
   }
   const inspect = input.inspect ?? (async (inspectArgs) => {
     const result = await runProcess({
@@ -742,15 +745,15 @@ export async function runSupervisedWorkerStart(input: {
         || placement.terminalId !== terminal || placement.worktreeSelector !== `id:${retry.worktreeId}`)
       || expectedCurrent.taskId !== requestedTaskId || expectedCurrent.bindingKey !== retry.dispatchId
       || expectedCurrent.projectId !== input.projectId || expectedCurrent.role !== role || expectedCurrent.kind !== 'local') {
-      return { ok: false, reason: 'assignment_stale' };
+      return { ok: false, ...notSent, reason: 'assignment_stale' };
     }
     const shown = parsePlacementEnvelope(await inspect(['orchestration', 'worker-show', '--dispatch', retry.dispatchId, '--full', '--json']));
     if (ownedPredecessorRoute(shown?.worker, shown?.terminalResource, retry.dispatchId) !== mode) {
-      return { ok: false, reason: 'supervised_start_retry_route_unproven' };
+      return { ok: false, ...notSent, reason: 'supervised_start_retry_route_unproven' };
     }
     const gone = await readTerminalGoneDispatch(expectedCurrent, inspect);
     if (!gone?.workerAbsent || gone.worktreeId !== retry.worktreeId || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) {
-      return { ok: false, reason: 'supervised_start_retry_predecessor_unproven' };
+      return { ok: false, ...notSent, reason: 'supervised_start_retry_predecessor_unproven' };
     }
   }
   let admittedTerminalId = '';
@@ -764,7 +767,7 @@ export async function runSupervisedWorkerStart(input: {
           { cwd: input.cwd ?? process.cwd(), transport: { env } },
         );
       } catch {
-        return { ok: false, reason: 'runtime_unavailable' };
+        return { ok: false, ...notSent, reason: 'runtime_unavailable' };
       }
     }
     if (terminal && mode === 'exact_terminal_worktree') {
@@ -774,7 +777,7 @@ export async function runSupervisedWorkerStart(input: {
         admittedTerminalId = (await resolveCanonicalTerminalHandle(terminal, inspect)) ?? '';
       }
       if (!admittedTerminalId) {
-        return { ok: false, reason: 'supervised_start_terminal_witness_unavailable' };
+        return { ok: false, ...notSent, reason: 'supervised_start_terminal_witness_unavailable' };
       }
     }
     const selectedAdapter = adapter;
@@ -796,7 +799,7 @@ export async function runSupervisedWorkerStart(input: {
     if (input.launchIntent) {
       for (let attempt = 1; admission.status === 'assignment_store_busy' && attempt < 10; attempt++) {
         await new Promise<void>((resolve) => setTimeout(resolve, 200 * attempt));
-        if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
+        if (!claimCurrent()) return { ok: false, ...notSent, reason: 'assignment_stale' };
         admission = await observeReplacement();
       }
     }
@@ -820,7 +823,7 @@ export async function runSupervisedWorkerStart(input: {
         });
         if (stopFailure) {
           return {
-            ok: false,
+            ok: false, ...notSent,
             reason: 'delegated_integration_predecessor_shutdown_failed',
             errorMessage: stopFailure,
           };
@@ -829,7 +832,7 @@ export async function runSupervisedWorkerStart(input: {
         const admissionEvidence = admission.status === 'target_unresolved' && !admission.reason && expectedCurrent
           ? await unresolvedHolderEvidence(expectedCurrent, inspect) : undefined;
         return {
-          ok: false,
+          ok: false, ...notSent,
           reason: admission.status,
           ...(admission.status === 'target_unresolved'
             ? { errorMessage: admission.reason?.trim() || admissionEvidence?.missingWitness || 'assignment_native_witness_missing',
@@ -849,9 +852,9 @@ export async function runSupervisedWorkerStart(input: {
       inspect,
     })
     : { ok: true as const, witness: undefined };
-  if (!placement.ok) return { ok: false, reason: placement.reason };
+  if (!placement.ok) return { ok: false, ...notSent, reason: placement.reason };
   if (admittedTerminalId && placement.witness?.terminalHandle !== admittedTerminalId) {
-    return { ok: false, reason: 'supervised_start_terminal_witness_changed' };
+    return { ok: false, ...notSent, reason: 'supervised_start_terminal_witness_changed' };
   }
 
   if (!args.includes('--full')) args.push('--full');
@@ -868,7 +871,7 @@ export async function runSupervisedWorkerStart(input: {
     });
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr || result.error };
   });
-  if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
+  if (!claimCurrent()) return { ok: false, ...notSent, reason: 'assignment_stale' };
   const execution = await execute(args);
   let envelope: OrcaWorkerStartEnvelope;
   try {
@@ -882,9 +885,17 @@ export async function runSupervisedWorkerStart(input: {
     const nextSteps = providerNextSteps(errorRecord);
     const recovery = recoveryEvidence(errorRecord);
     if (!isRecord(parsed.result)) {
-      return errorCode
+      const refusal = errorCode
         ? rejectedStart('supervised_start_envelope_error', undefined, errorCode, recovery, undefined, errorMessage, nextSteps)
         : rejectedStart('supervised_start_receipt_invalid');
+      // Only explicit pre-action rejection codes with no effect or request evidence.
+      // Transport failures, unknown codes and ambiguous recovery metadata stay pending.
+      const definiteRefusal = input.launchIntent && parsed.ok === false && parsed.result == null
+        && ['task_not_startable', 'agent_unconfigured'].includes(errorCode)
+        && errorRecord && (errorRecord.data === undefined || errorRecord.data === null)
+        && !recovery && !['requestId', 'orchestrationRequestId', 'dispatchId', 'effects', 'residualResources']
+          .some(key => Object.hasOwn(parsed, key) || Object.hasOwn(errorRecord, key));
+      return definiteRefusal ? { ...refusal, nativeStartOutcome: 'refused' } : refusal;
     }
     envelope = parsed as OrcaWorkerStartEnvelope;
   } catch {

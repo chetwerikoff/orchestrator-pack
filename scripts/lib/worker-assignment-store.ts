@@ -118,6 +118,8 @@ export interface WorkerLaunchKey {
   readonly worktreeName: string;
 }
 export interface WorkerLaunchIntent extends WorkerLaunchKey {
+  /** Exact selected Run for task-create census recovery. */
+  readonly runId?: string;
   readonly owner: { readonly pid: number; readonly nonce: string; readonly acquiredAt: number };
   readonly taskId?: string;
   readonly worktreePath?: string;
@@ -484,6 +486,7 @@ function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
   const request = intent.request;
   return Boolean(owner && Number.isSafeInteger(owner.pid) && owner.pid > 0
     && exactString(owner.nonce, 160) && Number.isSafeInteger(owner.acquiredAt) && owner.acquiredAt > 0
+    && (intent.runId === undefined || exactString(intent.runId, 160))
     && (intent.taskId === undefined || exactString(intent.taskId, 160))
     && (intent.worktreePath === undefined || (exactString(intent.worktreePath, 4096) && path.isAbsolute(intent.worktreePath)))
     && (intent.pendingMutation === undefined || ['task-create', 'worktree-create', 'worker-start'].includes(intent.pendingMutation))
@@ -864,7 +867,7 @@ export function workerLaunchIntentStillCurrent(file: string, expected: WorkerLau
 
 export async function updateWorkerLaunchIntent(
   file: string, expected: WorkerLaunchIntent,
-  observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath'> & {
+  observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath' | 'runId'> & {
     readonly pendingMutation?: WorkerLaunchIntent['pendingMutation'];
     readonly request?: WorkerLaunchIntent['request'];
     readonly startPlacement?: WorkerLaunchIntent['startPlacement'];
@@ -882,7 +885,8 @@ export async function updateWorkerLaunchIntent(
       if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)) {
         return { ok: false, reason: 'assignment_stale' };
       }
-      if ((current.taskId && Object.hasOwn(observation, 'taskId') && observation.taskId !== current.taskId)
+      if ((current.runId && Object.hasOwn(observation, 'runId') && observation.runId !== current.runId)
+        || (current.taskId && Object.hasOwn(observation, 'taskId') && observation.taskId !== current.taskId)
         || (current.worktreePath && Object.hasOwn(observation, 'worktreePath') && observation.worktreePath !== current.worktreePath)) {
         return { ok: false, reason: 'launch_identity_changed' };
       }

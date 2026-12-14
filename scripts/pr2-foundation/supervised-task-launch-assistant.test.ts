@@ -9932,7 +9932,7 @@ describe('Issue #2874 author PR observation and first-placement worktree route',
 
 describe('Class A AC1 partial launch reuses identity — Task-create and live assignment slice', () => {
   const exercise = async (mode: 'first' | 'lost-with-request' | 'lost-without-request' | 'multiple'
-    | 'mismatched-name' | 'parallel' | 'parallel-competing') => {
+    | 'mismatched-name' | 'parallel' | 'parallel-competing' | 'failed-create' | 'pre-start-refused') => {
       const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac1-'));
       try {
         const file = resolveWorkerAssignmentStorePath('orchestrator-pack', { ...process.env, OPK_BASE_DIR: root });
@@ -9947,6 +9947,7 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         const atCreate = new Promise<void>((resolve) => { reachedCreate = resolve; });
         const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
         let nativeExists = mode.startsWith('lost') || mode === 'multiple';
+        let createFailed = false, startProbeFailed = false, nativeStarts = 0;
         if (mode.startsWith('lost')) {
           const acquired = await acquireWorkerLaunchIntent(file, key);
           if (!acquired.ok) throw new Error(acquired.reason);
@@ -9961,11 +9962,13 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
           } }));
         }
         const launch = { ...launchInput('manager'), taskId: undefined, worktreeSelector: undefined,
-          worktreeName: mode === 'mismatched-name' ? 'foreign-name' : undefined, managerBrief: 'new manager' };
+          worktreeName: mode === 'mismatched-name' ? 'foreign-name' : undefined, managerBrief: 'new manager',
+          env: { ...profileEnv(), OPK_BASE_DIR: root } };
         const spawn = vi.fn();
         const placements = vi.fn();
         const starts = vi.fn();
-        const adapter = runtimeAdapter({ onSpawn: spawn });
+        // The adapter's persisted Task ownership reuses the exact terminal on rerun.
+        const adapter = runtimeAdapter({ onSpawn: () => { if (!spawn.mock.calls.length) spawn(); } });
         Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: () => ({ status: 'ok', value: { kind: 'active', worker } }) });
         const dependencies: LaunchDependencies = {
           ...deps({ adapter }),
@@ -9986,6 +9989,10 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
               reachedCreate();
               await createGate;
             }
+            if (mode === 'failed-create' && !createFailed) {
+              createFailed = true;
+              return { ok: false, stdout: '' };
+            }
             nativeExists = true;
             return { ok: true, stdout: okEnvelope({ task: { id: taskId, title: key.taskTitle, status: 'ready' } }) };
           }, options),
@@ -9993,6 +10000,12 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
             ? { kind: 'present', dispatchId: 'dispatch-1', status: 'ready' } : { kind: 'absent' } }),
           resolveRestoreWorktree: async () => ({ status: 'ok', value: { id: 'repo::exact-worktree', path: worker.workspacePath } }),
           prepareWorktree: async (request) => {
+            if (mode === 'pre-start-refused' && startProbeFailed) {
+              expect(request.recoverPreparedWorktree).toBe(true);
+              expect(request.launchIntent?.worktreePath).toBe(worker.workspacePath);
+              return { status: 'ok', value: { id: 'repo::exact-worktree', selector: 'id:repo::exact-worktree',
+                path: worker.workspacePath, setupWitness: 'proven_reuse' } };
+            }
             placements(request);
             expect(request.worktreeName).toBe(key.worktreeName);
             expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({
@@ -10006,6 +10019,24 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
             expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({
               taskId, worktreePath: worker.workspacePath, pendingMutation: 'worker-start',
             });
+            if (mode === 'pre-start-refused') {
+              const fail = !startProbeFailed;
+              startProbeFailed = true;
+              expect(request.orcaArgs).toContain(worker.identity.id);
+              return runSupervisedWorkerStart({ ...request, adapter,
+                inspect: async argv => fail ? { ok: false, stdout: '' } : { ok: true, stdout: okEnvelope(argv[0] === 'terminal'
+                  ? { terminal: { handle: worker.identity.id, worktreeId: 'repo::exact-worktree' } }
+                  : { worktree: { id: 'repo::exact-worktree' } }) },
+                execute: async () => {
+                  nativeStarts++;
+                  return { ok: true, stdout: okEnvelope({ taskId, dispatchId: 'dispatch-1', state: 'ready',
+                    worktree: { id: 'repo::exact-worktree', path: worker.workspacePath }, terminal: { handle: worker.identity.id },
+                    effects: [{ kind: 'worktree', action: 'reused', id: 'repo::exact-worktree' },
+                      { kind: 'terminal', role: 'agent', action: 'reused', id: worker.identity.id },
+                      { kind: 'dispatch_input', role: 'agent', state: 'accepted', id: worker.identity.id }] }) };
+                },
+              });
+            }
             const published = await publishCurrentWorkerAssignment({
               file, projectId: key.projectId, repository: key.repository, issueNumber: 1479,
               taskId, bindingKey: 'dispatch-1', role: 'orchestrator', kind: 'local', provider: 'orca',
@@ -10048,6 +10079,23 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         } else {
           result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
         }
+        if (mode === 'failed-create' || mode === 'pre-start-refused') {
+          expect(result.outcome).toBe('continue');
+          const store = readWorkerAssignmentStore(file)!;
+          const intent = store.launchIntents!['1479']!;
+          if (mode === 'failed-create') {
+            expect(intent).toMatchObject({ pendingMutation: 'task-create', runId: launch.runId });
+            expect(nativeExists).toBe(false);
+          } else {
+            expect(intent.pendingMutation).toBeUndefined();
+            expect(intent.startPlacement?.terminalId).toBe(worker.identity.id);
+            expect(nativeStarts).toBe(0);
+          }
+          writeFileSync(file, JSON.stringify({ ...store, launchIntents: {
+            '1479': { ...intent, owner: { ...intent.owner, pid: 2147483647 } },
+          } }));
+          result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+        }
         if (mode === 'multiple' || mode === 'mismatched-name') {
           expect(result).toMatchObject({ outcome: 'continue',
             observedCause: mode === 'multiple' ? 'launch_task_ambiguous' : 'launch_worktree_name_mismatch',
@@ -10061,7 +10109,7 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         }
         expect(result.outcome, JSON.stringify(result)).toBe('ready');
         const creates = calls.filter((args) => args.includes('task-create'));
-        expect(creates).toHaveLength(mode === 'lost-without-request' ? 0 : 1);
+        expect(creates).toHaveLength(mode === 'lost-without-request' ? 0 : mode === 'failed-create' ? 2 : 1);
         for (const args of creates) {
           expect(args).toContain('--task-title');
           expect(args[args.indexOf('--task-title') + 1]).toBe(key.taskTitle);
@@ -10079,11 +10127,12 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
         } });
         expect(placements).toHaveBeenCalledTimes(1);
         expect(spawn).toHaveBeenCalledTimes(1);
-        expect(starts).toHaveBeenCalledTimes(1);
+        expect(starts).toHaveBeenCalledTimes(mode === 'pre-start-refused' ? 2 : 1);
+        if (mode === 'pre-start-refused') expect(nativeStarts).toBe(1);
         expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
       } finally { rmSync(root, { recursive: true, force: true }); }
   };
-  it.each(['first', 'lost-with-request', 'lost-without-request', 'multiple', 'mismatched-name'] as const)(
+  it.each(['first', 'lost-with-request', 'lost-without-request', 'multiple', 'mismatched-name', 'failed-create', 'pre-start-refused'] as const)(
     'selects the exact native Task before placement: %s', exercise);
   it.each(['parallel', 'parallel-competing'] as const)(
     'Class A AC5 parallel launches wait and converge: %s', exercise, 15_000);
@@ -10296,6 +10345,7 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       let oldDispatchStatus = ['gone-ready', 'live-ready'].includes(scenario) ? 'dispatched' : 'failed';
       let oldLive = ['live-ready', 'live-failed'].includes(scenario);
       let currentDispatch = predecessor;
+      let nativeRefused = false;
       const events: string[] = [];
       const starts: string[][] = [];
       const old = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
@@ -10314,7 +10364,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
           expect(provider).toBe(false); claimHeld();
           expect(request.workspace).toBe(path);
           expect(request.terminalGoneRecovery).toMatchObject({ assignment: old.assignment, worktreeId: id });
-          events.push('spawn'); return { status: 'ok', value: nextWorker };
+          if (!events.includes('spawn')) events.push('spawn');
+          return { status: 'ok', value: nextWorker };
         },
       };
       Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: ({ bindingKey }: { bindingKey: string }) =>
@@ -10373,7 +10424,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         claimHeld(); expect(selected).toBe(path); expect(oldLive).toBe(false);
         events.push('quiescence'); return { status: 'ok', value: true };
       };
-      const result = await runSupervisedTaskLaunchAssistant({ ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id }, {
+      const launch = { ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id };
+      const dependencies: LaunchDependencies = {
         ...deps({ adapter, onManagerCreate: () => { throw new Error('replacement Task'); } }),
         assignmentStoreFile: file,
         readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
@@ -10393,8 +10445,10 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
             claimHeld(); expect(taskStatus).toBe('failed'); starts.push([...argv]); events.push('start');
             expect(argv).toEqual(['--task', taskId, '--retry-of', predecessor,
               ...(provider ? [] : ['--terminal', nextWorker.identity.id]), '--full', '--json']);
-            if (scenario === 'native-refused') return { ok: false,
-              stdout: JSON.stringify({ ok: false, error: { code: 'task_not_startable', message: 'Native retry refused exactly' } }) };
+            if (scenario === 'native-refused' && !nativeRefused) {
+              nativeRefused = true;
+              return { ok: false, stdout: JSON.stringify({ ok: false, error: { code: 'task_not_startable', message: 'Native retry refused exactly' } }) };
+            }
             currentDispatch = successor; taskStatus = 'dispatched';
             return { ok: true, stdout: okEnvelope({ taskId, dispatchId: successor, state: 'ready',
               worktree: { id, path }, terminal: { handle: nextWorker.identity.id },
@@ -10405,7 +10459,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
               ] }) };
           },
         }),
-      });
+      };
+      const result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
       const ordinaryLive = scenario === 'live-ready';
       const refusal = scenario === 'native-refused' || scenario === 'admission-failed';
       expect(starts, JSON.stringify(result)).toHaveLength(!ordinaryLive && scenario !== 'admission-failed' ? 1 : 0);
@@ -10425,6 +10480,22 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         } });
         expect(currentWorkerAssignment(file, 1479)).toEqual(old.assignment);
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({ taskId, worktreePath: path });
+        if (scenario === 'native-refused') {
+          const store = readWorkerAssignmentStore(file)!;
+          const intent = store.launchIntents!['1479']!;
+          expect(intent.pendingMutation).toBeUndefined();
+          writeFileSync(file, JSON.stringify({ ...store, launchIntents: {
+            '1479': { ...intent, owner: { ...intent.owner, pid: 2147483647 } },
+          } }));
+          const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+          expect(again, JSON.stringify(again)).toMatchObject({ outcome: 'ready', resources: {
+            taskId, dispatchId: successor, worktreeId: id, worktreePath: path, terminal: nextWorker.identity,
+          } });
+          expect(starts).toHaveLength(2);
+          expect(events.filter(e => e === 'spawn')).toHaveLength(provider ? 0 : 1);
+          expect(currentWorkerAssignment(file, 1479)).toMatchObject({ taskId, bindingKey: successor, generation: 2 });
+          expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+        }
       } else {
         expect(result, JSON.stringify(result)).toMatchObject({ outcome: 'ready', resources: {
           taskId, dispatchId: ordinaryLive ? predecessor : successor, worktreeId: id, worktreePath: path,

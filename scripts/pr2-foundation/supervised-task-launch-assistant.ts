@@ -1283,6 +1283,16 @@ async function runLaunch(
     return { status: 'ok', value: true };
   };
   const claimCurrent = () => !launchIntent || Boolean(claimFile && workerLaunchIntentStillCurrent(claimFile, launchIntent));
+  const rememberStartFailure = async (result: SupervisedWorkerStartResult): Promise<EdgeResult<true>> => {
+    if (!launchIntent || !claimCurrent()) return { status: 'ok', value: true };
+    if (result.recovery?.requestId) return rememberIntent({ request: { mutation: 'worker-start', id: result.recovery.requestId } });
+    if (!result.ok && result.nativeStartOutcome && !result.receipt && !result.recovery && !result.residual
+      && !result.residualResources && !launchIntent.request && launchIntent.pendingMutation === 'worker-start') {
+      // Retain exact workspace, terminal and predecessor correlation for the next admission.
+      return rememberIntent({ pendingMutation: undefined });
+    }
+    return { status: 'ok', value: true };
+  };
   if (identity && claimFile) {
     const claimed = await acquireWorkerLaunchIntent(claimFile, identity);
     if (!claimed.ok) return continued(input, 'dispatch_admission_early', intentRefusal(claimed.reason), resources, startedAtMs, timings, deps.now);
@@ -1381,6 +1391,9 @@ async function runLaunch(
       nextAction: { kind: 'reconcile_manager_run', note: 'bind the caller to the exact requested Run' },
     }, resources, startedAtMs, timings, deps.now);
 
+    if (launchIntent?.runId && launchIntent.runId !== runId) {
+      return continued(input, 'manager_run', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
+    }
     const brief = input.managerBrief ?? '';
     if ((taskId && brief) || (!taskId && !brief)) return continued(input, 'manager_task', {
       cause: 'manager_task_input_invalid', actor: 'manager', evidence: { requiresExactlyOneOf: ['--task', '--manager-brief'] },
@@ -1431,7 +1444,13 @@ async function runLaunch(
           return continued(input, 'manager_task', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
         }
         if (!recoveredTask && launchIntent.pendingMutation) {
-          return continued(input, 'manager_task', intentRefusal('launch_mutation_unresolved'), resources, startedAtMs, timings, deps.now);
+          if (!recoveredIntent || launchIntent.pendingMutation !== 'task-create' || launchIntent.request
+            || launchIntent.taskId || launchIntent.runId !== runId) {
+            return continued(input, 'manager_task', intentRefusal('launch_mutation_unresolved'), resources, startedAtMs, timings, deps.now);
+          }
+          // The dead owner's exact Run/key census is complete and empty; no request is replayable.
+          const cleared = await rememberIntent({ pendingMutation: undefined });
+          if (cleared.status !== 'ok') return continued(input, 'manager_task', cleared, resources, startedAtMs, timings, deps.now);
         }
       }
       // Do not consume the first holder observation on the ordinary fresh path:
@@ -1465,7 +1484,7 @@ async function runLaunch(
           }
           if (!claimCurrent()) return continued(input, 'manager_task', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
         }
-        const pending = await rememberIntent({ pendingMutation: 'task-create' });
+        const pending = await rememberIntent({ pendingMutation: 'task-create', runId });
         if (pending.status !== 'ok') return continued(input, 'manager_task', pending, resources, startedAtMs, timings, deps.now);
       }
       const created = recoveredTask ? { status: 'ok' as const, value: recoveredTask }
@@ -1689,10 +1708,8 @@ async function runLaunch(
         env: input.env ? { ...input.env } : undefined, cwd: input.cwd, adapter: deps.adapter,
         orcaArgs: ['--task', taskId, '--retry-of', prior.dispatchId] });
       if (!result.ok) {
-        if (result.recovery?.requestId && claimCurrent()) {
-          const recorded = await rememberIntent({ request: { mutation: 'worker-start', id: result.recovery.requestId } });
-          if (recorded.status !== 'ok') return continued(input, 'supervised_start', recorded, resources, startedAtMs, timings, deps.now);
-        }
+        const recorded = await rememberStartFailure(result);
+        if (recorded.status !== 'ok') return continued(input, 'supervised_start', recorded, resources, startedAtMs, timings, deps.now);
         return continued(input, 'supervised_start', { ...intentRefusal(result.reason),
           evidence: { taskId, dispatchId: prior.dispatchId, errorCode: result.errorCode, errorMessage: result.errorMessage },
           nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the exact native provider retry of this Task and workspace; no replacement Task, worktree or terminal is authorized.' } },
@@ -2453,10 +2470,8 @@ async function runLaunch(
     const startReason = !validExistingAssignment ? 'existing_terminal_issue_assignment_unverified'
       : !validDelegatedAssignment ? 'merge_delegated_assignment_unverified' : supervised.reason;
     const requestId = supervised.recovery?.requestId;
-    if (launchIntent && requestId && claimCurrent()) {
-      const saved = await rememberIntent({ request: { mutation: 'worker-start', id: requestId } });
-      if (saved.status !== 'ok') return continued(input, 'supervised_start', saved, resources, startedAtMs, timings, deps.now);
-    }
+    const savedFailure = await rememberStartFailure(supervised);
+    if (savedFailure.status !== 'ok') return continued(input, 'supervised_start', savedFailure, resources, startedAtMs, timings, deps.now);
     const receiptDispatchId = text(supervised.receipt?.dispatchId);
     const safeDispatchId = receiptDispatchId || supervised.recovery?.dispatchId;
     if (launchIntent && supervised.reason === 'assignment_store_busy' && safeDispatchId
@@ -2519,6 +2534,8 @@ async function runLaunch(
       },
       nextAction: ownedRetryOf ? { kind: 'reconcile_dispatch',
         note: 'Reconcile the exact same Task and predecessor/retry Dispatch. Preserve its workspace and admitted replacement terminal; never allocate a fallback Task/worktree/terminal.'
+      } : launchIntent && supervised.nativeStartOutcome ? {
+        kind: 'reconcile_dispatch', note: 'Restore admission for the exact same Task and placement, then rerun this launch. Preserve its workspace and terminal; no replacement identity is authorized.'
       } : supervised.errorCode === 'task_not_startable' ? {
         kind: 'reconcile_dispatch',
         ...(!input.existingTerminal && terminal ? {
