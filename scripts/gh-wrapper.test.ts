@@ -3247,7 +3247,7 @@ describe('Issue #2658 gh syntax and provenance read parity', () => {
 describe('Issue #2589 merge-skill executable gh read coverage', () => {
   const skillPath = join(repoRoot, '.cursor', 'skills', 'merge-with-local-adoption', 'SKILL.md');
   const fields = 'name,state,bucket,link,startedAt,completedAt,workflow,description';
-  const mergeWrite = 'gh pr merge 42 --repo example/target --merge --delete-branch';
+  const mergeWrite = 'gh pr merge 42 --repo example/target --merge --delete-branch --match-head-commit "$SAVED_HEAD"';
 
   function executableGhCommands(source: string): string[] {
     // Join continued shell commands before examining executable instructions.
