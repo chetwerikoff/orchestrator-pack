@@ -109,11 +109,39 @@ export interface OperatorPrimaryBindingV1 {
   readonly assignmentGeneration: number;
 }
 
+/** Pre-allocation claim, separate from current assignment authority. */
+export interface WorkerLaunchKey {
+  readonly projectId: string;
+  readonly repository: string;
+  readonly issueNumber: number;
+  readonly role: WorkerAssignmentRole;
+  readonly worktreeName: string;
+}
+export interface WorkerLaunchIntent extends WorkerLaunchKey {
+  /** Exact selected Run for task-create census recovery. */
+  readonly runId?: string;
+  readonly owner: { readonly pid: number; readonly nonce: string; readonly acquiredAt: number };
+  readonly taskId?: string;
+  readonly worktreePath?: string;
+  readonly pendingMutation?: 'task-create' | 'worktree-create' | 'worker-start';
+  /** Exact assignment retained from the first recovery mutation through rebind. */
+  readonly recoveryPredecessor?: WorkerAssignmentExpectation & { readonly bindingKey: string };
+  /** Exact-terminal mutation inputs, written before start for native request replay. */
+  readonly startPlacement?: { readonly terminalId: string; readonly terminalGeneration: string; readonly worktreeSelector: string; readonly retryOf?: string; readonly retryAssignmentId?: string; readonly retryAssignmentGeneration?: number };
+  /** Native provider retry has no terminal or worktree flags; bind its predecessor CAS. */
+  readonly providerRetry?: { readonly dispatchId: string; readonly assignmentId: string; readonly generation: number; readonly worktreeId: string };
+  readonly request?: { readonly mutation: 'task-create' | 'worktree-create' | 'worker-start'; readonly id: string };
+}
+export type WorkerLaunchIntentResult =
+  | { readonly ok: true; readonly intent: WorkerLaunchIntent; readonly recovered: boolean }
+  | { readonly ok: false; readonly reason: string };
+
 export interface WorkerAssignmentStore {
   readonly schema: typeof WORKER_ASSIGNMENT_STORE_SCHEMA;
   readonly revision: number;
   readonly assignments: Readonly<Record<string, WorkerAssignmentRecord>>;
   readonly operatorPrimary?: OperatorPrimaryBindingV1;
+  readonly launchIntents?: Readonly<Record<string, WorkerLaunchIntent>>;
 }
 
 type PublishWorkerAssignmentResult<T extends WorkerAssignmentRecord = WorkerAssignmentRecord> =
@@ -435,6 +463,79 @@ function classifyAssignmentKey(
   return { ok: false, cause: 'unknown_key_format' };
 }
 
+function launchIssueKey(issueNumber: number): string { return String(issueNumber); }
+
+function exactString(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length > 0 && bounded(value, max) === value;
+}
+
+function validLaunchKey(value: unknown): value is WorkerLaunchKey {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const key = value as Partial<WorkerLaunchKey>;
+  return exactString(key.projectId, 80) && exactString(key.repository, 240)
+    && key.repository === key.repository.toLowerCase()
+    && Number.isSafeInteger(key.issueNumber) && Number(key.issueNumber) > 0
+    && parseWorkerAssignmentRole(key.role) !== null
+    && exactString(key.worktreeName, 240) && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(key.worktreeName);
+}
+
+function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
+  if (!validLaunchKey(value)) return false;
+  const intent = value as Partial<WorkerLaunchIntent>;
+  const owner = intent.owner;
+  const request = intent.request;
+  return Boolean(owner && Number.isSafeInteger(owner.pid) && owner.pid > 0
+    && exactString(owner.nonce, 160) && Number.isSafeInteger(owner.acquiredAt) && owner.acquiredAt > 0
+    && (intent.runId === undefined || exactString(intent.runId, 160))
+    && (intent.taskId === undefined || exactString(intent.taskId, 160))
+    && (intent.worktreePath === undefined || (exactString(intent.worktreePath, 4096) && path.isAbsolute(intent.worktreePath)))
+    && (intent.pendingMutation === undefined || ['task-create', 'worktree-create', 'worker-start'].includes(intent.pendingMutation))
+    && (intent.recoveryPredecessor === undefined || (intent.recoveryPredecessor
+      && exactString(intent.recoveryPredecessor.bindingKey, 240)
+      && exactString(intent.recoveryPredecessor.assignmentId, 160)
+      && Number.isSafeInteger(intent.recoveryPredecessor.generation) && intent.recoveryPredecessor.generation > 0
+      && Boolean(intent.taskId)))
+    && (intent.startPlacement === undefined || (intent.startPlacement
+      && exactString(intent.startPlacement.terminalId, 240) && exactString(intent.startPlacement.terminalGeneration, 240)
+      && exactString(intent.startPlacement.worktreeSelector, 4096)
+      && (intent.startPlacement.retryOf === undefined
+        ? intent.startPlacement.retryAssignmentId === undefined && intent.startPlacement.retryAssignmentGeneration === undefined
+        : exactString(intent.startPlacement.retryOf, 240) && exactString(intent.startPlacement.retryAssignmentId, 160)
+          && Number.isSafeInteger(intent.startPlacement.retryAssignmentGeneration) && Number(intent.startPlacement.retryAssignmentGeneration) > 0)))
+    && (intent.providerRetry === undefined || (intent.providerRetry && !intent.startPlacement
+      && exactString(intent.providerRetry.dispatchId, 240) && exactString(intent.providerRetry.assignmentId, 160)
+      && Number.isSafeInteger(intent.providerRetry.generation) && intent.providerRetry.generation > 0
+      && exactString(intent.providerRetry.worktreeId, 4096) && Boolean(intent.worktreePath)))
+    && (request === undefined || (request && ['task-create', 'worktree-create', 'worker-start'].includes(request.mutation)
+      && exactString(request.id, 240))));
+}
+
+function sameLaunchKey(left: WorkerLaunchKey, right: WorkerLaunchKey): boolean {
+  return left.projectId === right.projectId && left.repository === right.repository
+    && left.issueNumber === right.issueNumber && left.role === right.role
+    && left.worktreeName === right.worktreeName;
+}
+
+function sameLaunchOwner(left: WorkerLaunchIntent | undefined, right: WorkerLaunchIntent): boolean {
+  return Boolean(left && sameLaunchKey(left, right)
+    && left.owner.pid === right.owner.pid && left.owner.nonce === right.owner.nonce
+    && left.owner.acquiredAt === right.owner.acquiredAt);
+}
+
+// A valid live PID is never stale merely because of age, as in journal-lock.
+// Permission errors and unknown process state are not positive dead-owner proof.
+function launchOwnerProvenDead(intent: WorkerLaunchIntent): boolean {
+  try { process.kill(intent.owner.pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ESRCH'; }
+}
+
+function withoutLaunchIntent(store: WorkerAssignmentStore, issueNumber: number): WorkerAssignmentStore {
+  const { launchIntents, ...rest } = store;
+  const remaining = { ...launchIntents };
+  delete remaining[launchIssueKey(issueNumber)];
+  return Object.keys(remaining).length ? { ...rest, launchIntents: remaining } : rest;
+}
+
 export function inspectWorkerAssignmentStore(raw: string): WorkerAssignmentStoreInspectResult {
   if (Buffer.byteLength(raw, 'utf8') > MAX_WORKER_ASSIGNMENT_STORE_BYTES) {
     return { ok: false, cause: 'store_too_large' };
@@ -455,6 +556,19 @@ export function inspectWorkerAssignmentStore(raw: string): WorkerAssignmentStore
     const normalized = normalizeOperatorPrimaryBinding(store.operatorPrimary);
     if (!normalized) return { ok: false, cause: 'store_shape_invalid' };
     operatorPrimary = normalized;
+  }
+  let launchIntents: Record<string, WorkerLaunchIntent> | undefined;
+  if (Object.prototype.hasOwnProperty.call(store, 'launchIntents')) {
+    if (!store.launchIntents || typeof store.launchIntents !== 'object' || Array.isArray(store.launchIntents)) {
+      return { ok: false, cause: 'store_shape_invalid' };
+    }
+    const intents = Object.entries(store.launchIntents);
+    if (intents.length > MAX_WORKER_ASSIGNMENTS) return { ok: false, cause: 'store_shape_invalid' };
+    launchIntents = {};
+    for (const [key, value] of intents) {
+      if (!validLaunchIntent(value) || key !== launchIssueKey(value.issueNumber)) return { ok: false, cause: 'store_shape_invalid' };
+      launchIntents[key] = value;
+    }
   }
   const entries = Object.entries(store.assignments);
   if (entries.length > MAX_WORKER_ASSIGNMENTS) {
@@ -478,6 +592,7 @@ export function inspectWorkerAssignmentStore(raw: string): WorkerAssignmentStore
       revision: Number(store.revision),
       assignments,
       ...(operatorPrimary ? { operatorPrimary } : {}),
+      ...(launchIntents && Object.keys(launchIntents).length ? { launchIntents } : {}),
     },
   };
 }
@@ -672,6 +787,7 @@ function migrateWorkerAssignmentStoreLocked(file: string): MigratedStoreResult {
     revision: inspected.store.revision + 1,
     assignments: inspected.store.assignments,
     ...(inspected.store.operatorPrimary ? { operatorPrimary: inspected.store.operatorPrimary } : {}),
+    ...(inspected.store.launchIntents ? { launchIntents: inspected.store.launchIntents } : {}),
   };
   if (Buffer.byteLength(serializeWorkerAssignmentStore(next), 'utf8') > MAX_WORKER_ASSIGNMENT_STORE_BYTES) {
     return untrustedStoreResult('migration_result_too_large');
@@ -697,6 +813,143 @@ export async function migrateWorkerAssignmentStoreIfNeeded(file: string): Promis
         : 'assignment_publish_failed',
     };
   }
+}
+
+// Same ten attempts / 200ms linear backoff as publication (9s cumulative
+// waiting). Release the non-reentrant lock before any owner wait/native effect.
+const LAUNCH_STORE_ATTEMPTS = 10;
+
+export async function acquireWorkerLaunchIntent(
+  file: string, key: WorkerLaunchKey,
+): Promise<WorkerLaunchIntentResult> {
+  if (!validLaunchKey(key)) return { ok: false, reason: 'launch_identity_invalid' };
+  const issueKey = launchIssueKey(key.issueNumber);
+  for (let attempt = 1; attempt <= LAUNCH_STORE_ATTEMPTS; attempt++) {
+    let result: WorkerLaunchIntentResult;
+    try {
+      result = await withCrashRecoverableFileLock<WorkerLaunchIntentResult>(file + '.lock', 1, () => {
+        const migrated = migrateWorkerAssignmentStoreLocked(file);
+        if (!migrated.ok) return migrated;
+        const store = migrated.store;
+        if (!operatorPrimaryStoreMatchesProject(store, key)
+          || Object.values(store.launchIntents ?? {}).some((intent) =>
+            intent.projectId !== key.projectId || intent.repository !== key.repository)) {
+          return { ok: false, reason: 'assignment_store_untrusted' };
+        }
+        const existing = store.launchIntents?.[issueKey];
+        if (existing && !launchOwnerProvenDead(existing)) return { ok: false, reason: 'assignment_store_busy' };
+        // A dead competing-role claim is not proof that its native effects are absent.
+        if (existing && !sameLaunchKey(existing, key)) return { ok: false, reason: 'launch_intent_conflict' };
+        const intent: WorkerLaunchIntent = {
+          ...(existing ?? key),
+          owner: { pid: process.pid, nonce: randomUUID(), acquiredAt: Date.now() },
+        };
+        const next = { ...store, revision: store.revision + 1,
+          launchIntents: { ...store.launchIntents, [issueKey]: intent } };
+        return atomicReplaceReadBack(file, next)
+          ? { ok: true, intent, recovered: Boolean(existing) }
+          : { ok: false, reason: 'launch_intent_write_failed' };
+      });
+    } catch (error) {
+      result = { ok: false, reason: error instanceof Error && error.message === 'journal_busy'
+        ? 'assignment_store_busy' : 'launch_intent_write_failed' };
+    }
+    if (result.ok || result.reason !== 'assignment_store_busy' || attempt === LAUNCH_STORE_ATTEMPTS) return result;
+    await new Promise<void>((resolve) => setTimeout(resolve, 200 * attempt));
+  }
+  return { ok: false, reason: 'assignment_store_busy' };
+}
+
+export function workerLaunchIntentStillCurrent(file: string, expected: WorkerLaunchIntent): boolean {
+  return expected.owner.pid === process.pid
+    && sameLaunchOwner(readWorkerAssignmentStore(file)?.launchIntents?.[launchIssueKey(expected.issueNumber)], expected);
+}
+
+export async function updateWorkerLaunchIntent(
+  file: string, expected: WorkerLaunchIntent,
+  observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath' | 'runId'> & {
+    readonly pendingMutation?: WorkerLaunchIntent['pendingMutation'];
+    readonly request?: WorkerLaunchIntent['request'];
+    readonly startPlacement?: WorkerLaunchIntent['startPlacement'];
+    readonly providerRetry?: WorkerLaunchIntent['providerRetry'];
+    readonly recoveryPredecessor?: WorkerLaunchIntent['recoveryPredecessor'];
+  },
+): Promise<WorkerLaunchIntentResult> {
+  try {
+    return await withCrashRecoverableFileLock<WorkerLaunchIntentResult>(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
+      const migrated = migrateWorkerAssignmentStoreLocked(file);
+      if (!migrated.ok) return migrated;
+      const store = migrated.store;
+      const key = launchIssueKey(expected.issueNumber);
+      const current = store.launchIntents?.[key];
+      if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)) {
+        return { ok: false, reason: 'assignment_stale' };
+      }
+      if ((current.runId && Object.hasOwn(observation, 'runId') && observation.runId !== current.runId)
+        || (current.taskId && Object.hasOwn(observation, 'taskId') && observation.taskId !== current.taskId)
+        || (current.worktreePath && Object.hasOwn(observation, 'worktreePath') && observation.worktreePath !== current.worktreePath)) {
+        return { ok: false, reason: 'launch_identity_changed' };
+      }
+      const predecessor = observation.recoveryPredecessor;
+      if (predecessor) {
+        const row = store.assignments[workerAssignmentKey(current.taskId ?? '', predecessor.bindingKey)];
+        if (!row || !expectationMatches(row, predecessor) || row.issueNumber !== current.issueNumber
+          || row.projectId !== current.projectId || row.repository !== current.repository
+          || row.role !== current.role || row.kind !== 'local'
+          || (current.recoveryPredecessor && (current.recoveryPredecessor.bindingKey !== predecessor.bindingKey
+            || !expectationMatches(row, current.recoveryPredecessor)))) {
+          return { ok: false, reason: 'assignment_stale' };
+        }
+      }
+      const intent: WorkerLaunchIntent = { ...current, ...observation };
+      if (!validLaunchIntent(intent)) return { ok: false, reason: 'launch_identity_invalid' };
+      const next = { ...store, revision: store.revision + 1,
+        launchIntents: { ...store.launchIntents, [key]: intent } };
+      return atomicReplaceReadBack(file, next)
+        ? { ok: true, intent, recovered: false }
+        : { ok: false, reason: 'launch_intent_write_failed' };
+    });
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error && error.message === 'journal_busy'
+      ? 'assignment_store_busy' : 'launch_intent_write_failed' };
+  }
+}
+
+/** Release a newly acquired claim only before any native allocation was
+ * attempted. An interrupted or previously observed effect must stay durable. */
+export async function discardPristineWorkerLaunchIntent(file: string, expected: WorkerLaunchIntent): Promise<boolean> {
+  try {
+    return await withCrashRecoverableFileLock(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
+      const migrated = migrateWorkerAssignmentStoreLocked(file);
+      if (!migrated.ok) return false;
+      const current = migrated.store.launchIntents?.[launchIssueKey(expected.issueNumber)];
+      if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)
+        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement || current.providerRetry || current.recoveryPredecessor) return false;
+      return atomicReplaceReadBack(file, { ...withoutLaunchIntent(migrated.store, current.issueNumber),
+        revision: migrated.store.revision + 1 });
+    });
+  } catch { return false; }
+}
+
+/** Consume our intent on a read-only incumbent-ready rerun without minting
+ * a new assignment generation. Both identities are compared under the lock. */
+export async function completeWorkerLaunchIntent(
+  file: string, expected: WorkerLaunchIntent, assignment: WorkerAssignmentRecord,
+): Promise<boolean> {
+  try {
+    return await withCrashRecoverableFileLock(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
+      const migrated = migrateWorkerAssignmentStoreLocked(file);
+      if (!migrated.ok) return false;
+      const store = migrated.store;
+      const intent = store.launchIntents?.[launchIssueKey(expected.issueNumber)];
+      if (!intent || expected.owner.pid !== process.pid || !sameLaunchOwner(intent, expected)
+        || assignment.issueNumber !== intent.issueNumber || assignment.projectId !== intent.projectId
+        || assignment.repository !== intent.repository || assignment.role !== intent.role
+        || (intent.taskId && intent.taskId !== assignment.taskId)
+        || !sameAssignment(store.assignments[workerAssignmentKey(assignment.taskId, assignment.bindingKey)] ?? null, assignment)) return false;
+      return atomicReplaceReadBack(file, { ...withoutLaunchIntent(store, intent.issueNumber), revision: store.revision + 1 });
+    });
+  } catch { return false; }
 }
 
 function expectationMatches(
@@ -739,6 +992,7 @@ interface PublishWorkerAssignmentInputBase {
   readonly now?: () => Date;
   readonly role: WorkerAssignmentRole;
   readonly delegatedIntegration?: DelegatedIntegrationMarker;
+  readonly launchIntent?: WorkerLaunchIntent;
 }
 
 export function publishCurrentWorkerAssignment(
@@ -795,6 +1049,15 @@ export async function publishCurrentWorkerAssignment(
       if (!migrated.ok) return migrated;
       const store = migrated.store;
 
+      const intent = issueNumber === undefined ? undefined : store.launchIntents?.[launchIssueKey(issueNumber)];
+      if (input.launchIntent || intent) {
+        if (!input.launchIntent || !intent || input.launchIntent.owner.pid !== process.pid
+          || !sameLaunchOwner(intent, input.launchIntent) || intent.projectId !== projectId
+          || intent.repository !== repository || intent.role !== role
+          || intent.taskId !== taskId || input.kind !== 'local') {
+          return { ok: false, reason: 'assignment_stale' } as const;
+        }
+      }
       const replacement = expectedCurrent ? expectedEntry(store, expectedCurrent) : null;
       if (expectedCurrent && !replacement) {
         return { ok: false, reason: 'assignment_stale' } as const;
@@ -868,8 +1131,9 @@ export async function publishCurrentWorkerAssignment(
         revision: store.revision + 1,
         assignments,
         ...(store.operatorPrimary ? { operatorPrimary: store.operatorPrimary } : {}),
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
-      return atomicReplaceReadBack(input.file, next)
+      return atomicReplaceReadBack(input.file, intent ? withoutLaunchIntent(next, intent.issueNumber) : next)
         ? { ok: true, assignment } as const
         : { ok: false, reason: 'assignment_publish_readback_failed' } as const;
     });
@@ -903,6 +1167,9 @@ export async function attachWorkerAssignmentIssueNumber(input: {
       if (!sameAssignment(current ?? null, input.expected)) {
         return { ok: false, reason: 'assignment_stale' } as const;
       }
+      if (store.launchIntents?.[launchIssueKey(input.issueNumber)] && current!.issueNumber !== input.issueNumber) {
+        return { ok: false, reason: 'assignment_stale' } as const;
+      }
       const conflicting = Object.entries(store.assignments).some(([candidateKey, assignment]) =>
         candidateKey !== key && assignment.issueNumber === input.issueNumber);
       if (conflicting) return { ok: false, reason: 'assignment_stale' } as const;
@@ -918,6 +1185,7 @@ export async function attachWorkerAssignmentIssueNumber(input: {
         revision: store.revision + 1,
         assignments: { ...store.assignments, [key]: assignment },
         ...(store.operatorPrimary ? { operatorPrimary: store.operatorPrimary } : {}),
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
       return atomicReplaceReadBack(input.file, next)
         ? { ok: true, assignment } as const
@@ -999,6 +1267,7 @@ export async function setWorkerAssignmentDeadObservationTicks(input: {
         revision: store.revision + 1,
         assignments: { ...store.assignments, [key]: assignment },
         ...(store.operatorPrimary ? { operatorPrimary: store.operatorPrimary } : {}),
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
       return atomicReplaceReadBack(input.file, next)
         ? { ok: true, assignment } as const
@@ -1049,6 +1318,18 @@ export async function retireCurrentWorkerAssignment(input: {
       if (store.operatorPrimary && sameOperatorPrimaryBinding(store.operatorPrimary, protectedBinding)) {
         return { ok: false, reason: 'assignment_protected' } as const;
       }
+      const intent = current.issueNumber === undefined ? undefined : store.launchIntents?.[launchIssueKey(current.issueNumber)];
+      const sameTaskIntent = intent && intent.taskId === current.taskId && intent.projectId === current.projectId
+        && intent.repository === current.repository && intent.role === current.role;
+      // Terminal/gone Dispatch evidence alone cannot distinguish settlement
+      // from the cancellation-to-retry window. Keep its exact CAS predecessor
+      // and unresolved effects even when the recovery owner's process died.
+      const predecessor = intent?.recoveryPredecessor;
+      if (sameTaskIntent && (!launchOwnerProvenDead(intent)
+        || intent.pendingMutation || intent.request
+        || (predecessor?.bindingKey === current.bindingKey && expectationMatches(current, predecessor)))) {
+        return { ok: false, reason: 'assignment_protected' } as const;
+      }
       const assignments: Record<string, WorkerAssignmentRecord> = { ...store.assignments };
       delete assignments[key];
       const next: WorkerAssignmentStore = {
@@ -1056,8 +1337,10 @@ export async function retireCurrentWorkerAssignment(input: {
         revision: store.revision + 1,
         assignments,
         ...(store.operatorPrimary ? { operatorPrimary: store.operatorPrimary } : {}),
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
-      const replaced = atomicReplaceReadBackDetailed(input.file, next);
+      const replaced = atomicReplaceReadBackDetailed(input.file,
+        sameTaskIntent ? withoutLaunchIntent(next, current.issueNumber!) : next);
       if (replaced === 'write_failed' || replaced === 'too_large') {
         return { ok: false, reason: 'assignment_retire_write_failed' } as const;
       }
@@ -1166,6 +1449,7 @@ export async function bindOperatorPrimary(input: {
         revision: store.revision + 1,
         assignments: store.assignments,
         operatorPrimary: binding,
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
       return atomicReplaceReadBack(input.file, next)
         ? { ok: true, binding } as const
@@ -1206,6 +1490,7 @@ export async function retireOperatorPrimary(input: {
         schema: WORKER_ASSIGNMENT_STORE_SCHEMA,
         revision: store.revision + 1,
         assignments: store.assignments,
+        ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
       return atomicReplaceReadBack(input.file, next)
         ? { ok: true, binding: null } as const
