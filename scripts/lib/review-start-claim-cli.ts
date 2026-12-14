@@ -794,6 +794,14 @@ function resolveExisting(input: {
   holderContext?: UnknownRecord;
   takeover?: ExplicitDeadReviewerTakeover;
 }): ClaimResult {
+  // An elected post-exit owner is settling the bound original run, not
+  // starting another one. A covering run is not permission to retire its
+  // claim before delivery/notification confirmation.
+  if (input.existing.holder.surface === POST_EXIT_RECOVERY_SURFACE) {
+    return { acquired: false, reason: 'post_exit_recovery_incumbent_observation_required',
+      holder: input.existing.holder, claim: input.existing, path: input.path,
+      namespace: input.namespace, key: input.existing.key };
+  }
   if (verifiedDeadReviewerClaimTakeover(input)) {
     const terminalPath = moveToTerminal(
       input.namespace, input.path, input.existing, 'dead_foreign_reviewer_reclaimed',
@@ -953,6 +961,46 @@ export function acquireReviewStartClaim(input: {
 function requireClaim(input: ClaimResult): { ok: true; claim: ReviewStartClaimRecord; path: string; namespace: string } | { ok: false; result: UnknownRecord } {
   if (!input?.acquired || !input.claim || !input.path || !input.namespace) return { ok: false, result: { ok: false, reason: 'no_claim' } };
   return { ok: true, claim: input.claim, path: input.path, namespace: input.namespace };
+}
+
+const POST_EXIT_RECOVERY_SURFACE = 'pack-review-post-exit-recovery';
+
+/**
+ * Transfer only the exact dead holder's bound claim, under the same mutex
+ * used by start/complete. Keep its run binding and lifecycle history; rotate
+ * the holder generation before any async source or delivery work.
+ */
+export function acquirePostExitRecoveryClaim(input: {
+  projectId: string;
+  prNumber: number;
+  headSha: string;
+  runId: string;
+  expected: ReviewStartClaimRecord;
+}): ClaimResult {
+  const namespace = resolveReviewStartClaimNamespace({ projectId: input.projectId });
+  const path = claimPath(namespace, input.prNumber, input.headSha);
+  const refused = (): ClaimResult => ({
+    acquired: false, reason: 'post_exit_recovery_incumbent_observation_required', namespace, path,
+  });
+  const elected = withMutex(claimLockDir(namespace, input.prNumber, input.headSha), () => {
+    const read = readClaimRecord(path);
+    const current = read.record;
+    if (!read.ok || !current || current.state !== 'active'
+        || !sameGeneration(current, input.expected)
+        || current.projectNamespace !== input.projectId
+        || current.prNumber !== input.prNumber || current.headSha !== input.headSha
+        || current.boundRunId !== input.runId || current.manualResolutionRequired
+        || current.holder.host.toLowerCase() !== hostname().toLowerCase()
+        || holderLiveness(current).outcome !== 'provably_not_alive') return refused();
+    const record: ReviewStartClaimRecord = {
+      ...current,
+      holder: newHolder(POST_EXIT_RECOVERY_SURFACE, { generation: randomUUID() }),
+      acquiredAtUtc: nowIso(),
+    };
+    atomicWriteJson(path, record);
+    return { acquired: true, recovered: true, claim: record, namespace, path, key: record.key };
+  });
+  return 'acquired' in elected ? elected : refused();
 }
 
 export function testReviewStartClaimOwnership(input: ClaimResult): boolean {
@@ -1313,6 +1361,9 @@ export function reaperSweep(input: { projectId?: string; namespace?: string; rev
     const key = asString(actionRow.key);
     const record = records.find((candidate) => candidate.key === key);
     if (!record) continue;
+    // A recovery claim is completed by exact delivery proof, not visibility.
+    // A subsequent scoped reconcile can elect a new owner if this one dies.
+    if (record.holder.surface === POST_EXIT_RECOVERY_SURFACE) continue;
     const path = claimPath(namespace, record.prNumber, record.headSha);
     const decision = asRecord(actionRow.decision);
     if (decision.action === 'terminalize') {
