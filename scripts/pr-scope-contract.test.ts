@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import {
   resolveIssueNumberForFetch,
 } from './pr-scope-contract.ts';
 import { evaluatePrScope } from './pr-scope-check.ts';
+import { PR_SCOPE_DECLARATION_SCHEMA } from './pr-scope-declaration.ts';
 import { exactClosingIssue } from './worker-smoke-run.ts';
 import { uniqueClosingIssue } from './fleet/fleet-wake.ts';
 import { evaluateMappingPreflight, extractContractSections, collectAuthoritativeReferences } from './lib/reviewer-contract-mapping.ts';
@@ -175,5 +176,54 @@ describe('Issue #2900 reviewer reference set never collapses an unresolved PR bi
   it('a missing or valid binding carries no marker', () => {
     expect(collectAuthoritativeReferences({ prBody: 'Closes #8' } as Parameters<typeof collectAuthoritativeReferences>[0])).toEqual([8]);
     expect(collectAuthoritativeReferences({ prBody: 'no ref' } as Parameters<typeof collectAuthoritativeReferences>[0])).toEqual([]);
+  });
+});
+
+describe('Issue #2978 docs/declarations/ is an implicit Issue root', () => {
+  const issueBody = [
+    '```denylist',
+    'credentials/**',
+    'packages/core/**',
+    'secrets/**',
+    'vendor/**',
+    '```',
+    '```allowed-roots',
+    'scripts/**',
+    '```',
+  ].join('\n');
+
+  function evaluateWithDeclarationRoots(allowedRoots: string[]) {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2978-implicit-root-'));
+    roots.push(root);
+    mkdirSync(join(root, 'docs', 'declarations'), { recursive: true });
+    writeFileSync(
+      join(root, 'docs', 'declarations', '42.pr-scope.json'),
+      JSON.stringify({
+        schema_version: PR_SCOPE_DECLARATION_SCHEMA,
+        issue_number: 42,
+        declared_paths: ['scripts/allowed.ts'],
+        denylist: ['credentials/', 'packages/core/', 'secrets/', 'vendor/'],
+        allowed_roots: allowedRoots,
+      }),
+      'utf8',
+    );
+    return evaluatePrScope({
+      repoRoot: root, prBody: 'Closes #42', issueBody,
+      prPaths: ['scripts/allowed.ts'], degradedMode: false, forkPr: false,
+    });
+  }
+
+  it('passes a declaration listing docs/declarations/ against an Issue that omits it', () => {
+    expect(evaluateWithDeclarationRoots(['docs/declarations/', 'scripts/'])).toMatchObject({
+      ok: true, scopeSource: 'declaration',
+    });
+  });
+
+  it('still fails any other root outside the Issue roots', () => {
+    expect(evaluateWithDeclarationRoots(['docs/', 'docs/declarations/', 'scripts/'])).toMatchObject({
+      ok: false,
+      reason: 'declaration-selection-failed',
+      message: expect.stringContaining('policy-violation'),
+    });
   });
 });

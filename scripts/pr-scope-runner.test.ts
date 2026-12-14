@@ -58,7 +58,10 @@ function buildIssueBody(blockDeclarationArtifacts: boolean): string {
 const implementationIssueBody = buildIssueBody(false);
 const declarationFreeIssueBody = buildIssueBody(true);
 
-function makeRepo(withDeclaration = false): string {
+function makeRepo(
+  withDeclaration = false,
+  declarationRoots: string[] = ['docs/declarations/', 'scripts/'],
+): string {
   const root = mkdtempSync(join(tmpdir(), 'opk-pr-scope-runner-'));
   roots.push(root);
   if (withDeclaration) {
@@ -77,7 +80,7 @@ function makeRepo(withDeclaration = false): string {
             'secrets/',
             'vendor/',
           ],
-          allowed_roots: ['docs/declarations/', 'scripts/'],
+          allowed_roots: declarationRoots,
         },
         null,
         2,
@@ -270,6 +273,37 @@ describe('trusted PR scope runner', () => {
     }
     const runner = readFileSync(join(SCRIPT_DIR, 'pr-scope-runner.ts'), 'utf8');
     expect(runner).not.toContain('resolvePrScopeGuardApplicability');
+  });
+
+  it('treats docs/declarations/ as an implicit Issue root and still rejects other extra roots', () => {
+    const issueWithoutDeclarationRoot = [
+      ['```denylist', 'credentials/**', 'packages/core/**', 'secrets/**', 'vendor/**', '```'].join('\n'),
+      ['```allowed-roots', 'scripts/**', '```'].join('\n'),
+    ].join('\n');
+    const implicit = fakeDependencies({
+      prBody: `Closes #${ISSUE_NUMBER}`,
+      issueBody: issueWithoutDeclarationRoot,
+      diff: fixedDiff(['scripts/allowed.ts']),
+    });
+    expect(
+      runPrScopeRunner(runnerEnv(makeRepo(true)), implicit.deps).result,
+    ).toMatchObject({ ok: true, mode: 'implementation', scopeSource: 'declaration' });
+
+    const widened = fakeDependencies({
+      prBody: `Closes #${ISSUE_NUMBER}`,
+      issueBody: issueWithoutDeclarationRoot,
+      diff: fixedDiff(['scripts/allowed.ts']),
+    });
+    const outcome = runPrScopeRunner(
+      runnerEnv(makeRepo(true, ['docs/', 'docs/declarations/', 'scripts/'])),
+      widened.deps,
+    );
+    expect(outcome.result).toMatchObject({
+      ok: false,
+      reason: 'declaration-selection-failed',
+      message: expect.stringContaining('policy-violation'),
+    });
+    expect(outcome.exitCode).not.toBe(0);
   });
 
   it('fails declaration-backed out-of-scope paths', () => {
