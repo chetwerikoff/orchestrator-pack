@@ -1092,6 +1092,7 @@ function fixture(): Fixture {
 
 function deps(fx: Fixture, overrides: Partial<MergeCleanupDeps> = {}, log: string[] = []): MergeCleanupDeps {
   return {
+    lockPath: join(dirname(fx.primary), 'lifecycle.lock'),
     git: fx.git,
     runner: ({command, args, cwd}) => {
       if (args[0] === 'pr' && args[1] === 'view') return result({ stdout: JSON.stringify({ headRefName: 'finished-worker', state: 'MERGED', headRefOid: fx.head, mergeCommit: { oid: fx.head }, headRepository: { nameWithOwner: 'fixture/example' }, baseRefName: 'main' }) });
@@ -1178,6 +1179,34 @@ describe('runMergeCleanup', () => {
     // the message is sent only after both removals
     expect(log.map((entry) => entry.split(':')[0])).toEqual(['remove', 'remove', 'send']);
     expect(report.order[report.order.length - 1]).toBe('send');
+  });
+
+  it.each(['held', 'unreadable'])('preserves every listed tree, launch copy and ref when lifecycle exclusion is %s', (kind) => {
+    const fx = fixture();
+    const log: string[] = [];
+    const lockPath = join(dirname(fx.primary), 'lifecycle.lock');
+    const lockContents = kind === 'held' ? `${String(process.pid)}\n` : 'malformed owner\n';
+    writeFileSync(lockPath, lockContents, 'utf8');
+    const before = sh(fx.primary, 'worktree', 'list', '--porcelain');
+    const refBefore = sh(fx.primary, 'rev-parse', 'refs/heads/finished-worker').trim();
+    const report = runMergeCleanup(
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 2758, mergeSha: fx.head, orchestratorHandle: 'term_orch' },
+      deps(fx, { lockPath }, log),
+    );
+    const reason = `lifecycle exclusion lock is held or unreadable at ${lockPath}; next: orchestrator verifies the exclusion owner/state and retries exact listed cleanup after it is available`;
+    expect(report.trees).toEqual([fx.manager, fx.smoke].map(path => ({ path, status: 'preserved', reason })));
+    expect(report.blockers).toEqual([fx.manager, fx.smoke].map(path => `${path}: ${reason}`));
+    expect(report.message).toBe(`CLEANUP_BLOCKED 2758 ${fx.head} merged; ${report.blockers.join(' | ')}`);
+    expect(report.delivery.ok).toBe(true);
+    expect(report.order).toEqual(['send']);
+    expect(log).toEqual([`send:term_orch:${report.message}`]);
+    for (const path of [fx.manager, fx.smoke]) {
+      expect(readFileSync(join(path, '.env'), 'utf8')).toBe('SECRET=1\n');
+      expect(readFileSync(join(path, LOCAL_CONFIG), 'utf8')).toBe('{"a":1}\n');
+    }
+    expect(sh(fx.primary, 'worktree', 'list', '--porcelain')).toBe(before);
+    expect(sh(fx.primary, 'rev-parse', 'refs/heads/finished-worker').trim()).toBe(refBefore);
+    expect(readFileSync(lockPath, 'utf8')).toBe(lockContents);
   });
 
   it('preserves a held tree and reports the exact blocker instead of MERGED', () => {

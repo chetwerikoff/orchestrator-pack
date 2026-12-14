@@ -6,6 +6,7 @@ import { removeLaunchCopies, type GitResult, type GitRunner, type LaunchCopyResu
 import { branchDecision, proveListedCleanupTarget, type BranchDecision, type CommandRunner } from '../worktree-teardown.ts';
 import { runProcessSync } from '../kernel/subprocess.ts';
 import { collectProcessCensus } from './operations.ts';
+import { acquireLifecycleExclusion, DEFAULT_WORKTREE_LIFECYCLE_EXCLUSION_PATH, releaseLifecycleExclusion } from './exclusion.ts';
 import { classifyPromptSendReceipt, promptSendArgv } from '../orca-runtime/send-receipt.ts';
 import { resolveOrcaExecutable } from '../orca-runtime/native.ts';
 
@@ -61,6 +62,7 @@ export interface MergeCleanupDeps {
   readonly send: (handle: string, text: string) => { readonly ok: boolean; readonly detail: string };
   readonly exists?: (path: string) => boolean;
   readonly canonical?: (path: string) => string;
+  readonly lockPath?: string;
 }
 
 export interface MergeCleanupInput {
@@ -202,65 +204,85 @@ export function runMergeCleanup(input: MergeCleanupInput, deps: MergeCleanupDeps
   const trees: ListedTreeResult[] = [];
   const seen = new Set<string>();
 
-  for (const raw of input.listed) {
-    const path = canonical(raw);
-    if (seen.has(path)) continue;
-    seen.add(path);
-    let inventory: Map<string, GitWorktreeRow>;
-    try {
-      inventory = listedGitRows(deps.git, canonical);
-      if (inventory.keys().next().value !== primary) throw new TypeError('selected primary repository does not match Git inventory');
-    } catch (error) {
-      trees.push({ path, status: 'preserved', reason: oneLine(error instanceof Error ? error.message : String(error)) });
-      continue;
-    }
-    if (path === primary) {
-      trees.push({ path, status: 'preserved', reason: 'named path is the primary checkout; never removed' });
-      continue;
-    }
-    const caller = canonical(process.cwd());
-    if (path === own || caller === path || caller.startsWith(`${path}/`)) {
-      trees.push({ path, status: 'excluded_own_worktree', reason: 'merge agent own worktree; orchestrator removes it after the agent stops' });
-      continue;
-    }
-    if (!inventory.has(path)) {
-      if (exists(path)) {
-        trees.push({ path, status: 'preserved', reason: 'path exists but is not a git worktree of this repository' });
-      } else {
-        trees.push({ path, status: 'preserved', reason: 'path already absent but associated ref binding is unproven; next: orchestrator verifies the previously captured exact ref and inventories' });
+  const lockPath = deps.lockPath ?? DEFAULT_WORKTREE_LIFECYCLE_EXCLUSION_PATH;
+  let lock: ReturnType<typeof acquireLifecycleExclusion> = null;
+  let lockFailure = `lifecycle exclusion lock is held or unreadable at ${lockPath}`;
+  try {
+    lock = acquireLifecycleExclusion(lockPath);
+  } catch (error) {
+    lockFailure = `lifecycle exclusion acquisition failed at ${lockPath}: ${oneLine(error instanceof Error ? error.message : String(error))}`;
+  }
+  const lockRefusal = `${lockFailure}; next: orchestrator verifies the exclusion owner/state and retries exact listed cleanup after it is available`;
+
+  // Share continuation/ordinary teardown exclusion through the final target read-back.
+  try {
+    for (const raw of input.listed) {
+      const path = canonical(raw);
+      if (seen.has(path)) continue;
+      seen.add(path);
+      if (!lock) {
+        trees.push({ path, status: 'preserved', reason: lockRefusal });
+        continue;
       }
-      continue;
+      let inventory: Map<string, GitWorktreeRow>;
+      try {
+        inventory = listedGitRows(deps.git, canonical);
+        if (inventory.keys().next().value !== primary) throw new TypeError('selected primary repository does not match Git inventory');
+      } catch (error) {
+        trees.push({ path, status: 'preserved', reason: oneLine(error instanceof Error ? error.message : String(error)) });
+        continue;
+      }
+      if (path === primary) {
+        trees.push({ path, status: 'preserved', reason: 'named path is the primary checkout; never removed' });
+        continue;
+      }
+      const caller = canonical(process.cwd());
+      if (path === own || caller === path || caller.startsWith(`${path}/`)) {
+        trees.push({ path, status: 'excluded_own_worktree', reason: 'merge agent own worktree; orchestrator removes it after the agent stops' });
+        continue;
+      }
+      if (!inventory.has(path)) {
+        if (exists(path)) {
+          trees.push({ path, status: 'preserved', reason: 'path exists but is not a git worktree of this repository' });
+        } else {
+          trees.push({ path, status: 'preserved', reason: 'path already absent but associated ref binding is unproven; next: orchestrator verifies the previously captured exact ref and inventories' });
+        }
+        continue;
+      }
+
+      order.push(`cleanup:${path}`);
+      try {
+        trees.push(cleanupOneTree(path, primary, inventory.get(path)!, input, deps, exists, canonical));
+      } catch (error) {
+        // One tree failing never silences the coordinator report or stops independent trees.
+        trees.push({
+          path,
+          status: 'preserved',
+          reason: `cleanup could not be completed: ${oneLine(error instanceof Error ? error.message : String(error))}; next: orchestrator verifies and reconciles the exact residual`,
+        });
+      }
     }
 
-    order.push(`cleanup:${path}`);
-    try {
-      trees.push(cleanupOneTree(path, primary, inventory.get(path)!, input, deps, exists, canonical));
-    } catch (error) {
-      // One tree failing never silences the coordinator report or stops independent trees.
-      trees.push({
-        path,
-        status: 'preserved',
-        reason: `cleanup could not be completed: ${oneLine(error instanceof Error ? error.message : String(error))}; next: orchestrator verifies and reconciles the exact residual`,
-      });
+    // Re-read every removed target immediately before delivering the aggregate result.
+    for (let index = 0; index < trees.length; index += 1) {
+      const tree = trees[index]!;
+      if (tree.status !== 'removed') continue;
+      try {
+        const inventory = listedGitRows(deps.git, canonical);
+        const runtime = deps.orcaState(tree.path);
+        const ref = tree.branch ? deps.runner({ command: 'git', args: ['-C', primary, 'rev-parse', '--verify', '--quiet', `refs/heads/${tree.branch}`] }) : null;
+        if (inventory.has(tree.path) || exists(tree.path) || runtime.known || runtime.agents > 0 || runtime.terminals > 0
+          || deps.holders(tree.path).holders > 0 || (ref && (ref.ok || ref.outcome !== 'exit' || ref.exitCode !== 1))) {
+          trees[index] = { ...tree, status: 'preserved', reason: `final read-back found residual tree, pane, holder or ref ${tree.branch ?? '(detached)'}; next: orchestrator reconciles the exact residual` };
+        }
+      } catch (error) {
+        trees[index] = { ...tree, status: 'preserved', reason: `final read-back unverified: ${oneLine(error instanceof Error ? error.message : String(error))}; next: orchestrator verifies the exact residual` };
+      }
     }
+  } finally {
+    if (lock) releaseLifecycleExclusion(lockPath, lock);
   }
 
-  // Re-read every removed target immediately before delivering the aggregate result.
-  for (let index = 0; index < trees.length; index += 1) {
-    const tree = trees[index]!;
-    if (tree.status !== 'removed') continue;
-    try {
-      const inventory = listedGitRows(deps.git, canonical);
-      const runtime = deps.orcaState(tree.path);
-      const ref = tree.branch ? deps.runner({ command: 'git', args: ['-C', primary, 'rev-parse', '--verify', '--quiet', `refs/heads/${tree.branch}`] }) : null;
-      if (inventory.has(tree.path) || exists(tree.path) || runtime.known || runtime.agents > 0 || runtime.terminals > 0
-        || deps.holders(tree.path).holders > 0 || (ref && (ref.ok || ref.outcome !== 'exit' || ref.exitCode !== 1))) {
-        trees[index] = { ...tree, status: 'preserved', reason: `final read-back found residual tree, pane, holder or ref ${tree.branch ?? '(detached)'}; next: orchestrator reconciles the exact residual` };
-      }
-    } catch (error) {
-      trees[index] = { ...tree, status: 'preserved', reason: `final read-back unverified: ${oneLine(error instanceof Error ? error.message : String(error))}; next: orchestrator verifies the exact residual` };
-    }
-  }
   const blockers = trees
     .filter((tree) => tree.status === 'preserved')
     .map((tree) => `${tree.path}: ${tree.reason ?? 'preserved'}`);
