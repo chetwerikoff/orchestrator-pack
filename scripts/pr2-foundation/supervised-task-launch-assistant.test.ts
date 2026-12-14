@@ -13,6 +13,7 @@ import { OrcaRuntimeAdapter, openCodeControlFromCommand } from '../orca-runtime/
 import { lastFleetParkedLine, ownPaneOutcome } from '../fleet/fleet-sweep.ts';
 import type { OrcaJsonResponse } from '../orca-runtime/native.ts';
 import type { RuntimeAdapter, RuntimeWorker } from '../runtime/contracts.ts';
+import { collectProcessCensus, type ProcIo } from '../worktree-lifecycle/operations.ts';
 import { readTerminalGoneDispatch, runSupervisedWorkerStart, type SupervisedWorkerStartResult } from './supervised-worker-start.ts';
 import { installManagerPushGuard, restoreManagerPushGuardForClaude, runPrePush } from './manager-push-guard.ts';
 import {
@@ -75,6 +76,57 @@ import {
   withMergeExecutorProfileDefaults,
 } from '../executor-profile-policy.ts';
 import { executorProfileStorePath, overlayExecutorProfileEnv, readExecutorProfileStore } from '../executor-profile-store.ts';
+
+// Synthetic /proc data shared by the census and the full not_sent retry.
+// No native process, actual /proc read or filesystem permission assumption.
+function foregroundPaneProcFixture(target: string, terminalId: string) {
+  const procRoot = join(target, 'synthetic-proc');
+  const shellPid = 101, childPid = 102;
+  const kernelStat = (pid: number, ppid: number, pgrp: number, session: number,
+    tty: number, tpgid: number, starttime: string) =>
+    pid + ' (fixture) ' + ['S', ppid, pgrp, session, tty, tpgid, ...Array(13).fill(0), starttime, ...Array(30).fill(0)].join(' ');
+  const shellStat = (overrides: Partial<{ ppid: number; pgrp: number; session: number; tty: number; tpgid: number; starttime: string }> = {}) => {
+    const stat = { ppid: 1, pgrp: shellPid, session: shellPid, tty: 34817, tpgid: childPid, starttime: '100', ...overrides };
+    return kernelStat(shellPid, stat.ppid, stat.pgrp, stat.session, stat.tty, stat.tpgid, stat.starttime);
+  };
+  const childStat = (overrides: Partial<{ ppid: number; pgrp: number; session: number; tty: number; tpgid: number; starttime: string }> = {}) => {
+    const stat = { ppid: shellPid, pgrp: childPid, session: shellPid, tty: 34817, tpgid: childPid, starttime: '200', ...overrides };
+    return kernelStat(childPid, stat.ppid, stat.pgrp, stat.session, stat.tty, stat.tpgid, stat.starttime);
+  };
+  const errno = (code: string) => Object.assign(new Error(code), { code });
+  const files = new Map<string, string | Error>([
+    ['101/stat', shellStat()], ['102/stat', childStat()],
+    ['101/environ', 'ORCA_TERMINAL_HANDLE=' + terminalId + '\0'],
+    ['102/environ', errno('EACCES')],
+  ]);
+  let deniedEnvironReads = 0;
+  const read: ProcIo['readFileSync'] = (path) => {
+    const key = path.match(/\/(\d+\/(?:stat|environ))$/u)?.[1];
+    const value = key === undefined ? undefined : files.get(key);
+    if (value instanceof Error) {
+      if (key === '102/environ' && (value as NodeJS.ErrnoException).code === 'EACCES') deniedEnvironReads += 1;
+      throw value;
+    }
+    if (value === undefined) throw errno('ENOENT');
+    return value;
+  };
+  const io: ProcIo = {
+    readdirSync: (path) => {
+      if (path === '/proc') return ['101', '102'];
+      if (path === '/proc/102/fd') throw errno('EACCES');
+      throw new Error('unexpected synthetic readdir: ' + path);
+    },
+    readFileSync: read,
+    readlinkSync: (path) => {
+      if (path === '/proc/101/cwd') return realpathSync(target);
+      if (path === '/proc/102/cwd') throw errno('EACCES');
+      throw new Error('unexpected synthetic readlink: ' + path);
+    },
+  };
+  return { procRoot, files, shellStat, childStat, read, errno,
+    deniedEnvironReads: () => deniedEnvironReads,
+    census: (path: string) => collectProcessCensus(path, io).processes };
+}
 
 describe('Issue #2754 AC5 serialized worktree restoration', () => {
   it('Issue #2810 filters foreign native rows before actual adapter identity normalization, retaining complete-list and target proof', async () => {
@@ -162,71 +214,100 @@ describe('Issue #2754 AC5 serialized worktree restoration', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('Issue #2982 proves process ownership by exact environment or kernel ancestry, failing closed on unknown rows', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'opk-2982-proc-evidence-'));
-    const procRoot = join(root, 'proc');
+  it('Issue #2984 admits the EACCES foreground direct child selected via ppid by the real census', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2984-proc-evidence-'));
     const atTarget: RuntimeWorker = { ...worker, workspacePath: root };
     const placement = { terminalId: atTarget.identity.id, terminalGeneration: atTarget.identity.generation };
     const adapter: RuntimeAdapter = { ...runtimeAdapter(), listWorkersAsync: async () => ({ status: 'ok', value: [atTarget] }) };
-    const fakeProcess = (pid: number, ppid: number, environ?: string) => {
-      const dir = join(procRoot, String(pid));
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'stat'), pid + ' (fixture) ' + ['S', String(ppid), ...Array(17).fill('0'), '123'].join(' '));
-      if (environ !== undefined) writeFileSync(join(dir, 'environ'), environ);
-    };
-    const observe = (rows: readonly unknown[]) =>
-      observeQuiescentRestoreCensus(adapter, root, () => rows, 'linux', placement, procRoot);
+    const fixture = foregroundPaneProcFixture(root, placement.terminalId);
     try {
-      fakeProcess(101, 1, 'ORCA_TERMINAL_HANDLE=' + placement.terminalId + '\0');
-      fakeProcess(102, 101, 'OTHER=fixture\0');
-      fakeProcess(103, 1, 'ORCA_TERMINAL_HANDLE=' + placement.terminalId + '-foreign\0');
-      fakeProcess(104, 101); // Unreadable selected environ, despite a proven parent.
-      expect(await observe([{ pid: 101, starttime: '123' }, { pid: 102, ppid: 1 }]))
-        .toEqual({ status: 'ok', value: true });
-      expect(await observe([{ pid: 102 }])).toEqual({ status: 'ok', value: true });
-      expect(await observe([{ pid: 101 }, { pid: 103 }, { pid: 104 }, { pid: '101' }, null, { pid: 101, starttime: 'stale' }]))
-        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained', evidence: { processCount: 5 } });
+      const rows = fixture.census(root);
+      expect(rows).toEqual([
+        { pid: 101, ppid: 1, starttime: '100', cwd: realpathSync(root) },
+        { pid: 102, ppid: 101, starttime: '200', cwd: null, cwdDenied: true, fdDenied: true },
+      ]);
+      // This is the previously refused two-row topology: the child environ
+      // read throws EACCES, but the kernel's foreground-parent proof is intact.
+      expect(await observeQuiescentRestoreCensus(adapter, root, fixture.census, 'linux', placement,
+        fixture.procRoot, fixture.read)).toEqual({ status: 'ok', value: true });
+      expect(fixture.deniedEnvironReads()).toBe(1);
+      fixture.files.set('102/environ', 'OTHER=fixture\0');
+      expect(await observeQuiescentRestoreCensus(adapter, root, fixture.census, 'linux', placement,
+        fixture.procRoot, fixture.read)).toEqual({ status: 'ok', value: true });
+      fixture.files.set('102/environ', 'ORCA_TERMINAL_HANDLE=foreign\0');
+      expect(await observeQuiescentRestoreCensus(adapter, root, fixture.census, 'linux', placement,
+        fixture.procRoot, fixture.read)).toMatchObject({ status: 'continue',
+          cause: 'worktree_restore_target_process_retained', evidence: { processCount: 1 } });
+      fixture.files.set('102/environ', fixture.errno('EACCES'));
+      expect(await observeQuiescentRestoreCensus({ ...adapter, listWorkersAsync: async () => ({
+        status: 'ok', value: [atTarget, { ...atTarget, identity: { ...atTarget.identity, id: 'term-extra' } }],
+      }) }, root, fixture.census, 'linux', placement, fixture.procRoot, fixture.read))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+      expect(await observeQuiescentRestoreCensus(adapter, root, fixture.census, 'linux', undefined,
+        fixture.procRoot, fixture.read)).toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it.skipIf(process.platform !== 'linux')('Issue #2982 accepts only the admitted pane in the real Linux process census', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'opk-2982-real-census-'));
-    const terminalId = 'term-admitted-pane-' + randomUUID();
-    const terminalGeneration = 'gen-admitted-pane';
-    const placement = { terminalId, terminalGeneration };
-    const atTarget: RuntimeWorker = { ...worker, workspacePath: root,
-      identity: { ...worker.identity, id: terminalId, generation: terminalGeneration } };
+  it.each([
+    'stale-child', 'reparented-child', 'unrelated-child', 'background-child', 'not-group-leader',
+    'different-tty', 'no-tty', 'different-session', 'no-session', 'changed-parent-foreground',
+    'conflicting-handle', 'duplicate-conflicting-handle', 'absent-parent-handle', 'conflicting-parent-handle',
+    'unreadable-parent-environ', 'missing-parent-stat', 'malformed-child-stat', 'wrong-stat-pid',
+    'malformed-parent-stat', 'missing-child-starttime', 'malformed-row-pid', 'missing-row-ppid',
+    'parent-newer-than-child', 'missing-child-environ', 'child-stat-race', 'parent-stat-race',
+  ] as const)('Issue #2984 refuses %s without stable exact ownership', async (scenario) => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2984-refuse-'));
+    const atTarget: RuntimeWorker = { ...worker, workspacePath: root };
+    const placement = { terminalId: atTarget.identity.id, terminalGeneration: atTarget.identity.generation };
     const adapter: RuntimeAdapter = { ...runtimeAdapter(), listWorkersAsync: async () => ({ status: 'ok', value: [atTarget] }) };
-    const children: { controller: AbortController; completed: ReturnType<typeof runProcess> }[] = [];
-    const start = (handle: string) => new Promise<void>((resolve, reject) => {
-      const controller = new AbortController();
-      const completed = runProcess({
-        command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'],
-        cwd: root, env: { ORCA_TERMINAL_HANDLE: handle }, inheritParentEnv: true,
-        signal: controller.signal, onSpawn: () => resolve(),
-      });
-      children.push({ controller, completed });
-      // Fail promptly if the helper settles before onSpawn rather than hanging on readiness.
-      void completed.then(result => reject(new Error(`fixture process ended before readiness: ${result.error ?? result.outcome}`)), reject);
-    });
+    const fixture = foregroundPaneProcFixture(root, placement.terminalId);
     try {
-      await start(terminalId);
-      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux', placement))
-        .toEqual({ status: 'ok', value: true });
-      await start('term-foreign-pane');
-      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux', placement))
-        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained', evidence: { processCount: 1 } });
-      expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux'))
-        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
-    } finally {
-      for (const { controller } of children) controller.abort();
-      const settled = await Promise.allSettled(children.map(({ completed }) => completed));
-      rmSync(root, { recursive: true, force: true });
-      for (const result of settled) {
-        if (result.status === 'rejected') throw result.reason;
-        if (result.value.error) throw new Error(result.value.error);
+      const child = fixture.census(root).find(row => row.pid === 102)!;
+      expect(child).toMatchObject({ ppid: 101, starttime: '200', cwdDenied: true });
+      let selected: unknown = child;
+      switch (scenario) {
+        case 'stale-child': fixture.files.set('102/stat', fixture.childStat({ starttime: '201' })); break;
+        case 'reparented-child': fixture.files.set('102/stat', fixture.childStat({ ppid: 1 })); break;
+        case 'unrelated-child':
+          fixture.files.set('102/stat', fixture.childStat({ ppid: 77 }));
+          selected = { ...child, ppid: 77 }; break;
+        case 'background-child': fixture.files.set('102/stat', fixture.childStat({ tpgid: 101 })); break;
+        case 'not-group-leader': fixture.files.set('102/stat', fixture.childStat({ pgrp: 101, tpgid: 101 })); break;
+        case 'different-tty': fixture.files.set('102/stat', fixture.childStat({ tty: 34818 })); break;
+        case 'no-tty':
+          fixture.files.set('102/stat', fixture.childStat({ tty: 0 }));
+          fixture.files.set('101/stat', fixture.shellStat({ tty: 0 })); break;
+        case 'different-session': fixture.files.set('102/stat', fixture.childStat({ session: 103 })); break;
+        case 'no-session': fixture.files.set('102/stat', fixture.childStat({ session: 0 })); break;
+        case 'changed-parent-foreground': fixture.files.set('101/stat', fixture.shellStat({ tpgid: 101 })); break;
+        case 'conflicting-handle': fixture.files.set('102/environ', 'ORCA_TERMINAL_HANDLE=foreign\0'); break;
+        case 'duplicate-conflicting-handle': fixture.files.set('102/environ',
+          'ORCA_TERMINAL_HANDLE=' + placement.terminalId + '\0ORCA_TERMINAL_HANDLE=foreign\0'); break;
+        case 'absent-parent-handle': fixture.files.set('101/environ', 'OTHER=fixture\0'); break;
+        case 'conflicting-parent-handle': fixture.files.set('101/environ', 'ORCA_TERMINAL_HANDLE=foreign\0'); break;
+        case 'unreadable-parent-environ': fixture.files.set('101/environ', fixture.errno('EACCES')); break;
+        case 'missing-parent-stat': fixture.files.delete('101/stat'); break;
+        case 'malformed-child-stat': fixture.files.set('102/stat', '102 (fixture) S 101'); break;
+        case 'wrong-stat-pid': fixture.files.set('102/stat', fixture.childStat().replace(/^102 /u, '999 ')); break;
+        case 'malformed-parent-stat': fixture.files.set('101/stat', '101 (fixture) S'); break;
+        case 'missing-child-starttime': selected = { ...child, starttime: undefined }; break;
+        case 'malformed-row-pid': selected = { ...child, pid: '102' }; break;
+        case 'missing-row-ppid': selected = { ...child, ppid: undefined }; break;
+        case 'parent-newer-than-child': fixture.files.set('101/stat', fixture.shellStat({ starttime: '201' })); break;
+        case 'missing-child-environ': fixture.files.delete('102/environ'); break;
       }
-    }
+      const read: ProcIo['readFileSync'] = (path, encoding) => {
+        const value = fixture.read(path, encoding);
+        if (path.endsWith('/101/environ')) {
+          if (scenario === 'child-stat-race') fixture.files.set('102/stat', fixture.childStat({ ppid: 1 }));
+          if (scenario === 'parent-stat-race') fixture.files.set('101/stat', fixture.shellStat({ starttime: '101' }));
+        }
+        return value;
+      };
+      expect(await observeQuiescentRestoreCensus(adapter, root, () => [selected], 'linux', placement,
+        fixture.procRoot, read)).toMatchObject({ status: 'continue',
+          cause: 'worktree_restore_target_process_retained', evidence: { processCount: 1 } });
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it.each(['same-task', 'new-task', 'failed-same-task'] as const)('Issue #2810 restoration admission before effects: %s', async (mode) => {
@@ -10440,6 +10521,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       const notSent = scenario.startsWith('not-sent');
       if (notSent) mkdirSync(path, { recursive: true });
       let rerunning = false;
+      let retryCensusCount = 0;
+      const retryProc = foregroundPaneProcFixture(path, nextWorker.identity.id);
       let creates = 0;
       let createdCommand = '';
       const nativeTerminal = () => ({ handle: nextWorker.identity.id, incarnationId: nextWorker.identity.generation,
@@ -10569,6 +10652,11 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
           terminalId: nextWorker.identity.id, terminalGeneration: nextWorker.identity.generation,
         });
         if (rerunning && scenario === 'not-sent-stale-tuple') expect(admittedPlacement).toBeUndefined();
+        if (rerunning && scenario === 'not-sent') {
+          retryCensusCount += 1;
+          return observeQuiescentRestoreCensus(listed, selected, retryProc.census, 'linux',
+            admittedPlacement, retryProc.procRoot, retryProc.read);
+        }
         return observeQuiescentRestoreCensus(listed, selected,
           () => rerunning && scenario === 'not-sent-process' ? [{ pid: 15 }] : [], 'linux', admittedPlacement, join(selected, 'missing-proc'));
       };
@@ -10640,6 +10728,10 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
         expect(creates).toBe(1);
         if (scenario === 'not-sent') {
+          // Predecessor preparation, early restore, and final restore each see
+          // the same admitted shell and EACCES foreground child before reuse.
+          expect(retryCensusCount).toBe(3);
+          expect(retryProc.deniedEnvironReads()).toBe(3);
           expect(again, JSON.stringify(again)).toMatchObject({ outcome: 'ready', resources: {
             taskId, dispatchId: successor, worktreeId: id, worktreePath: path, terminal: nextWorker.identity,
           } });
