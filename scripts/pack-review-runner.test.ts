@@ -3746,7 +3746,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       fixtureRequiredStatusWriter: async (request: { state: string; context: string }) => { statuses.push(request); },
       fixtureRequiredStatusReader: async (_headSha: string) => statuses.at(-1)?.state,
     };
-    return { input, options, authority, run, transports, read, statuses, frozenBody };
+    return { input, options, authority, run, transports, read, statuses, frozenBody, sourcePayload };
   }
 
   // Strict-descendant status recovery cases now carry a preflight snapshot of
@@ -3856,7 +3856,9 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         repository: f.input.repoSlug, prNumber, headSha: toSha,
         runId: delta.run.id, slotId: slot.slotId, invocationId,
       };
-      const sourceBody = formatPackGptSourceCommentEnvelope(commentIdentity, 'NO_FINDINGS');
+      const sourceReply = findings.length > 0
+        ? JSON.stringify({ findings: [JSON.parse(f.sourcePayload).findings[0]] }) : 'NO_FINDINGS';
+      const sourceBody = formatPackGptSourceCommentEnvelope(commentIdentity, sourceReply);
       return {
         slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'terminal' as const,
         invocationId, attemptOrdinal: 1,
@@ -3883,7 +3885,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const deltaReviewUrl = `https://github.com/${f.input.repoSlug}/pull/${prNumber}#pullrequestreview-${deltaReviewId}`;
     const deltaFindings = verdict === 'findings'
       ? [{ ...deltaFinding, sourceSlotId: sourceSlots[0]!.slotId }] : [];
-    setPackReviewRunTerminal(delta.run.id, 'up_to_date', {
+    setPackReviewRunTerminal(delta.run.id, verdict === 'findings' ? 'changes_requested' : 'up_to_date', {
       reviewVerdict: verdict, findingCount: deltaFindings.length, findings: deltaFindings,
       ...(delivered ? {
         githubReviewId: deltaReviewId, githubReviewUrl: deltaReviewUrl,
@@ -3891,7 +3893,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         githubReviewReconciliation: {
           schemaVersion: 1 as const, event: 'COMMENT' as const, phase: 'complete' as const,
           actorLogin: 'chetwerikoff',
-          commentBody: `## Pack review — no findings\n\nRun: \`${delta.run.id}\`\nHead: \`${toSha}\`\n`,
+          commentBody: `## Pack review — ${verdict === 'findings' ? 'findings' : 'no findings'}\n\nRun: \`${delta.run.id}\`\nHead: \`${toSha}\`\n`,
           commentReviewId: deltaReviewId, commentReviewUrl: deltaReviewUrl,
           pendingDismissalReviewIds: [], dismissedReviewIds: [],
           preparedAtUtc: '2026-10-14T01:00:00Z', updatedAtUtc: '2026-10-14T01:00:00Z',
@@ -3905,7 +3907,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       deliveryOutcomes: delivered ? {
         githubComment: {
           state: 'succeeded', recordedAtUtc: new Date().toISOString(),
-          reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.run.id,
+          reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.run.id + ':' + toSha,
         },
       } : {},
     }, f.options);
@@ -5036,7 +5038,8 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const g = finalCapDeltaBoundGraph('linear');
     const body = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
     const f = fixture({ frozenBodyOverride: body, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout,
-      scopeType: 'quality' });
+      scopeType: 'quality', scopePath: 'feature.txt',
+      summary: 'Synthetic blocking quality finding: review a missing validation on the feature path.' });
     const original = authenticateFinalCapOriginal(f);
     const head = mode === 'H1' ? g.h1 : g.h2;
     const delta = mode === 'delta' ? completeFinalCapDelta(f, head, body, g.h1, undefined, 'findings') : undefined;
@@ -5044,8 +5047,8 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     expect(code).toBeDefined();
     const stateRoot = join(f.options.storeRoot, 'class-b-triage');
     process.env.ORCHESTRATOR_PACK_STATE_ROOT = stateRoot;
-    const finding = { id: code, title: 'Synthetic quality finding', body: 'Synthetic finding body',
-      prNumber, headSha: head, status: 'open', severity: 'blocking' };
+    const journalFinding = (delta?.findings[0] ?? original.findings[0]) as Record<string, unknown>;
+    const finding = { ...journalFinding, id: code, prNumber, headSha: head, status: 'open' };
     function adjudicate(verdict: 'DEFER' | 'BLOCK') {
       const call = (command: string, data: Record<string, unknown>) => {
         const result = runProcessSync({ command: process.execPath,
