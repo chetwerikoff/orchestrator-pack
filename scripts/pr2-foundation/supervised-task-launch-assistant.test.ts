@@ -138,6 +138,17 @@ describe('Issue #2754 AC5 serialized worktree restoration', () => {
         .toMatchObject({ status: 'continue', cause: 'worktree_restore_terminal_identity_invalid' });
       const retained = await observeQuiescentRestoreCensus(native([atTarget]), root, () => [], 'linux');
       expect(retained).toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+      const placement = { terminalId: atTarget.identity.id, terminalGeneration: atTarget.identity.generation };
+      expect(await observeQuiescentRestoreCensus(native([atTarget]), root, () => [], 'linux', placement))
+        .toEqual({ status: 'ok', value: true });
+      expect(await observeQuiescentRestoreCensus(native([atTarget]), root, () => [], 'linux',
+        { ...placement, terminalGeneration: 'stale' }))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+      expect(await observeQuiescentRestoreCensus(native([atTarget, { ...atTarget, identity: { ...atTarget.identity, id: 'term-other' } }]),
+        root, () => [], 'linux', placement))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+      expect(await observeQuiescentRestoreCensus(native([atTarget]), root, () => [{ pid: 15 }], 'linux', placement))
+        .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained' });
       const process = await observeQuiescentRestoreCensus(native([]), root,
         () => [{ pid: 15, ppid: 1, starttime: '1', cwd: root }], 'linux');
       expect(process).toMatchObject({ status: 'continue', cause: 'worktree_restore_target_process_retained' });
@@ -10346,10 +10357,12 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
     ['exact', 'gone-ready'], ['provider', 'gone-ready'], ['exact', 'live-failed'], ['provider', 'live-failed'],
     ['exact', 'native-refused'], ['provider', 'native-refused'], ['exact', 'admission-failed'],
     ['exact', 'live-ready'], ['provider', 'live-ready'],
+    ['exact', 'not-sent'], ['exact', 'not-sent-foreign-terminal'], ['exact', 'not-sent-stale-generation'],
+    ['exact', 'not-sent-process'], ['exact', 'not-sent-stale-tuple'],
   ] as const)('%s / %s', async (route, scenario) => {
     const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac4-'));
     try {
-      const env = { ...profileEnv(), OPK_BASE_DIR: root };
+      const env = { ...profileEnv(), OPK_BASE_DIR: root, OPK_WAKE_SUPERVISOR_STATE_DIR: root };
       const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
       const file = resolveWorkerAssignmentStorePath(key.projectId, env);
       const taskId = 'task-1', predecessor = 'dispatch-old', successor = 'dispatch-new', id = 'repo::native-worktree';
@@ -10357,8 +10370,31 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       const oldWorker: RuntimeWorker = { ...worker, workspacePath: path, identity: { runtime: 'orca', id: 'term-old', generation: 'old-gen' } };
       const nextWorker: RuntimeWorker = { ...worker, workspacePath: path };
       const provider = route === 'provider';
+      const notSent = scenario.startsWith('not-sent');
+      if (notSent) mkdirSync(path, { recursive: true });
+      let rerunning = false;
+      let creates = 0;
+      let createdCommand = '';
+      const nativeTerminal = () => ({ handle: nextWorker.identity.id, incarnationId: nextWorker.identity.generation,
+        worktreePath: path, worktreeId: id, title: 'opk-manager-' + taskId, command: createdCommand, status: 'running' });
+      const native = new OrcaTaskRuntimeAdapter({ env, runJson: ((argv: readonly string[]): OrcaJsonResponse => {
+        const operation = argv.slice(0, 2).join(' ');
+        if (operation === 'orchestration worker-show') return { ok: true, result: show(predecessor) };
+        if (operation === 'terminal list') return { ok: true, result: {
+          totalCount: creates, truncated: false, terminals: creates ? [nativeTerminal()] : [],
+        } };
+        if (operation === 'terminal create') {
+          expect(argv[argv.indexOf('--title') + 1]).toBe('opk-manager-' + taskId);
+          expect(argv[argv.indexOf('--worktree') + 1]).toBe(path);
+          creates += 1; events.push('spawn');
+          createdCommand = String(argv[argv.indexOf('--command') + 1] ?? '');
+          return { ok: true, result: { terminal: nativeTerminal() } };
+        }
+        if (operation === 'terminal show' && creates) return { ok: true, result: { terminal: nativeTerminal() } };
+        return { ok: false, error: { code: 'unexpected_operation', message: operation } };
+      }) as never });
       const initialStatus = ['gone-ready', 'live-ready'].includes(scenario) ? 'ready'
-        : ['live-failed', 'native-refused', 'admission-failed'].includes(scenario) ? 'failed' : scenario;
+        : notSent || ['live-failed', 'native-refused', 'admission-failed'].includes(scenario) ? 'failed' : scenario;
       let taskStatus: string = initialStatus;
       let oldDispatchStatus = ['gone-ready', 'live-ready'].includes(scenario) ? 'dispatched' : 'failed';
       let oldLive = ['live-ready', 'live-failed'].includes(scenario);
@@ -10375,13 +10411,16 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
       };
       const adapter: RuntimeAdapter = {
         ...runtimeAdapter({ worker: nextWorker, liveness: scenario === 'admission-failed' ? 'busy' : 'idle' }),
-        resolveAssignmentWorker: ({ bindingKey }) => bindingKey === predecessor && !oldLive
-          ? { status: 'ok', value: { kind: 'gone' } }
-          : { status: 'ok', value: { kind: 'resolved', worker: bindingKey === predecessor ? oldWorker : nextWorker } },
+        resolveAssignmentWorker: (request, options) => notSent && request.bindingKey === predecessor
+          ? native.resolveAssignmentWorker(request, options)
+          : request.bindingKey === predecessor && !oldLive
+            ? { status: 'ok', value: { kind: 'gone' } }
+            : { status: 'ok', value: { kind: 'resolved', worker: request.bindingKey === predecessor ? oldWorker : nextWorker } },
         spawnWorker: request => {
           expect(provider).toBe(false); claimHeld();
           expect(request.workspace).toBe(path);
           expect(request.terminalGoneRecovery).toMatchObject({ assignment: old.assignment, worktreeId: id });
+          if (notSent) return native.spawnWorker(request);
           if (scenario === 'native-refused' && nativeRefused) {
             expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.startPlacement)
               .toMatchObject({ terminalId: nextWorker.identity.id, terminalGeneration: nextWorker.identity.generation, retryOf: predecessor });
@@ -10390,19 +10429,23 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         },
       };
       Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: ({ bindingKey }: { bindingKey: string }) =>
-        bindingKey === predecessor && !oldLive ? { status: 'ok', value: { kind: 'gone', evidence: 'producer_exact_absence' } }
-          : { status: 'ok', value: { kind: 'active', worker: bindingKey === predecessor ? oldWorker : nextWorker } } });
+        notSent && bindingKey === predecessor ? native.observeAssignmentLifecycle({ provider: 'orca', bindingKey })
+          : bindingKey === predecessor && !oldLive ? { status: 'ok', value: { kind: 'gone', evidence: 'producer_exact_absence' } }
+            : { status: 'ok', value: { kind: 'active', worker: bindingKey === predecessor ? oldWorker : nextWorker } } });
       const dispatch = (d: string) => ({ id: d, task_id: taskId, run_id: 'run-1', status: d === predecessor ? oldDispatchStatus : 'dispatched' });
       const show = (d: string) => {
         const unit = d === predecessor ? oldWorker : nextWorker;
         const live = d !== predecessor || oldLive;
+        const exited = notSent && d === predecessor;
         return { dispatch: dispatch(d),
           worker: { worktree_id: id, agent_terminal_handle: unit.identity.id,
             startOptions: { terminal: provider ? null : unit.identity.id, agent: provider ? 'cursor' : null } },
           terminalResource: { ownershipState: provider ? 'owned' : 'external', retainedReason: provider ? null : 'external_terminal',
-            originDispatchId: d, ownerDispatchId: d, worktreeId: id, terminalHandle: unit.identity.id },
-          observation: { exactWorker: live, status: live ? 'live' : 'missing' },
-          terminal: live ? { handle: unit.identity.id, incarnationId: unit.identity.generation, worktreeId: id, worktreePath: path } : null };
+            originDispatchId: d, ownerDispatchId: d, worktreeId: id, terminalHandle: unit.identity.id,
+            ...(exited ? { releaseState: 'not_requested' } : {}) },
+          observation: { exactWorker: live || exited, status: live ? 'live' : exited ? 'exited' : 'missing' },
+          terminal: live || exited ? { handle: unit.identity.id, incarnationId: unit.identity.generation, worktreeId: id, worktreePath: path,
+            ...(exited ? { orphaned: true, connected: false, writable: false } : {}) } : null };
       };
       const execute = async (argv: readonly string[]) => {
         const ok = (result: Record<string, unknown>) => ({ ok: true, stdout: okEnvelope(result) });
@@ -10441,9 +10484,26 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         if (argv[0] === 'git' && argv[1] === 'symbolic-ref') return { ok: true, stdout: 'owned-1479\n' };
         throw new Error('Unexpected native command: ' + argv.join(' '));
       };
-      const quiet = async (selected: string): Promise<EdgeResult<true>> => {
+      const quiet: NonNullable<LaunchDependencies['observeRestoreQuiescence']> = async (selected, admittedPlacement) => {
         claimHeld(); expect(selected).toBe(path); expect(oldLive).toBe(false);
-        events.push('quiescence'); return { status: 'ok', value: true };
+        events.push('quiescence');
+        if (!notSent) return { status: 'ok', value: true };
+        const listed: RuntimeAdapter = { ...adapter, listWorkersAsync: async () => {
+          const workers = creates ? [nextWorker] : [];
+          if (rerunning && scenario === 'not-sent-foreign-terminal') workers.push({
+            ...nextWorker, identity: { ...nextWorker.identity, id: 'term-foreign' },
+          });
+          if (rerunning && scenario === 'not-sent-stale-generation' && workers.length) {
+            workers[0] = { ...nextWorker, identity: { ...nextWorker.identity, generation: 'stale-generation' } };
+          }
+          return { status: 'ok', value: workers };
+        } };
+        if (rerunning && scenario === 'not-sent') expect(admittedPlacement).toEqual({
+          terminalId: nextWorker.identity.id, terminalGeneration: nextWorker.identity.generation,
+        });
+        if (rerunning && scenario === 'not-sent-stale-tuple') expect(admittedPlacement).toBeUndefined();
+        return observeQuiescentRestoreCensus(listed, selected,
+          () => rerunning && scenario === 'not-sent-process' ? [{ pid: 15 }] : [], 'linux', admittedPlacement);
       };
       const launch = { ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id };
       const dependencies: LaunchDependencies = {
@@ -10461,8 +10521,15 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         observeRestoreQuiescence: quiet,
         prepareWorktree: request => { expect(provider).toBe(false); return prepareWorktreeWithOrca(request, execute); },
         observeRecoveredLaunch: (intent, d, run, selector) => observeRecoveredLaunchWithOrca(intent, d, run, selector, adapter, execute),
-        runSupervisedStart: request => runSupervisedWorkerStart({ ...request, adapter,
-          inspect: argv => execute(['orca', ...argv]), execute: async argv => {
+        runSupervisedStart: request => {
+          let proofReads = 0;
+          return runSupervisedWorkerStart({ ...request, adapter,
+          inspect: argv => {
+            if (notSent && !rerunning && argv[1] === 'dispatch-show' && ++proofReads === 2) {
+              return Promise.resolve({ ok: true, stdout: okEnvelope({ dispatch: dispatch('dispatch-foreign') }) });
+            }
+            return execute(['orca', ...argv]);
+          }, execute: async argv => {
             claimHeld(); expect(taskStatus).toBe('failed'); starts.push([...argv]); events.push('start');
             expect(argv).toEqual(['--task', taskId, '--retry-of', predecessor,
               ...(provider ? [] : ['--terminal', nextWorker.identity.id]), '--full', '--json']);
@@ -10479,9 +10546,47 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
                 { kind: 'dispatch_input', role: 'agent', state: 'accepted', id: nextWorker.identity.id },
               ] }) };
           },
-        }),
+          });
+        },
       };
       const result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+      if (notSent) {
+        expect(result, JSON.stringify(result)).toMatchObject({ outcome: 'continue', stage: 'supervised_start',
+          observedCause: 'target_unresolved' });
+        expect(starts).toHaveLength(0);
+        expect(creates).toBe(1);
+        expect(currentDispatch).toBe(predecessor);
+        const store = readWorkerAssignmentStore(file)!;
+        const intent = store.launchIntents!['1479']!;
+        expect(intent.pendingMutation).toBeUndefined();
+        expect(intent.request).toBeUndefined();
+        expect(intent.startPlacement).toMatchObject({ terminalId: nextWorker.identity.id,
+          terminalGeneration: nextWorker.identity.generation, worktreeSelector: 'id:' + id,
+          retryOf: predecessor, retryAssignmentId: old.assignment.assignmentId, retryAssignmentGeneration: old.assignment.generation });
+        writeFileSync(file, JSON.stringify({ ...store, launchIntents: { '1479': {
+          ...intent, owner: { ...intent.owner, pid: 2147483647 },
+          ...(scenario === 'not-sent-stale-tuple' ? { startPlacement: {
+            ...intent.startPlacement, retryAssignmentGeneration: old.assignment.generation + 1,
+          } } : {}),
+        } } }));
+        rerunning = true;
+        const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+        expect(creates).toBe(1);
+        if (scenario === 'not-sent') {
+          expect(again, JSON.stringify(again)).toMatchObject({ outcome: 'ready', resources: {
+            taskId, dispatchId: successor, worktreeId: id, worktreePath: path, terminal: nextWorker.identity,
+          } });
+          expect(starts).toHaveLength(1);
+          expect(currentWorkerAssignment(file, 1479)).toMatchObject({ taskId, bindingKey: successor, generation: 2 });
+          expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+        } else {
+          expect(again, JSON.stringify(again)).toMatchObject({ outcome: 'continue',
+            observedCause: scenario === 'not-sent-process' ? 'worktree_restore_target_process_retained' : 'worktree_restore_target_terminal_retained' });
+          expect(starts).toHaveLength(0);
+          expect(currentWorkerAssignment(file, 1479)).toEqual(old.assignment);
+        }
+        return;
+      }
       const ordinaryLive = scenario === 'live-ready';
       const refusal = scenario === 'native-refused' || scenario === 'admission-failed';
       expect(starts, JSON.stringify(result)).toHaveLength(!ordinaryLive && scenario !== 'admission-failed' ? 1 : 0);
