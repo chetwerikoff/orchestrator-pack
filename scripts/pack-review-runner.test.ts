@@ -8852,9 +8852,10 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     let currentStatus: string | undefined;
     const statuses: string[] = [];
     const notify = vi.fn(async () => ({ state: 'delivered' as const, reason: 'fixture' }));
-    const bindClaim = () => {
+    const bindClaim = (liveHolder = false) => {
       const claim = acquireReviewStartClaim({ projectId: options.projectId, prNumber, headSha: HEAD,
-        surface: 'class-b-dead-runner', startReason: 'manual', reviewRuns: [] });
+        surface: 'class-b-dead-runner', startReason: 'manual', reviewRuns: [],
+        holderContext: { pid: liveHolder ? process.pid : 2147483647 } });
       expect(claim.acquired).toBe(true);
       expect(bindReviewStartClaimToInitiatingRun(claim, run.id, options)).toMatchObject({ ok: true });
       updatePackReviewRun(run.id, { workerNotificationBinding: {
@@ -8894,7 +8895,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       fixtureBoundIssueSnapshotBytes: issueBody,
       resolveRepositorySlug: async () => repository,
     });
-    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim };
+    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim, transport };
   }
 
   it.each(['clean', 'findings'] as const)('class B post-exit clean or deliverable findings: %s', async mode => {
@@ -8915,6 +8916,96 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     expect(f.notify).toHaveBeenCalledTimes(1);
     expect(f.statuses).toHaveLength(writes);
     expect(f.reviews).toHaveLength(1);
+  });
+
+  it('class B post-exit clean: overlapping reconciles observe the elected owner before terminal and notification', async () => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim();
+    const gate = () => {
+      let entered!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      return { reached, release, pause: async () => { entered(); await resume; } };
+    };
+    const census = gate();
+    const notification = gate();
+    const list = f.transport.listComments;
+    vi.spyOn(f.transport, 'listComments').mockImplementationOnce(async () => {
+      await census.pause();
+      return list();
+    });
+    f.notify.mockImplementationOnce(async () => {
+      await notification.pause();
+      return { state: 'delivered' as const, reason: 'fixture' };
+    });
+    const winner = f.reconcile();
+    const waitForGate = (reached: Promise<void>) => Promise.race([
+      reached,
+      winner.then(result => { throw new Error('recovery returned before gate: ' + JSON.stringify(result)); }),
+    ]);
+    const expectObserver = async (generation: string) => {
+      const before = readFileSync(claim.path!, 'utf8');
+      const observer = await f.reconcile();
+      expect(observer.results, JSON.stringify(observer)).toContainEqual(expect.objectContaining({
+        runId: f.runId, recovered: false, statusReconciled: false,
+        reason: 'post_exit_recovery_incumbent_observation_required',
+      }));
+      expect(readFileSync(claim.path!, 'utf8')).toBe(before);
+      expect(JSON.parse(before).holder.generation).toBe(generation);
+    };
+    try {
+      await waitForGate(census.reached);
+      const elected = JSON.parse(readFileSync(claim.path!, 'utf8'));
+      expect(elected.holder.generation).not.toBe(claim.claim!.holder.generation);
+      expect(elected.holder.pid).toBe(process.pid);
+      expect(elected.boundRunId).toBe(f.runId);
+      expect(readPackReviewAuthority(prNumber, f.options)?.terminal).toBeUndefined();
+      await expectObserver(elected.holder.generation);
+      expect(f.reviews).toHaveLength(0);
+      census.release();
+      await waitForGate(notification.reached);
+      expect(f.statuses.at(-1)).toBe('success');
+      await expectObserver(elected.holder.generation);
+      expect(f.notify).toHaveBeenCalledTimes(1);
+    } finally {
+      census.release();
+      notification.release();
+      await winner;
+    }
+    const result = await winner;
+    expect(result.results).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+      ownerNotification: expect.objectContaining({ state: 'delivered' }),
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.reviews).toHaveLength(1);
+    expect(f.statuses).toEqual(['success']);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    await f.reconcile();
+    expect(f.reviews).toHaveLength(1);
+    expect(f.statuses).toEqual(['success']);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('class B post-exit clean: a live claim holder on a dead runner is observed, not taken over', async () => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim(true);
+    const before = readFileSync(claim.path!, 'utf8');
+    const authority = readPackReviewAuthority(prNumber, f.options);
+    const run = getPackReviewRun(f.runId, f.options);
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: false, statusReconciled: false,
+      reason: 'post_exit_recovery_incumbent_observation_required',
+    }));
+    expect(readFileSync(claim.path!, 'utf8')).toBe(before);
+    expect(readPackReviewAuthority(prNumber, f.options)).toEqual(authority);
+    expect(getPackReviewRun(f.runId, f.options)).toEqual(run);
+    expect(f.reviews).toHaveLength(0);
+    expect(f.statuses).toHaveLength(0);
+    expect(f.notify).not.toHaveBeenCalled();
   });
 
   it.each(['before-notification', 'after-notification', 'unknown-notification'] as const)(
