@@ -72,6 +72,7 @@ import {
   readPackReviewAuthority,
   recordPackReviewPublication,
   settleAtCapPackReviewFindingByArchitectDefer,
+  settleAtCapPackReviewDeltaFindingByArchitectDefer,
   settleLogicalPackReviewFindingsByStrictDescendant,
   settleLogicalPackReviewFindingsByRewrittenHead,
   soleBlockingQualityFindingCode,
@@ -4316,7 +4317,8 @@ function architectDeferNextAction(prNumber: number, headSha: string, code: strin
       + ', the architect/operator records docs/merge-triage-gate.mjs adjudicateArchitectFinding DEFER for a pending item whose finding id is that code'
       + ' (when no pending item exists and a worker appeal is authorized, file one with fileWorkerAppeal for a fresh token; never replay a resolved item),'
       + ' then rerun scoped reconcile --immediate; otherwise fix the finding on a strict descendant'
-    : 'the at-cap findings are not one blocking quality code; fix them on a strict descendant or obtain an explicit architect/operator decision';
+    : 'the at-cap findings on PR #' + prNumber + ' head ' + headSha
+      + ' are not one blocking quality code; fix them on a strict descendant or obtain an explicit architect/operator decision';
 }
 
 // Issue #2870: a terminal failed GPT run without an aggregate verdict is
@@ -8591,7 +8593,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     description: string,
     digest: string,
     successReason: string,
-    lane: { ordinaryCleanDelta?: boolean } = {},
+    lane: { ordinaryCleanDelta?: boolean; architectDeferStillValid?: () => boolean } = {},
   ): Promise<Record<string, unknown>> => {
     const publicationHead = authority?.currentHeadSha ?? '';
     const publicationCycle = authority?.cycle?.cycleId;
@@ -8663,7 +8665,11 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           });
         }
       } catch { freshCiAndBase = false; }
-      return freshCiAndBase && currentIssueStillBound
+      let adjudicationStillValid = true;
+      try {
+        if (lane.architectDeferStillValid) adjudicationStillValid = lane.architectDeferStillValid();
+      } catch { adjudicationStillValid = false; }
+      return adjudicationStillValid && freshCiAndBase && currentIssueStillBound
         && liveHead === publicationHead.toLowerCase()
         && latest?.currentHeadSha.toLowerCase() === publicationHead.toLowerCase()
         && latest.terminal?.runId === priorRun.id
@@ -8743,6 +8749,25 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     };
   };
 
+  const projectRevokedArchitectDefer = async (headSha: string): Promise<boolean> => {
+    try {
+      if (await readCheckedReviewPrHead(input, options.repoSlug, prNumber, headSha) !== headSha) return false;
+      const previous = await readFinalCapRequiredStatus(input, options.repoSlug, headSha);
+      if (!['pending', 'error', 'failure'].includes(previous ?? '')) {
+        await (input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+          repoRoot: input.sourceRepoRoot, repoSlug: options.repoSlug, headSha, request,
+        })))({
+          state: 'failure', context: PACK_REVIEW_REQUIRED_STATUS_CONTEXT,
+          description: 'Current architect DEFER adjudication is not verified.',
+          idempotencyKey: 'final-cap-defer-unverified:' + priorRun.id + ':' + headSha,
+        });
+      }
+      return ['pending', 'error', 'failure'].includes(
+        (await readFinalCapRequiredStatus(input, options.repoSlug, headSha)) ?? '')
+        && await readCheckedReviewPrHead(input, options.repoSlug, prNumber, headSha) === headSha;
+    } catch { return false; }
+  };
+
   if (logicalAccounting) {
     const reviewedHeadSha = priorRun.targetSha;
     if (authority.currentHeadSha === reviewedHeadSha) {
@@ -8775,11 +8800,14 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           'review_stage_complete: architect DEFER adjudication',
           findingSnapshotDigest,
           'final_cap_architect_defer_settled',
+          { architectDeferStillValid: () => Boolean(deferCode
+            && readArchitectDeferAdjudication(prNumber, reviewedHeadSha, deferCode)) },
         );
       }
       if (deferSettled) {
+        const nonSuccess = await projectRevokedArchitectDefer(reviewedHeadSha);
         return { prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true, settled: false,
-          reason: 'architect_defer_adjudication_missing',
+          reason: nonSuccess ? 'architect_defer_adjudication_missing' : 'status_not_published',
           nextAction: architectDeferNextAction(prNumber, reviewedHeadSha, deferCode) };
       }
       try {
@@ -8873,6 +8901,82 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           return { ...finalCapStoreAccessRefusal(prNumber, currentHead), reason: deltaOutcome.reason };
         }
         const boundReached = deltaOutcome.reason === 'final_cap_delta_findings_bound_reached';
+        const currentTarget = authority.currentHeadSha;
+        let deferFailure: { reason: string; detail?: string; nextAction: string } | undefined;
+        if (deltaOutcome.state === 'findings' && deltaOutcome.runId) {
+          const deltaRunId = deltaOutcome.runId;
+          let deltaRun: PackReviewRunRecord | null;
+          try {
+            deltaRun = getPackReviewRun(deltaRunId, { projectId: options.projectId, storeRoot: options.storeRoot });
+          } catch { return finalCapStoreAccessRefusal(prNumber, currentTarget); }
+          const validDelta = (run: PackReviewRunRecord | null) => Boolean(run
+            && run.id === deltaRunId && run.runId === deltaRunId
+            && run.projectId === options.projectId && run.prNumber === prNumber
+            && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase()
+            && run.targetSha === currentTarget && run.headSha === currentTarget
+            && run.reviewVerdict === 'findings' && hasPersistedPackReviewVerdict(run)
+            && run.deliveryOutcomes.githubComment?.state === 'succeeded'
+            && run.finalCapDelta?.originalRunId === priorRun.id
+            && run.finalCapDelta.originalCycleId === authority?.cycle?.cycleId
+            && run.finalCapDelta.fromSha === deltaOutcome?.fromSha
+            && run.finalCapDelta.toSha === currentTarget);
+          const findings = deltaRun?.finalCapDelta
+            ? [...deltaRun.finalCapDelta.priorFindings, ...deltaRun.findings] : [];
+          const code = soleBlockingQualityFindingCode(findings);
+          const deferSettled = completedFinalFindings && authority.triage?.source === 'architect'
+            && authority.triage.verdict === 'DEFER';
+          const findingSnapshotDigest = sha256Bytes(stableJson(findings));
+          const publicationDigest = sha256Bytes(stableJson({ deltaRunId, headSha: currentTarget, findingSnapshotDigest }));
+          const stillApplicable = () => {
+            const latest = getPackReviewRun(deltaRunId, { projectId: options.projectId, storeRoot: options.storeRoot });
+            return Boolean(code && validDelta(latest) && latest?.finalCapDelta
+              && sha256Bytes(stableJson([...latest.finalCapDelta.priorFindings, ...latest.findings])) === findingSnapshotDigest
+              && readArchitectDeferAdjudication(prNumber, currentTarget, code));
+          };
+          try {
+            if (!validDelta(deltaRun)) throw new Error('persisted delta run/head binding changed');
+            const row = code ? readArchitectDeferAdjudication(prNumber, currentTarget, code) : null;
+            // Do not ignore an attempted adjudication of only part of the
+            // carried blockers. A non-sole code can never settle the union.
+            const partialDefer = !code && findings.some(finding => {
+              if (!finding || typeof finding !== 'object') return false;
+              const value = finding as Record<string, unknown>;
+              return value.severity === 'blocking' && value.type === 'quality' && typeof value.code === 'string'
+                && Boolean(readArchitectDeferAdjudication(prNumber, currentTarget, value.code));
+            });
+            if (partialDefer) throw new Error('architect DEFER does not cover all unresolved blockers');
+            if (row) {
+              if (!stillApplicable()) throw new Error('architect DEFER binding changed before settlement');
+              if (!deferSettled) {
+                authority = settleAtCapPackReviewDeltaFindingByArchitectDefer({
+                  prNumber, expectedTransitionSeq: authority.transitionSeq,
+                  terminalRunId: priorRun.id, deltaRunId, deltaHeadSha: currentTarget,
+                  projectId: options.projectId, repository: options.repoSlug,
+                  findings, findingSnapshotDigest, adjudication: row,
+                  committedAtUtc: new Date().toISOString(), options: { storeRoot: options.storeRoot },
+                });
+              } else if (authority.triage?.findingSnapshotDigest !== findingSnapshotDigest
+                  || (authority.publication?.status === 'succeeded'
+                    && authority.publication.headSha === currentTarget
+                    && authority.publication.publicationDigest !== publicationDigest)) {
+                throw new Error('settled architect DEFER no longer matches the exact delta findings');
+              }
+              const result = await publishFinalCapStatus(
+                'review_stage_complete: architect DEFER adjudication of delta findings',
+                publicationDigest, 'final_cap_architect_defer_settled',
+                { architectDeferStillValid: stillApplicable },
+              );
+              if (result.settled === true || stillApplicable()) return result;
+              throw new Error('architect DEFER binding changed during publication');
+            }
+            if (deferSettled) throw new Error('applicable architect DEFER no longer exists');
+          } catch (error) {
+            deferFailure = {
+              reason: 'architect_defer_settlement_invalid', detail: describeError(error),
+              nextAction: architectDeferNextAction(prNumber, currentTarget, code),
+            };
+          }
+        }
         // Use the existing fixer/worker transport, once per persisted delta.
         const findingsHandoff = deltaOutcome.state === 'findings' && deltaOutcome.runId
           ? await handoffFinalCapDeltaFindings({
@@ -8880,7 +8984,6 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
               projectId: options.projectId, storeRoot: options.storeRoot,
               notifier: input.fixtureWorkerNotifier,
             }) : undefined;
-        const currentTarget = authority.currentHeadSha;
         try {
           if (await readCheckedReviewPrHead(input, options.repoSlug, prNumber, currentTarget)
               === currentTarget) {
@@ -8902,7 +9005,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             });
           }
         } catch { /* observe the effect below; never retry an uncertain POST */ }
-        if (boundReached) {
+        if (boundReached || deferFailure) {
           // Order C is substantive progress, but cannot inherit a stale green
           // on T. Observe the existing non-success projection even when the
           // POST response was lost; do not launch a reviewer to repair status.
@@ -8915,23 +9018,25 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           if (!nonSuccess) return {
             prNumber, headSha: currentTarget, finalCapSettlement: true, settled: false,
             reason: 'status_not_published',
-            nextAction: 'Restore GitHub required-status write/read access and confirm non-success on the exact live PR head before the existing architect diff check (order C); observe the original delta, do not resend.',
+            nextAction: deferFailure?.nextAction
+              ?? 'Restore GitHub required-status write/read access and confirm non-success on the exact live PR head before the existing architect diff check (order C); observe the original delta, do not resend.',
           };
         }
         return {
           prNumber, headSha: currentTarget, finalCapSettlement: true, settled: false,
-          reason: deltaOutcome.reason,
+          reason: deferFailure?.reason ?? deltaOutcome.reason,
+          ...(deferFailure?.detail ? { detail: deferFailure.detail } : {}),
           ...(deltaOutcome.state === 'observing' || deltaOutcome.state === 'findings'
             ? { finalCapProgress: true } : {}),
           ...(deltaOutcome.runId ? { deltaRunId: deltaOutcome.runId } : {}),
           ...(findingsHandoff ? { findingsHandoff } : {}),
-          nextAction: boundReached && !deltaOutcome.runId
+          nextAction: deferFailure?.nextAction ?? (boundReached && !deltaOutcome.runId
             ? finalCapBoundReachedNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'findings'
             ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state, deltaOutcome.fixVerificationAvailable)
             : deltaOutcome.state === 'observing'
             ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
-            : finalCapDeltaRefusalNextAction(deltaOutcome.reason),
+            : finalCapDeltaRefusalNextAction(deltaOutcome.reason)),
         };
       }
       if (!deltaOutcome.zeroCall) {
