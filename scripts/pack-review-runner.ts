@@ -99,7 +99,7 @@ import {
   testReviewStartClaimOwnership,
   type ClaimResult,
 } from './lib/review-start-claim-store.ts';
-import { releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
+import { acquirePostExitRecoveryClaim, releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
 import {
   PACK_REVIEW_ARBITER_TIMEOUT_MS,
   formatArbiterNotFixingSection,
@@ -5554,9 +5554,14 @@ async function recoverPostExitGptClaim(options: {
   writeRequiredStatus: PackReviewRequiredStatusWriter;
 }): Promise<{ settledRun?: PackReviewRunRecord; outcome: string }> {
   const { claim, projectId, storeRoot, repoSlug, input } = options;
+  const observation = () => ({ outcome: 'post_exit_recovery_incumbent_observation_required' });
   const fail = () => {
+    // A competing owner or completed generation is observation, not evidence
+    // of an inconsistent source census. Never retire another generation.
+    if (!testReviewStartClaimOwnership(claim)) return observation();
     const result = releaseAfterRunFailure(claim, [options.run], 'post_exit_state_ambiguous');
-    return { outcome: trim(result.outcome) || 'escalated_ambiguous' };
+    return result.ok === true ? { outcome: trim(result.outcome) || 'escalated_ambiguous' }
+      : observation();
   };
   try {
     let run = getPackReviewRun(options.run.id, { projectId, storeRoot });
@@ -5606,7 +5611,8 @@ async function recoverPostExitGptClaim(options: {
     });
     return released.ok === true && released.outcome === 'released_after_run_terminalized'
       ? { settledRun: fresh, outcome: released.outcome }
-      : { outcome: trim(released.outcome) || 'escalated_ambiguous' };
+      : released.ok === true ? { outcome: trim(released.outcome) || 'escalated_ambiguous' }
+        : observation();
   } catch { return fail(); }
 }
 
@@ -9664,8 +9670,22 @@ export async function reconcileStalePackReviewRuns(
       const path = claimPath(namespace, candidate.prNumber, candidate.targetSha);
       const held = readClaimRecord(path);
       if (held.ok && held.record?.state === 'active' && held.record.boundRunId === candidate.id) {
+        const claim = acquirePostExitRecoveryClaim({
+          projectId, prNumber: candidate.prNumber, headSha: candidate.targetSha,
+          runId: candidate.id, expected: held.record,
+        });
+        if (!claim.acquired) {
+          // Do not fall through to generic journal recovery or final-cap
+          // status repair while the exact incumbent may still be delivering.
+          // The PR-led pre-start caller also consumes this observation.
+          return { ok: true, results: [...results, {
+            runId: candidate.id, recovered: false, statusReconciled: false,
+            reason: 'post_exit_recovery_incumbent_observation_required',
+            nextAction: 'observe the original run and its claim holder; let the live or unproven owner finish; do not resend sources',
+          }] };
+        }
         const recovered = await recoverPostExitGptClaim({
-          run: candidate, claim: { acquired: true, claim: held.record, path, namespace },
+          run: candidate, claim,
           input, projectId, storeRoot, repoSlug,
           writeRequiredStatus: input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
             repoRoot: input.sourceRepoRoot, repoSlug, headSha: candidate.targetSha, request,
@@ -9678,7 +9698,8 @@ export async function reconcileStalePackReviewRuns(
           ...(recovered.settledRun
             ? { reason: 'gpt_source_comments_recovered_and_delivered', status: recovered.settledRun.status,
                 ownerNotification: recovered.settledRun.deliveryOutcomes.workerNotification }
-            : { reason: 'post_exit_state_ambiguous', nextAction: scopedReconcileAction(candidate.prNumber) }),
+            : { reason: recovered.outcome === 'post_exit_recovery_incumbent_observation_required'
+                ? recovered.outcome : 'post_exit_state_ambiguous', nextAction: scopedReconcileAction(candidate.prNumber) }),
         });
         continue;
       }
@@ -11506,6 +11527,10 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
   // Do not re-enter the failed store or start an additional reviewer.
   const recoveryRefusal = preStartReconciliation?.results.find((row) => row.refusalMeasurement);
   if (recoveryRefusal) return { ok: false, created: false, reused: true, httpStatus: 409, ...recoveryRefusal };
+  const recoveryIncumbent = preStartReconciliation?.results.find((row) =>
+    row.reason === 'post_exit_recovery_incumbent_observation_required');
+  if (recoveryIncumbent) return { ok: false, created: false, reused: true,
+    prNumber: target.prNumber, headSha: target.headSha, httpStatus: 409, ...recoveryIncumbent };
   // A dead original GPT runner can have its credentialed journal, COMMENT and
   // exact-head required status settled by the incumbent pre-start reconciler.
   // Both explicit and default GPT starts acknowledge only that recovered run,
