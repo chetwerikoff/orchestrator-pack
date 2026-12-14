@@ -1538,6 +1538,20 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
         const binding = asRecord(asRecord(run).workerNotificationBinding);
         const status = run?.deliveryOutcomes.requiredStatus;
         const requiredStatus = payload.requiredStatusState;
+        // An unbound, fully delivered intermediate R1 is not final review
+        // success. Its pending status permits the next required round; there
+        // is no owner notification target to invent. Bound runs still require
+        // the original confirmed notification, even for pending status.
+        const unboundIntermediate = requiredStatus === 'pending'
+          && run?.reviewVerdict === 'clean' && !asString(run.linkedSessionId)
+          && asRecord(run).workerNotificationBinding === undefined
+          && run.logicalRoundOrdinal === 1 && run.logicalRoundCap === 2
+          && authority?.cycle?.frozenTier === 'T3' && authority.cycle.frozenCap === 2
+          && authority.cycle.cycleId === run.reviewCycleId
+          && authority.cycle.state === 'open' && authority.cycle.reviewStageComplete !== true
+          && authority.cycle.consumedRoundOrdinals?.length === 1
+          && authority.cycle.consumedRoundOrdinals[0] === 1
+          && authority.terminal?.logicalRoundOrdinal === 1;
         if (!storeRoot || !run || run.id !== runId || run.runId !== runId
             || run.projectId !== projectId || run.prNumber !== prNumber
             || run.targetSha !== headSha || run.headSha !== headSha
@@ -1561,11 +1575,11 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
             || (requiredStatus !== 'success' && requiredStatus !== 'failure' && requiredStatus !== 'pending')
             || (requiredStatus === 'success' && (run.reviewVerdict !== 'clean' || authority.cycle?.state !== 'closed'))
             || (requiredStatus === 'failure' && run.reviewVerdict !== 'findings')
-            || binding.schemaVersion !== 1 || binding.headSha !== headSha
-            || !asString(binding.runtime) || !asString(binding.id) || !asString(binding.generation)
-            || !asString(binding.workspacePath)
-            || !hasValidPackReviewDeliveryOutcome(notification, `worker-notification:${runId}:${headSha}`)
-            || !['succeeded', 'delivered'].includes(notification.state)) {
+            || (!unboundIntermediate && (binding.schemaVersion !== 1 || binding.headSha !== headSha
+              || !asString(binding.runtime) || !asString(binding.id) || !asString(binding.generation)
+              || !asString(binding.workspacePath)
+              || !hasValidPackReviewDeliveryOutcome(notification, `worker-notification:${runId}:${headSha}`)
+              || !['succeeded', 'delivered'].includes(notification.state)))) {
           return { ok: false, reason: 'post_exit_settlement_unverified' };
         }
       } catch { return { ok: false, reason: 'post_exit_settlement_unverified' }; }
