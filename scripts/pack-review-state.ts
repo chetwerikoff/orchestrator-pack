@@ -1699,7 +1699,10 @@ export function settleAtCapPackReviewDeltaFindingByArchitectDefer(input: {
           || persisted.reviewVerdict !== 'findings'
           || !['up_to_date', 'commented', 'changes_requested'].includes(persisted.status)
           || persisted.journalOutcome?.state !== 'persisted'
+          || persisted.journalOutcome.idempotencyKey !== `verdict:${input.deltaRunId}:${deltaHeadSha}`
+          || !Number.isInteger(persisted.journalOutcome.attempts) || persisted.journalOutcome.attempts < 1
           || persisted.deliveryOutcomes?.githubComment?.state !== 'succeeded'
+          || persisted.deliveryOutcomes.githubComment.idempotencyKey !== `github-comment:${input.deltaRunId}:${deltaHeadSha}`
           || !Array.isArray(persisted.findings) || persisted.findingCount !== persisted.findings.length
           || !delta || delta.originalRunId !== input.terminalRunId
           || delta.originalCycleId !== cycle.cycleId
