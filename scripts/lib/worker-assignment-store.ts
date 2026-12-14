@@ -122,6 +122,8 @@ export interface WorkerLaunchIntent extends WorkerLaunchKey {
   readonly taskId?: string;
   readonly worktreePath?: string;
   readonly pendingMutation?: 'task-create' | 'worktree-create' | 'worker-start';
+  /** Exact assignment retained from the first recovery mutation through rebind. */
+  readonly recoveryPredecessor?: WorkerAssignmentExpectation & { readonly bindingKey: string };
   /** Exact-terminal mutation inputs, written before start for native request replay. */
   readonly startPlacement?: { readonly terminalId: string; readonly terminalGeneration: string; readonly worktreeSelector: string; readonly retryOf?: string; readonly retryAssignmentId?: string; readonly retryAssignmentGeneration?: number };
   /** Native provider retry has no terminal or worktree flags; bind its predecessor CAS. */
@@ -485,6 +487,11 @@ function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
     && (intent.taskId === undefined || exactString(intent.taskId, 160))
     && (intent.worktreePath === undefined || (exactString(intent.worktreePath, 4096) && path.isAbsolute(intent.worktreePath)))
     && (intent.pendingMutation === undefined || ['task-create', 'worktree-create', 'worker-start'].includes(intent.pendingMutation))
+    && (intent.recoveryPredecessor === undefined || (intent.recoveryPredecessor
+      && exactString(intent.recoveryPredecessor.bindingKey, 240)
+      && exactString(intent.recoveryPredecessor.assignmentId, 160)
+      && Number.isSafeInteger(intent.recoveryPredecessor.generation) && intent.recoveryPredecessor.generation > 0
+      && Boolean(intent.taskId)))
     && (intent.startPlacement === undefined || (intent.startPlacement
       && exactString(intent.startPlacement.terminalId, 240) && exactString(intent.startPlacement.terminalGeneration, 240)
       && exactString(intent.startPlacement.worktreeSelector, 4096)
@@ -862,6 +869,7 @@ export async function updateWorkerLaunchIntent(
     readonly request?: WorkerLaunchIntent['request'];
     readonly startPlacement?: WorkerLaunchIntent['startPlacement'];
     readonly providerRetry?: WorkerLaunchIntent['providerRetry'];
+    readonly recoveryPredecessor?: WorkerLaunchIntent['recoveryPredecessor'];
   },
 ): Promise<WorkerLaunchIntentResult> {
   try {
@@ -877,6 +885,17 @@ export async function updateWorkerLaunchIntent(
       if ((current.taskId && Object.hasOwn(observation, 'taskId') && observation.taskId !== current.taskId)
         || (current.worktreePath && Object.hasOwn(observation, 'worktreePath') && observation.worktreePath !== current.worktreePath)) {
         return { ok: false, reason: 'launch_identity_changed' };
+      }
+      const predecessor = observation.recoveryPredecessor;
+      if (predecessor) {
+        const row = store.assignments[workerAssignmentKey(current.taskId ?? '', predecessor.bindingKey)];
+        if (!row || !expectationMatches(row, predecessor) || row.issueNumber !== current.issueNumber
+          || row.projectId !== current.projectId || row.repository !== current.repository
+          || row.role !== current.role || row.kind !== 'local'
+          || (current.recoveryPredecessor && (current.recoveryPredecessor.bindingKey !== predecessor.bindingKey
+            || !expectationMatches(row, current.recoveryPredecessor)))) {
+          return { ok: false, reason: 'assignment_stale' };
+        }
       }
       const intent: WorkerLaunchIntent = { ...current, ...observation };
       if (!validLaunchIntent(intent)) return { ok: false, reason: 'launch_identity_invalid' };
@@ -901,7 +920,7 @@ export async function discardPristineWorkerLaunchIntent(file: string, expected: 
       if (!migrated.ok) return false;
       const current = migrated.store.launchIntents?.[launchIssueKey(expected.issueNumber)];
       if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)
-        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement || current.providerRetry) return false;
+        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement || current.providerRetry || current.recoveryPredecessor) return false;
       return atomicReplaceReadBack(file, { ...withoutLaunchIntent(migrated.store, current.issueNumber),
         revision: migrated.store.revision + 1 });
     });
@@ -1295,6 +1314,18 @@ export async function retireCurrentWorkerAssignment(input: {
       if (store.operatorPrimary && sameOperatorPrimaryBinding(store.operatorPrimary, protectedBinding)) {
         return { ok: false, reason: 'assignment_protected' } as const;
       }
+      const intent = current.issueNumber === undefined ? undefined : store.launchIntents?.[launchIssueKey(current.issueNumber)];
+      const sameTaskIntent = intent && intent.taskId === current.taskId && intent.projectId === current.projectId
+        && intent.repository === current.repository && intent.role === current.role;
+      // Terminal/gone Dispatch evidence alone cannot distinguish settlement
+      // from the cancellation-to-retry window. Keep its exact CAS predecessor
+      // and unresolved effects even when the recovery owner's process died.
+      const predecessor = intent?.recoveryPredecessor;
+      if (sameTaskIntent && (!launchOwnerProvenDead(intent)
+        || intent.pendingMutation || intent.request
+        || (predecessor?.bindingKey === current.bindingKey && expectationMatches(current, predecessor)))) {
+        return { ok: false, reason: 'assignment_protected' } as const;
+      }
       const assignments: Record<string, WorkerAssignmentRecord> = { ...store.assignments };
       delete assignments[key];
       const next: WorkerAssignmentStore = {
@@ -1304,14 +1335,8 @@ export async function retireCurrentWorkerAssignment(input: {
         ...(store.operatorPrimary ? { operatorPrimary: store.operatorPrimary } : {}),
         ...(store.launchIntents ? { launchIntents: store.launchIntents } : {}),
       };
-      const intent = current.issueNumber === undefined ? undefined : store.launchIntents?.[launchIssueKey(current.issueNumber)];
-      // A live recovery owner must keep its claim across predecessor retirement.
-      // Only a dead claim correlated to the exact settled Task is retired here.
-      const retireIntent = intent && launchOwnerProvenDead(intent)
-        && intent.taskId === current.taskId && intent.projectId === current.projectId
-        && intent.repository === current.repository && intent.role === current.role;
       const replaced = atomicReplaceReadBackDetailed(input.file,
-        retireIntent ? withoutLaunchIntent(next, intent.issueNumber) : next);
+        sameTaskIntent ? withoutLaunchIntent(next, current.issueNumber!) : next);
       if (replaced === 'write_failed' || replaced === 'too_large') {
         return { ok: false, reason: 'assignment_retire_write_failed' } as const;
       }

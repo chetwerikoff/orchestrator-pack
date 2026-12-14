@@ -644,6 +644,42 @@ describe('Class A AC5 parallel launches wait and converge — store authority', 
     expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
   });
 
+  it('protects the exact recovery predecessor and dead unresolved request from ordinary retirement', async () => {
+    const { file } = fixture();
+    const old = await publishCurrentWorkerAssignment({ ...publishInput(file, 'dispatch-old'), projectId: identity.projectId });
+    if (!old.ok) throw new Error(old.reason);
+    const claim = await acquireWorkerLaunchIntent(file, identity);
+    if (!claim.ok) throw new Error(claim.reason);
+    const task = await updateWorkerLaunchIntent(file, claim.intent, { taskId: old.assignment.taskId });
+    if (!task.ok) throw new Error(task.reason);
+    const protectedClaim = await updateWorkerLaunchIntent(file, task.intent, {
+      recoveryPredecessor: { bindingKey: old.assignment.bindingKey, assignmentId: old.assignment.assignmentId,
+        generation: old.assignment.generation },
+    });
+    if (!protectedClaim.ok) throw new Error(protectedClaim.reason);
+    expect(await retireCurrentWorkerAssignment({ file, expected: old.assignment }))
+      .toMatchObject({ ok: false, reason: 'assignment_protected' });
+    const pending = await updateWorkerLaunchIntent(file, protectedClaim.intent, {
+      pendingMutation: 'worker-start', request: { mutation: 'worker-start', id: 'native-retry-request' },
+    });
+    if (!pending.ok) throw new Error(pending.reason);
+    const dead = { ...pending.intent, owner: { ...pending.intent.owner, pid: 2147483647 } };
+    const store = readWorkerAssignmentStore(file)!;
+    writeFileSync(file, JSON.stringify({ ...store, launchIntents: { '1416': dead } }));
+    expect(await retireCurrentWorkerAssignment({ file, expected: old.assignment }))
+      .toMatchObject({ ok: false, reason: 'assignment_protected' });
+    expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']).toEqual(dead);
+    expect(currentWorkerAssignment(file, 1416)).toEqual(old.assignment);
+    const recovered = await acquireWorkerLaunchIntent(file, identity);
+    if (!recovered.ok) throw new Error(recovered.reason);
+    const published = await publishCurrentWorkerAssignment({ ...publishInput(file, 'dispatch-new'), projectId: identity.projectId,
+      expectedCurrent: { assignmentId: old.assignment.assignmentId, generation: old.assignment.generation }, launchIntent: recovered.intent });
+    if (!published.ok) throw new Error(published.reason);
+    expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+    expect(await retireCurrentWorkerAssignment({ file, expected: old.assignment })).toMatchObject({ ok: false, reason: 'assignment_stale' });
+    expect((await retireCurrentWorkerAssignment({ file, expected: published.assignment })).ok).toBe(true);
+  });
+
   it('reclaims only a dead same-key owner and preserves independent claims and stale-CAS safety', async () => {
     const { file } = fixture();
     const first = await acquireWorkerLaunchIntent(file, identity);

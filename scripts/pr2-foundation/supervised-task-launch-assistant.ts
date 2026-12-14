@@ -394,7 +394,7 @@ export interface LaunchDependencies {
   readonly observeRestoreQuiescence?: (path: string) => Promise<EdgeResult<true>>;
   /** Native exact-Dispatch/worker-absent witness, not an assignment/store guess. */
   readonly proveTerminalGone?: (assignment: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
-  readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean) => Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>>;
+  readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean, protectPredecessor: (path: string) => Promise<EdgeResult<true>>) => Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>>;
   readonly inspectNamedWorktree?: (input: WorktreePreparationRequest) => Promise<EdgeResult<PreparedWorktree>>;
   readonly prepareWorktree: (input: WorktreePreparationRequest) => Promise<EdgeResult<PreparedWorktree>>;
   readonly captureLaunchShells?: (worktree: PreparedWorktree) => Promise<readonly CreationTerminal[]>;
@@ -1669,7 +1669,10 @@ async function runLaunch(
         && current.assignmentId === earlyCurrent.assignmentId && current.generation === earlyCurrent.generation
         && current.taskId === earlyCurrent.taskId && current.bindingKey === earlyCurrent.bindingKey;
     };
-    const retry = await deps.prepareOwnedExactRetry(earlyCurrent, launchIntent, input.runId, input.worktreeSelector, stillCurrent);
+    const retry = await deps.prepareOwnedExactRetry(earlyCurrent, launchIntent, input.runId, input.worktreeSelector, stillCurrent,
+      path => rememberIntent({ worktreePath: path, recoveryPredecessor: {
+        bindingKey: earlyCurrent.bindingKey, assignmentId: earlyCurrent.assignmentId, generation: earlyCurrent.generation,
+      } }));
     if (retry.status !== 'ok') return continued(input, 'dispatch_admission_early', retry, resources, startedAtMs, timings, deps.now);
     const saved = await rememberIntent({ worktreePath: retry.value.path });
     if (saved.status !== 'ok' || !stillCurrent()) return continued(input, 'dispatch_admission_early',
@@ -4431,6 +4434,7 @@ export async function prepareOwnedExactRetryWithOrca(
   assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined,
   selector: string | undefined, stillCurrent: () => boolean,
   quiescence: (path: string) => Promise<EdgeResult<true>>, execute: ChildExecutor,
+  protectPredecessor?: (path: string) => Promise<EdgeResult<true>>,
 ): Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): Extract<EdgeResult<never>, { status: 'continue' }> => ({
     status: 'continue', cause, actor: 'provider', evidence: { taskId: assignment.taskId, dispatchId: assignment.bindingKey, ...evidence },
@@ -4493,6 +4497,13 @@ export async function prepareOwnedExactRetryWithOrca(
     return refusal('launch_retry_task_state_unsupported', { taskStatus: status, dispatchStatus: state });
   }
   const live = observation?.exactWorker === true && ['live', 'running'].includes(text(observation.status).toLowerCase());
+  // The supported Task/route/workspace is established. Persist the exact
+  // predecessor under the store lock before any stop, abandon or cancellation.
+  if (protectPredecessor) {
+    const protectedPredecessor = await protectPredecessor(path);
+    if (protectedPredecessor.status !== 'ok') return protectedPredecessor;
+  }
+  if (!stillCurrent()) return refusal('assignment_stale');
   if (live) {
     if (!text(resource.terminalHandle) || !terminal || terminal.handle !== resource.terminalHandle
       || !text(terminal.incarnationId) || text(terminal.worktreePath) !== path || !stillCurrent()) {
@@ -4732,9 +4743,9 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
     observeRestoreQuiescence: (path) => observeQuiescentRestoreCensus(adapter, path),
     proveTerminalGone: (assignment) => readTerminalGoneDispatch(assignment,
       (args) => child(['orca', ...args], cwd, env)),
-    prepareOwnedExactRetry: (assignment, intent, runId, selector, stillCurrent) => prepareOwnedExactRetryWithOrca(
+    prepareOwnedExactRetry: (assignment, intent, runId, selector, stillCurrent, protectPredecessor) => prepareOwnedExactRetryWithOrca(
       assignment, intent, runId, selector, stillCurrent, path => observeQuiescentRestoreCensus(adapter, path),
-      (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs)),
+      (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs), protectPredecessor),
     observeFreshManagerBase: () => observeFreshManagerBaseWithOrca({
       repository: input.repository, taskId: input.taskId ?? '', managerRefresh: true,
       ...(input.issueNumber ? { issueNumber: input.issueNumber } : {}),

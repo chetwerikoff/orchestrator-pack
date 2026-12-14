@@ -10352,7 +10352,12 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         if (op === 'orca orchestration task-update') {
           claimHeld(); expect(events).toContain('quiescence');
           expect(argv).toEqual(['orca', 'orchestration', 'task-update', '--id', taskId, '--status', 'failed', '--result', 'cancelled', '--json']);
-          events.push('cancel'); taskStatus = 'failed'; return ok({});
+          events.push('cancel'); taskStatus = 'failed';
+          // Deterministic reconciler tick after cancellation, before retry.
+          expect(await retireCurrentWorkerAssignment({ file, expected: old.assignment }))
+            .toMatchObject({ ok: false, reason: 'assignment_protected' });
+          claimHeld();
+          return ok({});
         }
         if (op === 'orca worktree show') { expect(argv).toContain('id:' + id); return ok({ worktree: { id, path } }); }
         if (op === 'orca terminal show') return ok({ terminal: { handle: nextWorker.identity.id,
@@ -10374,8 +10379,8 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
         readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
         observeKeyedTasks: (run, title) => observeKeyedLaunchTasksWithOrca(run, title, execute),
         observeDispatch: async () => ({ status: 'ok', value: { kind: 'present', dispatchId: currentDispatch, status: dispatch(currentDispatch).status } }),
-        prepareOwnedExactRetry: (assignment, intent, run, selector, current) =>
-          prepareOwnedExactRetryWithOrca(assignment, intent, run, selector, current, quiet, execute),
+        prepareOwnedExactRetry: (assignment, intent, run, selector, current, protectPredecessor) =>
+          prepareOwnedExactRetryWithOrca(assignment, intent, run, selector, current, quiet, execute, protectPredecessor),
         proveTerminalGone: assignment => readTerminalGoneDispatch(assignment, argv => execute(['orca', ...argv])),
         resolveRestoreWorktree: async selector => {
           expect(selector).toBe('id:' + id); return { status: 'ok', value: { id, path } };
