@@ -1,0 +1,56 @@
+diff --git a/scripts/pr2-foundation/supervised-task-launch-assistant.test.ts b/scripts/pr2-foundation/supervised-task-launch-assistant.test.ts
+--- a/scripts/pr2-foundation/supervised-task-launch-assistant.test.ts
++++ b/scripts/pr2-foundation/supervised-task-launch-assistant.test.ts
+@@ -1,7 +1,5 @@
+ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+ import { createHash, randomUUID } from 'node:crypto';
+-import { spawn, type ChildProcess } from 'node:child_process';
+-import { once } from 'node:events';
+ import { Worker } from 'node:worker_threads';
+ import { homedir, tmpdir } from 'node:os';
+ import { join } from 'node:path';
+@@ -199,15 +197,18 @@
+     const atTarget: RuntimeWorker = { ...worker, workspacePath: root,
+       identity: { ...worker.identity, id: terminalId, generation: terminalGeneration } };
+     const adapter: RuntimeAdapter = { ...runtimeAdapter(), listWorkersAsync: async () => ({ status: 'ok', value: [atTarget] }) };
+-    const children: { child: ChildProcess; closed: Promise<void> }[] = [];
+-    const start = async (handle: string) => {
+-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+-        cwd: root, env: { ...process.env, ORCA_TERMINAL_HANDLE: handle }, stdio: 'ignore',
+-      });
+-      const closed = new Promise<void>((done) => child.once('close', () => done()));
+-      children.push({ child, closed });
+-      await once(child, 'spawn');
+-    };
++    const children: { controller: AbortController; completed: ReturnType<typeof runProcess> }[] = [];
++    const start = (handle: string) => new Promise<void>((resolve, reject) => {
++      const controller = new AbortController();
++      const completed = runProcess({
++        command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'],
++        cwd: root, env: { ORCA_TERMINAL_HANDLE: handle }, inheritParentEnv: true,
++        signal: controller.signal, onSpawn: () => resolve(),
++      });
++      children.push({ controller, completed });
++      // Fail promptly if the helper settles before onSpawn rather than hanging on readiness.
++      void completed.then(result => reject(new Error(`fixture process ended before readiness: ${result.error ?? result.outcome}`)), reject);
++    });
+     try {
+       await start(terminalId);
+       expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux', placement))
+@@ -218,9 +219,13 @@
+       expect(await observeQuiescentRestoreCensus(adapter, root, undefined, 'linux'))
+         .toMatchObject({ status: 'continue', cause: 'worktree_restore_target_terminal_retained' });
+     } finally {
+-      for (const { child } of children) if (child.pid !== undefined) child.kill('SIGKILL');
+-      await Promise.all(children.map(({ closed }) => closed));
+-      rmSync(root, { recursive: true, force: true });
++      for (const { controller } of children) controller.abort();
++      const settled = await Promise.allSettled(children.map(({ completed }) => completed));
++      rmSync(root, { recursive: true, force: true });
++      for (const result of settled) {
++        if (result.status === 'rejected') throw result.reason;
++        if (result.value.error) throw new Error(result.value.error);
++      }
+     }
+   });
+ 
