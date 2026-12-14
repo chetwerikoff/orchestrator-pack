@@ -4910,7 +4910,205 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     return { ...f, g, claim };
   }
 
-  it('PR 2852: a second final-cap delta after a findings delta is refused with the architect diff-check route', async () => {
+  // Direct store admission uses the exact runner-owned request, not a
+  // hand-constructed durable record. The runner proves Git ancestry and CI;
+  // this seam exercises atomic allocation against the observed head.
+  function requestClassBDelta(f: ReturnType<typeof fixture>, fromSha: string,
+    toSha: string, priorFindings: unknown[]) {
+    const original = authenticateFinalCapOriginal(f);
+    let authority = readPackReviewAuthority(prNumber, f.options)!;
+    if (authority.currentHeadSha !== toSha) {
+      authority = observePackReviewHead({
+        prNumber, expectedTransitionSeq: authority.transitionSeq, headSha: toSha, options: f.options,
+      });
+    }
+    const issueDigest = computeBoundIssueSnapshotHash(f.frozenBody);
+    const sourceSlotIds = original.reviewRound!.sourceSlots.map(slot => slot.slotId);
+    const delta = {
+      originalRunId: original.id, originalCycleId: authority.cycle!.cycleId,
+      repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+      fromSha, toSha, reviewer: 'gpt' as const, sourceSlotIds, issueDigest, priorFindings,
+      contextDigest: createHash('sha256').update(stableJson({
+        originalRunId: original.id, cycleId: authority.cycle!.cycleId,
+        repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+        fromSha, toSha, reviewer: 'gpt', sourceSlotIds, issueDigest, unresolved: priorFindings,
+      })).digest('hex'),
+    };
+    return createPackReviewRun({
+      ...f.options, prNumber, headSha: toSha, sourceRepoRoot: f.input.sourceRepoRoot,
+      trustedPackRoot: process.cwd(), canonicalRepository: repository, resolvedReviewer: 'gpt',
+      reviewCycleId: authority.cycle!.cycleId, accountingVersion: original.accountingVersion,
+      surface: 'pack-review-runner', startReason: 'final-cap-delta',
+      automaticBudgetDisposition: 'non_consuming_explicit', allowRunnerFinalCapDeltaStart: true,
+      boundIssueSnapshotDigest: issueDigest, finalCapDelta: delta,
+      reviewRound: { ...original.reviewRound!, boundIssueSnapshotDigest: issueDigest,
+        settledSourceCount: undefined, sourceSlots: original.reviewRound!.sourceSlots.map(slot =>
+          ({ slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const })) },
+    });
+  }
+
+  function markClassBInvoked(f: ReturnType<typeof fixture>, runId: string) {
+    updatePackReviewRun(runId, {
+      executedReviewer: 'gpt', reviewerExecutionRunId: runId, reviewerInvokedForThisRun: true,
+    }, f.options);
+    return getPackReviewRun(runId, f.options)!;
+  }
+
+  it('class B store-locked delta admission: first request, delivered H2 findings, exact H3 reuse and competing H3 rejection', () => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+    const original = authenticateFinalCapOriginal(f);
+    // No H2: existing first allocation and identical incumbent reuse.
+    const first = requestClassBDelta(f, g.h1, g.h2, original.findings);
+    expect(first.created).toBe(true);
+    expect(requestClassBDelta(f, g.h1, g.h2, original.findings).run.id).toBe(first.run.id);
+    // A proven uninvoked failure leaves the first actual batch available.
+    setPackReviewRunTerminal(first.run.id, 'failed', { failureReason: 'final_cap_delta_pre_invocation_failed' }, f.options);
+    const h2 = markClassBInvoked(f, completeFinalCapDelta(f, g.h2, revisedBody, g.h1,
+      original.findings, 'findings').id);
+    const carried = [...h2.finalCapDelta!.priorFindings, ...h2.findings];
+    const h3 = requestClassBDelta(f, g.h2, g.h3, carried);
+    expect(h3.created).toBe(true);
+    expect(h3.run.id).not.toBe(h2.id);
+    const exact = requestClassBDelta(f, g.h2, g.h3, carried);
+    expect(exact).toMatchObject({ created: false, reused: true, run: { id: h3.run.id } });
+    const competitor = requestClassBDelta(f, g.h2, 'd'.repeat(40), carried);
+    expect(competitor).toMatchObject({ created: false, reused: true, run: { id: h3.run.id } });
+    expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(3);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+  });
+
+  it.each([{ verdict: 'clean', delivered: true }, { verdict: 'findings', delivered: false }] as const)(
+    'class B store-locked delta admission: no second allocation for $verdict delivered=$delivered',
+    ({ verdict, delivered }) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const original = authenticateFinalCapOriginal(f);
+      const h2 = markClassBInvoked(f, completeFinalCapDelta(f, g.h2, revisedBody, g.h1,
+        original.findings, verdict, delivered).id);
+      const carried = [...h2.finalCapDelta!.priorFindings, ...h2.findings];
+      if (delivered) {
+        expect(requestClassBDelta(f, g.h2, g.h3, carried)).toMatchObject({
+          created: false, reused: true, run: { id: h2.id },
+        });
+      } else {
+        expect(() => requestClassBDelta(f, g.h2, g.h3, carried)).toThrow(/admission does not match/);
+      }
+      expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(1);
+    });
+
+  it.each(['clean', 'findings'] as const)('class B round-2 fixer %s', async verdict => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const body = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+    const f = fixture({ frozenBodyOverride: body, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout,
+      scopeType: 'quality' });
+    const original = authenticateFinalCapOriginal(f);
+    const comments = f.transports.sourceProofs.map(row => row.comment);
+    const reviews: GithubReviewSummary[] = [f.transports.review];
+    const sends: PackGptSourceIdentity[] = [];
+    const notify = vi.fn(async () => ({ state: 'delivered' as const, reason: 'fixture' }));
+    const statusesByHead = new Map<string, string>();
+    let liveHead = g.h2;
+    const input = {
+      ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReadCurrentPrHead: async () => liveHead,
+      fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: body,
+      fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+      fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+      fixtureChangedPaths: ['feature.txt', 'fix.txt'], fixtureStrictDescendantTreeChanged: true,
+      fixtureReviewStdout: cleanPayload(), fixtureWorkerNotifier: notify,
+      fixtureRequiredStatusReader: async (head: string) => statusesByHead.get(head),
+      fixtureRequiredStatusWriter: async (request: { state: string; context: string }) => {
+        statusesByHead.set(liveHead, request.state);
+      },
+      fixtureGithubReviewTransport: {
+        ...f.input.fixtureGithubReviewTransport,
+        listReviews: async () => [...reviews],
+        postReview: async ({ body, commitId }: { body: string; commitId: string }) => {
+          const id = 29730000 + reviews.length;
+          const url = `https://github.com/${repository}/pull/${prNumber}#pullrequestreview-${id}`;
+          reviews.push({ id, url, body, commitId, userLogin: 'chetwerikoff',
+            state: 'COMMENTED', submittedAt: new Date().toISOString() });
+          return { id, url };
+        },
+      },
+      fixtureGptSourceCommentTransport: {
+        resolveActorLogin: async () => 'chetwerikoff',
+        listComments: async () => [...comments],
+        getComment: async (id: number | string) => {
+          const comment = comments.find(row => String(row.id) === String(id));
+          if (!comment) throw new Error('synthetic source missing');
+          return comment;
+        },
+      },
+      fixtureBeforeGptSourceCommentCensus: async ({ identity }: { identity: PackGptSourceIdentity }) => {
+        sends.push(identity);
+        const id = 29731000 + sends.length;
+        const timestamp = new Date().toISOString();
+        const findings = liveHead === g.h2 || verdict === 'findings';
+        const payload = findings && identity.slotId === original.reviewRound!.sourceSlots[0]!.slotId
+          ? JSON.stringify({ findings: [{ ...witnessSource.findings[0], type: 'quality' }] })
+          : 'NO_FINDINGS';
+        comments.push({ id, body: formatPackGptSourceCommentEnvelope(identity, payload),
+          actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
+          url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
+          issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+      },
+      deltaClaimOwned: vi.fn(() => true),
+    };
+    const execute = (head: string) => reconcileStalePackReviewRuns({ ...input, fixtureCurrentPrHeadSha: head });
+    const first = await execute(g.h2);
+    expect(first.results, JSON.stringify(first)).toContainEqual(expect.objectContaining({
+      settled: false, reason: 'final_cap_delta_findings_fixer_verification_required',
+      nextAction: expect.stringContaining('one non-consuming F..T fix-verification batch'),
+    }));
+    const h2 = listPackReviewRuns(f.options).find(run => run.finalCapDelta)!;
+    expect(h2.reviewVerdict).toBe('findings');
+    expect(statusesByHead.get(g.h2)).toBe('failure');
+    expect(notify).toHaveBeenCalledTimes(1);
+    const slots = original.reviewRound!.cardinality;
+    expect(sends).toHaveLength(slots);
+    await execute(g.h2);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(sends).toHaveLength(slots);
+    // Simulated fixer advances the live head without granting review success.
+    liveHead = g.h3;
+    expect(statusesByHead.get(g.h3)).not.toBe('success');
+    const next = await execute(g.h3);
+    expect(next.results, JSON.stringify(next)).toContainEqual(expect.objectContaining(verdict === 'clean'
+      ? { settled: true, reason: 'final_cap_descendant_settled', publicationHeadSha: g.h3 }
+      : { settled: false, reason: 'final_cap_delta_findings_bound_reached',
+          nextAction: expect.stringContaining('make one final fix commit') }));
+    const deltas = listPackReviewRuns(f.options).filter(run => run.finalCapDelta);
+    expect(deltas).toHaveLength(2);
+    expect(deltas.find(run => run.targetSha === g.h3)).toMatchObject({
+      reviewVerdict: verdict, finalCapDelta: { fromSha: g.h2, toSha: g.h3, originalRunId: original.id },
+    });
+    expect(sends).toHaveLength(2 * slots);
+    expect(statusesByHead.get(g.h3)).toBe(verdict === 'clean' ? 'success' : 'failure');
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    const notificationCount = notify.mock.calls.length;
+    await execute(g.h3);
+    expect(sends).toHaveLength(2 * slots);
+    expect(notify).toHaveBeenCalledTimes(notificationCount);
+    if (verdict === 'findings') {
+      // A later non-equivalent head receives order C, not a third batch.
+      const git = (...args: string[]) => runProcessSync({ command: 'git', args, cwd: g.checkout, inheritParentEnv: true });
+      writeFileSync(join(g.checkout, 'fix.txt'), 'third fix H4\n');
+      expect(git('add', 'fix.txt').ok).toBe(true);
+      expect(git('commit', '-m', 'fix H4').ok).toBe(true);
+      liveHead = git('rev-parse', 'HEAD').stdout.trim();
+      const later = await execute(liveHead);
+      expect(later.results, JSON.stringify(later)).toContainEqual(expect.objectContaining({
+        settled: false, reason: 'final_cap_delta_findings_bound_reached',
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(sends).toHaveLength(2 * slots);
+      expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(2);
+      expect(statusesByHead.get(liveHead)).not.toBe('success');
+    }
+  });
+
+  it('PR 2852: a nonqualifying legacy findings delta retains the architect diff-check route', async () => {
     const f = finalCapDeltaBoundCase('linear', 'findings');
     const runsBefore = listPackReviewRuns(f.options).length;
     const result = await reconcileStalePackReviewRuns(f.input);
