@@ -8739,7 +8739,8 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }],
   });
 
-  async function fixture(mode: 'findings' | 'clean' = 'findings') {
+  async function fixture(mode: 'findings' | 'clean' = 'findings', tier: 'T1' | 'T3' = 'T1') {
+    const boundBody = tier === 'T3' ? issueBody + '\n\n```complexity-tier\ntier: T3\n```' : issueBody;
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2573-persisted-json-'));
     roots.push(root);
     const storeRoot = join(root, 'store');
@@ -8754,17 +8755,17 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
 
     const options = { projectId: 'orchestrator-pack', storeRoot };
     const authority = initializePackReviewAuthority({
-      prNumber, headSha: HEAD, tier: 'T1',
+      prNumber, headSha: HEAD, tier,
       capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options: { storeRoot },
     });
     const round: PackReviewGptRoundRecord = {
       schema: 'pack-review-gpt-round/v1',
       reviewer: 'gpt',
-      tier: 'T1',
+      tier,
       roundOrdinal: 1,
       cardinality: 3,
       issueNumber: prNumber,
-      boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(issueBody),
+      boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(boundBody),
       sourceSlots: [1, 2, 3].map((ordinal) => ({
         slotId: 'source-' + String(ordinal).padStart(2, '0'),
         ordinal,
@@ -8776,8 +8777,9 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       trustedPackRoot: process.cwd(), sourceRepoRoot: process.cwd(),
       canonicalRepository: repository,
       reviewCycleId: authority.cycle!.cycleId,
-      logicalRoundOrdinal: 1, logicalRoundCap: 1,
-      resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume', linkedSessionId: 'synthetic-class-b-owner',
+      logicalRoundOrdinal: 1, logicalRoundCap: tier === 'T3' ? 2 : 1,
+      resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume',
+      linkedSessionId: tier === 'T3' ? '' : 'synthetic-class-b-owner',
       reviewRound: round,
     }).run;
 
@@ -8858,7 +8860,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
         holderContext: { pid: liveHolder ? process.pid : 2147483647 } });
       expect(claim.acquired).toBe(true);
       expect(bindReviewStartClaimToInitiatingRun(claim, run.id, options)).toMatchObject({ ok: true });
-      updatePackReviewRun(run.id, { workerNotificationBinding: {
+      if (tier !== 'T3') updatePackReviewRun(run.id, { workerNotificationBinding: {
         schemaVersion: 1, runtime: 'orca', id: 'synthetic-worker', generation: 'synthetic-generation',
         workspacePath: process.cwd(), headSha: HEAD,
       } } as unknown as Partial<PackReviewRunRecord>, options);
@@ -8889,10 +8891,10 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       },
       fixtureWorkerNotifier: notify,
       fixturePrBody: `Closes #${prNumber}`,
-      fixtureIssueTitle: '[T1] Synthetic pathless source',
-      fixtureIssueBody: issueBody, fixtureIssueNumber: prNumber,
+      fixtureIssueTitle: '[' + tier + '] Synthetic pathless source',
+      fixtureIssueBody: boundBody, fixtureIssueNumber: prNumber,
       fixtureChangedPaths: ['scripts/pack-review-runner.ts'],
-      fixtureBoundIssueSnapshotBytes: issueBody,
+      fixtureBoundIssueSnapshotBytes: boundBody,
       resolveRepositorySlug: async () => repository,
     });
     return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim, transport };
@@ -8987,6 +8989,30 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     expect(f.reviews).toHaveLength(1);
     expect(f.statuses).toEqual(['success']);
     expect(f.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('class B post-exit clean: unbound dead T3 R1 releases before same-head R2 without a success notification', async () => {
+    const f = await fixture('clean', 'T3');
+    const claim = f.bindClaim();
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+    }));
+    expect(f.statuses).toEqual(['pending']);
+    expect(f.notify).not.toHaveBeenCalled();
+    const cycle = readPackReviewAuthority(prNumber, f.options)?.cycle;
+    expect(cycle?.consumedRoundOrdinals).toEqual([1]);
+    expect(cycle?.reviewStageComplete).not.toBe(true);
+    expect(existsSync(claim.path!)).toBe(false);
+    const r2 = acquireReviewStartClaim({ projectId: f.options.projectId, prNumber, headSha: HEAD,
+      surface: 'class-b-required-r2', startReason: 'fixture-r2', reviewRuns: listPackReviewRuns(f.options) });
+    expect(r2.acquired).toBe(true);
+    const before = readFileSync(r2.path!, 'utf8');
+    await f.reconcile();
+    expect(readFileSync(r2.path!, 'utf8')).toBe(before);
+    expect(f.reviews).toHaveLength(1);
+    expect(f.notify).not.toHaveBeenCalled();
   });
 
   it('class B post-exit clean: a live claim holder on a dead runner is observed, not taken over', async () => {
