@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import {
   acquireReviewStartClaim,
   bindReviewStartClaimToInitiatingRun,
+  bindReviewStartClaimToVisibleRun,
   completeAfterRunInvoke,
   completeReviewStartClaim,
   getActiveRecords,
@@ -68,6 +69,35 @@ describe('review-start claim TypeScript authority', () => {
     });
     return { root, namespace, storeRoot, projectId, prNumber, headSha, makeRun, acquire };
   }
+
+  it('class B post-exit clean: visibility-only binding cannot downgrade explicit run ownership', () => {
+    const fx = currentRunFixture();
+    try {
+      const claim = fx.acquire();
+      expect(claim.acquired).toBe(true);
+      const run = fx.makeRun();
+      setPackReviewRunTerminal(run.id, 'up_to_date', {}, fx);
+      const reviewRuns = listPackReviewRuns(fx);
+      expect(bindReviewStartClaimToVisibleRun(claim, reviewRuns))
+        .toMatchObject({ ok: true, boundRunId: run.id });
+      expect(getActiveRecords(fx.namespace)[0]).toMatchObject({
+        boundRunId: run.id, visibilityOnlyBoundRunId: run.id,
+      });
+
+      // An actual delivery owner can bind the same persisted run. A later
+      // visibility observation must never turn that live owner into a
+      // recoverable visibility-only generation.
+      expect(bindReviewStartClaimToInitiatingRun(claim, run.id, fx))
+        .toMatchObject({ ok: true, boundRunId: run.id });
+      expect(getActiveRecords(fx.namespace)[0]).not.toHaveProperty('visibilityOnlyBoundRunId');
+      expect(bindReviewStartClaimToVisibleRun(claim, reviewRuns))
+        .toMatchObject({ ok: true, boundRunId: run.id });
+      expect(getActiveRecords(fx.namespace)[0]).not.toHaveProperty('visibilityOnlyBoundRunId');
+      expect(completeReviewStartClaim(claim, 'test_cleanup')).toMatchObject({ ok: true });
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
 
   it.each(['clean', 'findings', 'notification-unknown', 'wrong-run', 'partial'] as const)(
     'class B post-exit clean or ambiguous claim boundary: %s', mode => {
