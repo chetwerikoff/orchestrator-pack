@@ -8914,6 +8914,44 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     expect(f.reviews).toHaveLength(1);
   });
 
+  it.each(['before-notification', 'after-notification', 'unknown-notification'] as const)(
+    'class B post-exit clean: interrupted durable delivery %s', async interruption => {
+      const f = await fixture('clean');
+      // Build the actual durable verdict/COMMENT/status via isolated normal
+      // reconciliation. Reconstruct the interrupted exact claim and channel
+      // receipt boundary without a second source invocation.
+      await f.reconcile();
+      const claim = f.bindClaim();
+      const file = join(f.storeRoot, 'runs', f.runId + '.json');
+      const persisted = JSON.parse(readFileSync(file, 'utf8')) as PackReviewRunRecord;
+      expect(persisted.deliveryOutcomes.requiredStatus?.state).toBe('succeeded');
+      expect(persisted.deliveryOutcomes.workerNotification?.state).toBe('delivered');
+      if (interruption === 'before-notification') {
+        delete persisted.deliveryOutcomes.workerNotification;
+        f.notify.mockClear();
+      } else if (interruption === 'unknown-notification') {
+        persisted.deliveryOutcomes.workerNotification = {
+          ...persisted.deliveryOutcomes.workerNotification!,
+          state: 'escalated', reason: 'submission_outcome_unresolved',
+        };
+      }
+      writeFileSync(file, JSON.stringify(persisted));
+      const writes = f.statuses.length;
+      const result = await f.reconcile();
+      const confirmed = interruption !== 'unknown-notification';
+      expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        runId: f.runId, claimRelease: { ok: confirmed, outcome: confirmed
+          ? 'released_after_run_terminalized' : 'escalated_ambiguous' },
+      }));
+      expect(existsSync(claim.path!)).toBe(false);
+      expect(f.statuses).toHaveLength(writes);
+      expect(f.reviews).toHaveLength(1);
+      expect(f.notify).toHaveBeenCalledTimes(1);
+      await f.reconcile();
+      expect(f.notify).toHaveBeenCalledTimes(1);
+      expect(f.reviews).toHaveLength(1);
+    });
+
   it.each(['missing', 'conflicting'] as const)('class B post-exit ambiguous: %s source evidence', async mode => {
     const f = await fixture('clean');
     const claim = f.bindClaim();
