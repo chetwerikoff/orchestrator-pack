@@ -332,8 +332,9 @@ describe('Orca task terminal ownership persistence', () => {
           : { ok: false, error: { code: 'not_found', message: 'old terminal absent' } };
       }
       if (operation === 'terminal list') {
-        const requested = args[args.indexOf('--worktree') + 1];
-        const listed = terminals.filter((terminal) => !requested || terminal.worktreePath === requested);
+        const worktreeIndex = args.indexOf('--worktree');
+        const listed = worktreeIndex === -1
+          ? terminals : terminals.filter((terminal) => terminal.worktreePath === args[worktreeIndex + 1]);
         return { ok: true, result: { terminals: listed, totalCount: listed.length, truncated: false } };
       }
       return { ok: false, error: { code: 'unexpected', message: operation } };
