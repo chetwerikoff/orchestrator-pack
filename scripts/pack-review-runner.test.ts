@@ -8739,7 +8739,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }],
   });
 
-  async function fixture(mode: 'findings' | 'clean' = 'findings', tier: 'T1' | 'T3' = 'T1') {
+  async function fixture(mode: 'findings' | 'clean' | 'advisory' = 'findings', tier: 'T1' | 'T3' = 'T1') {
     const boundBody = tier === 'T3' ? issueBody + '\n\n```complexity-tier\ntier: T3\n```' : issueBody;
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2573-persisted-json-'));
     roots.push(root);
@@ -8803,7 +8803,11 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       comments.push({
         id: commentId,
         body: formatPackGptSourceCommentEnvelope(
-          identity, index === 0 && mode === 'findings' ? rawPathlessFinding : 'NO_FINDINGS',
+          identity, index === 0 && mode !== 'clean'
+            ? (mode === 'advisory'
+              ? rawPathlessFinding.replace('"severity":"blocking"', '"severity":"non-blocking"')
+              : rawPathlessFinding)
+            : 'NO_FINDINGS',
         ),
         url: 'https://github.com/' + repository + '/pull/' + prNumber + '#issuecomment-' + commentId,
         issueUrl: 'https://api.github.com/repos/' + repository + '/issues/' + prNumber,
@@ -8816,7 +8820,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       return {
         ...slot, lifecycle: 'terminal' as const, invocationId,
         attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T00:00:00Z',
-        terminalClass: index === 0 && mode === 'findings' ? 'complete_findings' : 'complete_clean',
+        terminalClass: index === 0 && mode !== 'clean' ? 'complete_findings' : 'complete_clean',
         terminalResult: {
           schema: 'turn-result/v1', state: 'ok', scope: 'none',
           cause: 'github_source_comment_credentialed',
@@ -8837,7 +8841,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     const storedPayload = restored.reviewRound!.sourceSlots[0]!.payload as {
       verdict: string; findings: Array<{ filePath?: string; body: string }>;
     };
-    if (mode === 'findings') {
+    if (mode !== 'clean') {
       expect(storedPayload.verdict).toBe('findings');
       expect(storedPayload.findings[0]!.body).toContain('path: (none)');
       expect(Object.prototype.hasOwnProperty.call(storedPayload.findings[0], 'filePath')).toBe(false);
@@ -8900,7 +8904,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim, transport };
   }
 
-  it.each(['clean', 'findings'] as const)('class B post-exit clean or deliverable findings: %s', async mode => {
+  it.each(['clean', 'findings', 'advisory'] as const)('class B post-exit clean or deliverable findings: %s', async mode => {
     const f = await fixture(mode);
     const claim = f.bindClaim();
     const result = await f.reconcile();
@@ -8910,8 +8914,18 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       ownerNotification: expect.objectContaining({ state: 'delivered' }),
     }));
     expect(existsSync(claim.path!)).toBe(false);
-    expect(f.statuses.at(-1)).toBe(mode === 'clean' ? 'success' : 'failure');
-    expect(getPackReviewRun(f.runId, f.options)?.reviewVerdict).toBe(mode);
+    expect(f.statuses.at(-1)).toBe(mode === 'findings' ? 'failure' : 'success');
+    const settled = getPackReviewRun(f.runId, f.options);
+    expect(settled?.reviewVerdict).toBe(mode === 'clean' ? 'clean' : 'findings');
+    if (mode === 'advisory') {
+      expect(settled).toMatchObject({ status: 'commented', findingCount: 1,
+        reviewRound: { settledSourceCount: 3 },
+        deliveryOutcomes: { requiredStatus: { state: 'succeeded' } } });
+      expect(readPackReviewAuthority(prNumber, f.options)).toMatchObject({
+        terminal: { runId: f.runId, reviewVerdict: 'findings', reviewStatus: 'commented' },
+        cycle: { state: 'closed', reviewStageComplete: true },
+      });
+    }
     expect(f.notify).toHaveBeenCalledTimes(1);
     const writes = f.statuses.length;
     await f.reconcile();
