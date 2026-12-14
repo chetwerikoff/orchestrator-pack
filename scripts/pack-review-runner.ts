@@ -52,6 +52,7 @@ import {
   type CarryoverReplayResult,
 } from './pack-review-carryover.ts';
 import {
+  PackReviewAuthorityError,
   PACK_REVIEW_AUTHORITY_PHASES,
   PACK_REVIEW_CAP_MAP_VERSION,
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
@@ -99,7 +100,7 @@ import {
   testReviewStartClaimOwnership,
   type ClaimResult,
 } from './lib/review-start-claim-store.ts';
-import { acquirePostExitRecoveryClaim, releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
+import { POST_EXIT_RECOVERY_SURFACE, acquirePostExitRecoveryClaim, releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
 import {
   PACK_REVIEW_ARBITER_TIMEOUT_MS,
   formatArbiterNotFixingSection,
@@ -5613,7 +5614,25 @@ async function recoverPostExitGptClaim(options: {
       ? { settledRun: fresh, outcome: released.outcome }
       : released.ok === true ? { outcome: trim(released.outcome) || 'escalated_ambiguous' }
         : observation();
-  } catch { return fail(); }
+  } catch (error) {
+    // Even an unexpected same-run authority CAS loss is not source
+    // disagreement. Re-read the exact run and authority; leave its active
+    // claim for observation/reconciliation instead of retiring it as ambiguous.
+    if (error instanceof PackReviewAuthorityError && error.code === 'authority_transition_conflict') {
+      try {
+        const current = getPackReviewRun(options.run.id, { projectId, storeRoot });
+        const authority = readPackReviewAuthority(options.run.prNumber, { storeRoot });
+        if (current && current.projectId === projectId
+            && current.prNumber === options.run.prNumber && current.targetSha === options.run.targetSha
+            && current.headSha === current.targetSha && current.reviewCycleId === options.run.reviewCycleId
+            && current.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+            && hasPersistedPackReviewVerdict(current)
+            && authority?.currentHeadSha === current.targetSha && authority.cycle?.cycleId === current.reviewCycleId
+            && (!authority.terminal || authority.terminal.runId === current.id)) return observation();
+      } catch { /* retain the original exact-evidence failure handling */ }
+    }
+    return fail();
+  }
 }
 
 function githubEvidenceObject(value: unknown): Record<string, unknown> {
@@ -9582,6 +9601,18 @@ export async function reconcileStalePackReviewRuns(
     if (closedPrs.has(candidate.prNumber)) continue;
     const activeStale = isPackReviewRunStale(candidate);
     if (input.staleOnly && !activeStale) continue;
+    // Non-scoped stale recovery must not bypass an elected post-exit owner
+    // through the older generic delivery path. Only scoped recovery may
+    // transfer that exact claim after its holder dies.
+    if ((input.staleOnly || input.prNumber !== candidate.prNumber
+        || !(input.immediate || input.recoverActiveGptSources))
+        && candidate.reviewRound?.reviewer === 'gpt'
+        && candidate.automaticBudgetDisposition === 'consume') {
+      const namespace = resolveReviewStartClaimNamespace({ projectId });
+      const held = readClaimRecord(claimPath(namespace, candidate.prNumber, candidate.targetSha));
+      if (held.ok && held.record?.state === 'active' && held.record.boundRunId === candidate.id
+          && held.record.holder.surface === POST_EXIT_RECOVERY_SURFACE) continue;
+    }
     // The live final-cap delta owner is still settling its source batch.
     // Do not let generic active recovery freeze or journal that same round
     // concurrently. Dead-owner source recovery remains available; same-head
