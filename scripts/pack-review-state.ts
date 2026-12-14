@@ -1534,14 +1534,28 @@ export interface PackReviewArchitectAdjudicationRow {
 export function soleBlockingQualityFindingCode(findings: readonly unknown[]): string | undefined {
   const blocking = findings.filter((finding) => (
     finding !== null && typeof finding === 'object'
-    && (finding as Record<string, unknown>).severity === 'blocking'
+    && ['blocking', 'error'].includes(String((finding as Record<string, unknown>).severity))
   )) as Array<Record<string, unknown>>;
-  if (blocking.length === 0) return undefined;
-  if (!blocking.every((finding) => finding.type === 'quality'
-      && typeof finding.code === 'string' && finding.code.trim() !== '')) {
-    return undefined;
+  const codes = new Set<string>();
+  for (const finding of blocking) {
+    if (finding.severity === 'blocking') {
+      if (finding.type !== 'quality' || typeof finding.code !== 'string' || !finding.code.trim()
+          || (finding.category !== undefined && finding.category !== 'quality')) return undefined;
+      codes.add(finding.code);
+      continue;
+    }
+    // The existing structured reviewer emitter maps blocking -> error,
+    // type -> category, and puts the original code in the fixed header of
+    // body. Read only that canonical header, never a code in summary/details.
+    // The raw persisted findings and their digests are not rewritten.
+    if (finding.category !== 'quality' || typeof finding.body !== 'string') return undefined;
+    const header = /^type: quality\r?\ncode: ([^\r\n]+)\r?\nseverity: blocking\r?\npath: /.exec(finding.body);
+    const code = header?.[1];
+    if (!code || code !== code.trim()
+        || (finding.type !== undefined && finding.type !== 'quality')
+        || (finding.code !== undefined && finding.code !== code)) return undefined;
+    codes.add(code);
   }
-  const codes = new Set(blocking.map((finding) => finding.code as string));
   return codes.size === 1 ? [...codes][0] : undefined;
 }
 
