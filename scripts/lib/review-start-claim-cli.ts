@@ -32,7 +32,8 @@ import {
   resolveBindingProjectNamespace,
 } from '../../docs/review-start-claim-run-binding.mjs';
 import { SUPPORTED_NODE_MAJOR } from '../toolchain/node-runtime-contract.mjs';
-import { getPackReviewRun, hasPersistedPackReviewVerdict, hasValidPackReviewDeliveryOutcome } from './pack-review-run-store.ts';
+import { getPackReviewRun, hasPersistedPackReviewVerdict, hasValidPackReviewDeliveryOutcome,
+  packReviewFinalCapDeltaProvesNoInvocation, type PackReviewRunRecord } from './pack-review-run-store.ts';
 import { readPackReviewAuthority } from '../pack-review-state.ts';
 import { classifyPackReviewPayload, packReviewJournaledPayload } from './pack-review-delivery.ts';
 import {
@@ -1221,8 +1222,21 @@ export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[]
   const boundRunId = asString(required.claim.boundRunId);
   const boundGptRun = Boolean(boundRunId && reviewRuns.some(value => {
     const run = asRecord(value);
-    return asString(run.id ?? run.runId) === boundRunId
-      && asRecord(run.reviewRound).reviewer === 'gpt';
+    const round = asRecord(run.reviewRound);
+    if (asString(run.id ?? run.runId) !== boundRunId || round.reviewer !== 'gpt') return false;
+    // Only a genuinely failed, exact bound delta can be retried on proof of
+    // no invocation. In particular, a stale list projection is not a
+    // persisted terminal, and partial legacy rows do not prove no invocation.
+    if (run.automaticBudgetDisposition !== 'non_consuming_explicit'
+        || run.stale === true || run.latestRunStatus !== 'failed'
+        || run.id !== boundRunId || run.runId !== boundRunId
+        || run.projectId !== required.claim.projectNamespace || run.prNumber !== required.claim.prNumber
+        || run.targetSha !== required.claim.headSha || run.headSha !== required.claim.headSha
+        || !Array.isArray(round.sourceSlots) || round.sourceSlots.length === 0
+        || round.sourceSlots.length !== round.cardinality) return true;
+    try {
+      return !packReviewFinalCapDeltaProvesNoInvocation(run as unknown as PackReviewRunRecord);
+    } catch { return true; }
   }));
   if (!settlement && !boundGptRun
       && !visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {

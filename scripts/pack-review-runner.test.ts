@@ -142,6 +142,7 @@ import { configuredProfileKey, profileDirs } from './chatgpt-browser-turn/storag
 import { observationRecordPath } from './chatgpt-browser-turn/state-light-turn-observation.ts';
 import {
   acquireReviewStartClaim, bindReviewStartClaimToInitiatingRun, claimPath, completeAfterRunInvoke, resolveReviewStartClaimNamespace,
+  releaseAfterRunFailure,
 } from './lib/review-start-claim-store.ts';
 import {
   boundIssueSnapshotArtifactPaths,
@@ -4930,6 +4931,33 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     }, f.options);
     return { original, authority, delta: getPackReviewRun(failed.run.id, f.options)! };
   }
+
+  it.each([
+    { sourceAttempted: false, expected: 'released_for_retry' },
+    { sourceAttempted: true, expected: 'escalated_ambiguous' },
+  ] as const)('class B post-exit delta claim release: sourceAttempted=$sourceAttempted', ({ sourceAttempted, expected }) => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+    const claim = acquireReviewStartClaim({ projectId: f.options.projectId, prNumber, headSha: g.h2,
+      surface: 'pack-review-runner', startReason: 'final-cap-delta', reviewRuns: [] });
+    expect(claim.acquired).toBe(true);
+    const { delta } = failedFinalCapDelta(f, g, sourceAttempted, true);
+    expect(bindReviewStartClaimToInitiatingRun(claim, delta.id, f.options)).toMatchObject({ ok: true });
+    setPackReviewRunTerminal(delta.id, 'failed', {
+      failureReason: sourceAttempted ? 'final_cap_delta_incomplete' : 'final_cap_delta_pre_invocation_failed',
+    }, f.options);
+    const runs = listPackReviewRuns(f.options);
+    expect(runs.find(run => run.id === delta.id)).toMatchObject({
+      status: 'failed', automaticBudgetDisposition: 'non_consuming_explicit',
+    });
+    const result = releaseAfterRunFailure(claim, runs, 'final_cap_settlement_refused');
+    expect(result).toMatchObject({ ok: true, outcome: expected });
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(JSON.parse(readFileSync(String(result.terminalPath), 'utf8'))).toMatchObject({
+      state: 'terminal', outcome: expected, boundRunId: delta.id,
+    });
+    expect(getPackReviewRun(delta.id, f.options)?.reviewVerdict).toBeUndefined();
+  });
 
   function finalCapDeltaBoundCase(kind: 'linear' | 'pure-merge', firstDelta: 'clean' | 'findings') {
     const g = finalCapDeltaBoundGraph(kind);
