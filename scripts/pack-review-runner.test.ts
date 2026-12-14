@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mapGptReplyToReviewPayload } from './lib/pack-gpt-reviewer.ts';
+import { scrubForProviderInput, MAPPING_PREFLIGHT_SCRUB_OPTIONS } from './lib/reviewer-contract-mapping.ts';
 import { authorizeTargetGhInvocation, TargetGhAuthorizationError } from './lib/gh-target-authorization.ts';
 import { resolveTargetContext } from './lib/target-context.ts';
 import { PACK_GPT_REVIEW_RESULT_SCHEMA, runPackGptReviewCommand } from './pack-gpt-review.ts';
@@ -160,6 +161,7 @@ import {
   reconcilePackReviewTier,
   selectPackReviewGptSourceCardinality,
   settleLogicalPackReviewFindingsByStrictDescendant,
+  soleBlockingQualityFindingCode,
   stableJson,
 } from './pack-review-state.ts';
 
@@ -2771,6 +2773,39 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
         });
     });
 
+    it.each(['scrub', 'different-raw', 'criteria'] as const)('class B redaction amendment %s at repeated live read', async mode => {
+      const original = fixBody('original');
+      const f = fixture('gpt', original, true);
+      const h = harness(f);
+      const raw = tierT2 + '## Prerequisite\napi_key = synthetic-fixture-only\n\n## Fix criteria\n- amended behavior\n';
+      const scrub = scrubForProviderInput(raw, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+      if (!scrub.ok) throw new Error('standalone fixture credential unexpectedly decision-bearing');
+      expect(scrub.scrubbed).not.toBe(raw);
+      const observed = mode === 'scrub' ? scrub.scrubbed
+        : mode === 'different-raw' ? raw.replace('synthetic-fixture-only', 'different-synthetic-fixture')
+        : scrub.scrubbed.replace('amended behavior', 'unreviewed behavior');
+      const request = h.request(raw);
+      const writer = request.fixtureRequiredStatusWriter;
+      request.fixtureRequiredStatusWriter = async value => {
+        await writer(value);
+        request.fixtureIssueBody = observed;
+      };
+      const result = await maybeAdmitPackReviewBodyAmendment(request, admitOptions(f));
+      if (mode === 'scrub') {
+        expect(result).toMatchObject({ amendmentAdmission: true, reason: 'body_amendment_admitted' });
+        expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.amendmentOrigin)
+          .toMatchObject({ amendedBodyDigest: computeBoundIssueSnapshotHash(raw) });
+      } else {
+        expect(result).toMatchObject({ amendmentAdmission: false });
+        expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.amendmentOrigin)
+          .toBeUndefined();
+      }
+      expect(h.getStatus()).not.toBe('success');
+      const snapshot = resolveBoundIssueSnapshot({ projectId: f.projectId, prNumber: f.prNumber,
+        prHeadSha: f.reviewed, issueNumber: f.issueNumber, snapshotDigest: computeBoundIssueSnapshotHash(original) });
+      expect(readFileSync(snapshot.snapshotPath!, 'utf8')).toBe(original);
+    });
+
     it('heading spelling alone is not a behavior change; mixed, duplicate and empty criteria name the accepted headings and recover', async () => {
       const f = fixture('codex', acceptanceBody('original'), true);
       const h = harness(f);
@@ -4996,6 +5031,62 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       }
       expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(1);
     });
+
+  it.each(['H1', 'delta'] as const)('class B architect DEFER reuse from real journal on %s', async mode => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const body = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+    const f = fixture({ frozenBodyOverride: body, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout,
+      scopeType: 'quality' });
+    const original = authenticateFinalCapOriginal(f);
+    const head = mode === 'H1' ? g.h1 : g.h2;
+    const delta = mode === 'delta' ? completeFinalCapDelta(f, head, body, g.h1, undefined, 'findings') : undefined;
+    const code = soleBlockingQualityFindingCode(original.findings);
+    expect(code).toBeDefined();
+    const stateRoot = join(f.options.storeRoot, 'class-b-triage');
+    process.env.ORCHESTRATOR_PACK_STATE_ROOT = stateRoot;
+    const finding = { id: code, title: 'Synthetic quality finding', body: 'Synthetic finding body',
+      prNumber, headSha: head, status: 'open', severity: 'blocking' };
+    function adjudicate(verdict: 'DEFER' | 'BLOCK') {
+      const call = (command: string, data: Record<string, unknown>) => {
+        const result = runProcessSync({ command: process.execPath,
+          args: [join(process.cwd(), 'docs/merge-triage-gate.mjs'), command],
+          cwd: process.cwd(), inheritParentEnv: true,
+          env: { OPK_SESSION_KIND: 'architect', ORCHESTRATOR_PACK_STATE_ROOT: stateRoot },
+          input: JSON.stringify({ stateRoot, ...data }),
+        });
+        expect(result.ok, result.stderr).toBe(true);
+        return JSON.parse(result.stdout);
+      };
+      const appeal = call('fileWorkerAppeal', { prNumber, headSha: head, finding, gateRunId: 'class-b-' + verdict });
+      const adjudicationId = appeal.inbox.adjudication_id;
+      const token = call('issueArchitectToken', { adjudicationId });
+      expect(call('adjudicateArchitectFinding', { adjudicationId,
+        adjudicationProvenanceToken: token.adjudication_provenance_token, actorSession: 'synthetic-architect',
+        verdict, finding, findings: [finding] }).verdict).toBe(verdict);
+    }
+    const send = vi.fn(() => { throw new Error('exact result reuse must not send a reviewer'); });
+    const request = { ...f.input, fixtureCurrentPrHeadSha: head, fixtureIssueBody: body,
+      fixtureReviewCompareStatus: mode === 'H1' ? 'identical' : 'ahead',
+      fixtureChangedPaths: ['feature.txt', 'fix.txt'], fixtureStrictDescendantTreeChanged: true,
+      deltaClaimOwned: send };
+    const initialTerminal = readPackReviewAuthority(prNumber, f.options)?.terminal;
+    adjudicate('DEFER');
+    const settled = await reconcileStalePackReviewRuns(request);
+    expect(settled.results, JSON.stringify(settled)).toContainEqual(expect.objectContaining({
+      settled: true, reason: 'final_cap_architect_defer_settled', publicationHeadSha: head,
+    }));
+    expect(f.statuses.at(-1)?.state).toBe('success');
+    expect(readPackReviewAuthority(prNumber, f.options)?.terminal).toEqual(initialTerminal);
+    if (delta) expect(getPackReviewRun(delta.id, f.options)?.findings).toEqual(delta.findings);
+    const runCount = listPackReviewRuns(f.options).length;
+    await reconcileStalePackReviewRuns(request);
+    expect(listPackReviewRuns(f.options)).toHaveLength(runCount);
+    expect(send).not.toHaveBeenCalled();
+    adjudicate('BLOCK');
+    const blocked = await reconcileStalePackReviewRuns(request);
+    expect(blocked.results).toContainEqual(expect.objectContaining({ settled: false }));
+    expect(f.statuses.at(-1)?.state).not.toBe('success');
+  });
 
   it.each(['clean', 'findings'] as const)('class B round-2 fixer %s', async verdict => {
     const g = finalCapDeltaBoundGraph('linear');
