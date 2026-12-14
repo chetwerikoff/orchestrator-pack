@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mapGptReplyToReviewPayload } from './lib/pack-gpt-reviewer.ts';
+import { scrubForProviderInput, MAPPING_PREFLIGHT_SCRUB_OPTIONS } from './lib/reviewer-contract-mapping.ts';
 import { authorizeTargetGhInvocation, TargetGhAuthorizationError } from './lib/gh-target-authorization.ts';
 import { resolveTargetContext } from './lib/target-context.ts';
 import { PACK_GPT_REVIEW_RESULT_SCHEMA, runPackGptReviewCommand } from './pack-gpt-review.ts';
@@ -140,7 +141,8 @@ import { getPackReviewerPreferencePath, writePackReviewerPreference } from './li
 import { configuredProfileKey, profileDirs } from './chatgpt-browser-turn/storage-common.ts';
 import { observationRecordPath } from './chatgpt-browser-turn/state-light-turn-observation.ts';
 import {
-  acquireReviewStartClaim, claimPath, completeAfterRunInvoke, resolveReviewStartClaimNamespace,
+  acquireReviewStartClaim, bindReviewStartClaimToInitiatingRun, claimPath, completeAfterRunInvoke, resolveReviewStartClaimNamespace,
+  releaseAfterRunFailure,
 } from './lib/review-start-claim-store.ts';
 import {
   boundIssueSnapshotArtifactPaths,
@@ -160,6 +162,7 @@ import {
   reconcilePackReviewTier,
   selectPackReviewGptSourceCardinality,
   settleLogicalPackReviewFindingsByStrictDescendant,
+  soleBlockingQualityFindingCode,
   stableJson,
 } from './pack-review-state.ts';
 
@@ -2771,6 +2774,39 @@ describe('Issue #2565 strict-descendant final-cap body binding', () => {
         });
     });
 
+    it.each(['scrub', 'different-raw', 'criteria'] as const)('class B redaction amendment %s at repeated live read', async mode => {
+      const original = fixBody('original');
+      const f = fixture('gpt', original, true);
+      const h = harness(f);
+      const raw = tierT2 + '## Prerequisite\napi_key = synthetic-fixture-only\n\n## Fix criteria\n- amended behavior\n';
+      const scrub = scrubForProviderInput(raw, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+      if (!scrub.ok) throw new Error('standalone fixture credential unexpectedly decision-bearing');
+      expect(scrub.scrubbed).not.toBe(raw);
+      const observed = mode === 'scrub' ? scrub.scrubbed
+        : mode === 'different-raw' ? raw.replace('synthetic-fixture-only', 'different-synthetic-fixture')
+        : scrub.scrubbed.replace('amended behavior', 'unreviewed behavior');
+      const request = h.request(raw);
+      const writer = request.fixtureRequiredStatusWriter;
+      request.fixtureRequiredStatusWriter = async value => {
+        await writer(value);
+        request.fixtureIssueBody = observed;
+      };
+      const result = await maybeAdmitPackReviewBodyAmendment(request, admitOptions(f));
+      if (mode === 'scrub') {
+        expect(result).toMatchObject({ amendmentAdmission: true, reason: 'body_amendment_admitted' });
+        expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.amendmentOrigin)
+          .toMatchObject({ amendedBodyDigest: computeBoundIssueSnapshotHash(raw) });
+      } else {
+        expect(result).toMatchObject({ amendmentAdmission: false });
+        expect(readPackReviewAuthority(f.prNumber, { storeRoot: f.storeRoot })?.cycle?.amendmentOrigin)
+          .toBeUndefined();
+      }
+      expect(h.getStatus()).not.toBe('success');
+      const snapshot = resolveBoundIssueSnapshot({ projectId: f.projectId, prNumber: f.prNumber,
+        prHeadSha: f.reviewed, issueNumber: f.issueNumber, snapshotDigest: computeBoundIssueSnapshotHash(original) });
+      expect(readFileSync(snapshot.snapshotPath!, 'utf8')).toBe(original);
+    });
+
     it('heading spelling alone is not a behavior change; mixed, duplicate and empty criteria name the accepted headings and recover', async () => {
       const f = fixture('codex', acceptanceBody('original'), true);
       const h = harness(f);
@@ -3711,7 +3747,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       fixtureRequiredStatusWriter: async (request: { state: string; context: string }) => { statuses.push(request); },
       fixtureRequiredStatusReader: async (_headSha: string) => statuses.at(-1)?.state,
     };
-    return { input, options, authority, run, transports, read, statuses, frozenBody };
+    return { input, options, authority, run, transports, read, statuses, frozenBody, sourcePayload };
   }
 
   // Strict-descendant status recovery cases now carry a preflight snapshot of
@@ -3821,7 +3857,9 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         repository: f.input.repoSlug, prNumber, headSha: toSha,
         runId: delta.run.id, slotId: slot.slotId, invocationId,
       };
-      const sourceBody = formatPackGptSourceCommentEnvelope(commentIdentity, 'NO_FINDINGS');
+      const sourceReply = findings.length > 0
+        ? JSON.stringify({ findings: [JSON.parse(f.sourcePayload).findings[0]] }) : 'NO_FINDINGS';
+      const sourceBody = formatPackGptSourceCommentEnvelope(commentIdentity, sourceReply);
       return {
         slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'terminal' as const,
         invocationId, attemptOrdinal: 1,
@@ -3848,7 +3886,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     const deltaReviewUrl = `https://github.com/${f.input.repoSlug}/pull/${prNumber}#pullrequestreview-${deltaReviewId}`;
     const deltaFindings = verdict === 'findings'
       ? [{ ...deltaFinding, sourceSlotId: sourceSlots[0]!.slotId }] : [];
-    setPackReviewRunTerminal(delta.run.id, 'up_to_date', {
+    setPackReviewRunTerminal(delta.run.id, verdict === 'findings' ? 'changes_requested' : 'up_to_date', {
       reviewVerdict: verdict, findingCount: deltaFindings.length, findings: deltaFindings,
       ...(delivered ? {
         githubReviewId: deltaReviewId, githubReviewUrl: deltaReviewUrl,
@@ -3856,7 +3894,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
         githubReviewReconciliation: {
           schemaVersion: 1 as const, event: 'COMMENT' as const, phase: 'complete' as const,
           actorLogin: 'chetwerikoff',
-          commentBody: `## Pack review — no findings\n\nRun: \`${delta.run.id}\`\nHead: \`${toSha}\`\n`,
+          commentBody: `## Pack review — ${verdict === 'findings' ? 'findings' : 'no findings'}\n\nRun: \`${delta.run.id}\`\nHead: \`${toSha}\`\n`,
           commentReviewId: deltaReviewId, commentReviewUrl: deltaReviewUrl,
           pendingDismissalReviewIds: [], dismissedReviewIds: [],
           preparedAtUtc: '2026-10-14T01:00:00Z', updatedAtUtc: '2026-10-14T01:00:00Z',
@@ -3870,7 +3908,7 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
       deliveryOutcomes: delivered ? {
         githubComment: {
           state: 'succeeded', recordedAtUtc: new Date().toISOString(),
-          reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.run.id,
+          reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.run.id + ':' + toSha,
         },
       } : {},
     }, f.options);
@@ -4894,6 +4932,33 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     return { original, authority, delta: getPackReviewRun(failed.run.id, f.options)! };
   }
 
+  it.each([
+    { sourceAttempted: false, expected: 'released_for_retry' },
+    { sourceAttempted: true, expected: 'escalated_ambiguous' },
+  ] as const)('class B post-exit delta claim release: sourceAttempted=$sourceAttempted', ({ sourceAttempted, expected }) => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+    const claim = acquireReviewStartClaim({ projectId: f.options.projectId, prNumber, headSha: g.h2,
+      surface: 'pack-review-runner', startReason: 'final-cap-delta', reviewRuns: [] });
+    expect(claim.acquired).toBe(true);
+    const { delta } = failedFinalCapDelta(f, g, sourceAttempted, true);
+    expect(bindReviewStartClaimToInitiatingRun(claim, delta.id, f.options)).toMatchObject({ ok: true });
+    setPackReviewRunTerminal(delta.id, 'failed', {
+      failureReason: sourceAttempted ? 'final_cap_delta_incomplete' : 'final_cap_delta_pre_invocation_failed',
+    }, f.options);
+    const runs = listPackReviewRuns(f.options);
+    expect(runs.find(run => run.id === delta.id)).toMatchObject({
+      status: 'failed', automaticBudgetDisposition: 'non_consuming_explicit',
+    });
+    const result = releaseAfterRunFailure(claim, runs, 'final_cap_settlement_refused');
+    expect(result).toMatchObject({ ok: true, outcome: expected });
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(JSON.parse(readFileSync(String(result.terminalPath), 'utf8'))).toMatchObject({
+      state: 'terminal', outcome: expected, boundRunId: delta.id,
+    });
+    expect(getPackReviewRun(delta.id, f.options)?.reviewVerdict).toBeUndefined();
+  });
+
   function finalCapDeltaBoundCase(kind: 'linear' | 'pure-merge', firstDelta: 'clean' | 'findings') {
     const g = finalCapDeltaBoundGraph(kind);
     const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
@@ -4910,7 +4975,262 @@ describe('Issue #2428 production scoped same-head Issue resolution', () => {
     return { ...f, g, claim };
   }
 
-  it('PR 2852: a second final-cap delta after a findings delta is refused with the architect diff-check route', async () => {
+  // Direct store admission uses the exact runner-owned request, not a
+  // hand-constructed durable record. The runner proves Git ancestry and CI;
+  // this seam exercises atomic allocation against the observed head.
+  function requestClassBDelta(f: ReturnType<typeof fixture>, fromSha: string,
+    toSha: string, priorFindings: unknown[]) {
+    const original = authenticateFinalCapOriginal(f);
+    let authority = readPackReviewAuthority(prNumber, f.options)!;
+    if (authority.currentHeadSha !== toSha) {
+      authority = observePackReviewHead({
+        prNumber, expectedTransitionSeq: authority.transitionSeq, headSha: toSha, options: f.options,
+      });
+    }
+    const issueDigest = computeBoundIssueSnapshotHash(f.frozenBody);
+    const sourceSlotIds = original.reviewRound!.sourceSlots.map(slot => slot.slotId);
+    const delta = {
+      originalRunId: original.id, originalCycleId: authority.cycle!.cycleId,
+      repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+      fromSha, toSha, reviewer: 'gpt' as const, sourceSlotIds, issueDigest, priorFindings,
+      contextDigest: createHash('sha256').update(stableJson({
+        originalRunId: original.id, cycleId: authority.cycle!.cycleId,
+        repository: repository.toLowerCase(), prNumber, selectedBaseRef: 'origin/main',
+        fromSha, toSha, reviewer: 'gpt', sourceSlotIds, issueDigest, unresolved: priorFindings,
+      })).digest('hex'),
+    };
+    return createPackReviewRun({
+      ...f.options, prNumber, headSha: toSha, sourceRepoRoot: f.input.sourceRepoRoot,
+      trustedPackRoot: process.cwd(), canonicalRepository: repository, resolvedReviewer: 'gpt',
+      reviewCycleId: authority.cycle!.cycleId, accountingVersion: original.accountingVersion,
+      surface: 'pack-review-runner', startReason: 'final-cap-delta',
+      automaticBudgetDisposition: 'non_consuming_explicit', allowRunnerFinalCapDeltaStart: true,
+      boundIssueSnapshotDigest: issueDigest, finalCapDelta: delta,
+      reviewRound: { ...original.reviewRound!, boundIssueSnapshotDigest: issueDigest,
+        settledSourceCount: undefined, sourceSlots: original.reviewRound!.sourceSlots.map(slot =>
+          ({ slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const })) },
+    });
+  }
+
+  function markClassBInvoked(f: ReturnType<typeof fixture>, runId: string) {
+    updatePackReviewRun(runId, {
+      executedReviewer: 'gpt', reviewerExecutionRunId: runId, reviewerInvokedForThisRun: true,
+    }, f.options);
+    return getPackReviewRun(runId, f.options)!;
+  }
+
+  it('class B store-locked delta admission: first request, delivered H2 findings, exact H3 reuse and competing H3 rejection', () => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+    const original = authenticateFinalCapOriginal(f);
+    // No H2: existing first allocation and identical incumbent reuse.
+    const first = requestClassBDelta(f, g.h1, g.h2, original.findings);
+    expect(first.created).toBe(true);
+    expect(requestClassBDelta(f, g.h1, g.h2, original.findings).run.id).toBe(first.run.id);
+    // A proven uninvoked failure leaves the first actual batch available.
+    setPackReviewRunTerminal(first.run.id, 'failed', { failureReason: 'final_cap_delta_pre_invocation_failed' }, f.options);
+    const h2 = markClassBInvoked(f, completeFinalCapDelta(f, g.h2, revisedBody, g.h1,
+      original.findings, 'findings').id);
+    const carried = [...h2.finalCapDelta!.priorFindings, ...h2.findings];
+    const h3 = requestClassBDelta(f, g.h2, g.h3, carried);
+    expect(h3.created).toBe(true);
+    expect(h3.run.id).not.toBe(h2.id);
+    const exact = requestClassBDelta(f, g.h2, g.h3, carried);
+    expect(exact).toMatchObject({ created: false, reused: true, run: { id: h3.run.id } });
+    const competitor = requestClassBDelta(f, g.h2, 'd'.repeat(40), carried);
+    expect(competitor).toMatchObject({ created: false, reused: true, run: { id: h3.run.id } });
+    expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(3);
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+  });
+
+  it.each([{ verdict: 'clean', delivered: true }, { verdict: 'findings', delivered: false }] as const)(
+    'class B store-locked delta admission: no second allocation for $verdict delivered=$delivered',
+    ({ verdict, delivered }) => {
+      const g = finalCapDeltaBoundGraph('linear');
+      const f = fixture({ frozenBodyOverride: revisedBody, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout });
+      const original = authenticateFinalCapOriginal(f);
+      const h2 = markClassBInvoked(f, completeFinalCapDelta(f, g.h2, revisedBody, g.h1,
+        original.findings, verdict, delivered).id);
+      const carried = [...h2.finalCapDelta!.priorFindings, ...h2.findings];
+      if (delivered) {
+        expect(requestClassBDelta(f, g.h2, g.h3, carried)).toMatchObject({
+          created: false, reused: true, run: { id: h2.id },
+        });
+      } else {
+        expect(() => requestClassBDelta(f, g.h2, g.h3, carried)).toThrow(/admission does not match/);
+      }
+      expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(1);
+    });
+
+  it.each(['H1', 'delta'] as const)('class B architect DEFER reuse from real journal on %s', async mode => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const body = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+    const f = fixture({ frozenBodyOverride: body, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout,
+      scopeType: 'quality', scopePath: 'feature.txt',
+      summary: 'Synthetic blocking quality finding: review a missing validation on the feature path.' });
+    const original = authenticateFinalCapOriginal(f);
+    const head = mode === 'H1' ? g.h1 : g.h2;
+    const delta = mode === 'delta' ? completeFinalCapDelta(f, head, body, g.h1, undefined, 'findings') : undefined;
+    const code = soleBlockingQualityFindingCode(original.findings);
+    expect(code).toBeDefined();
+    const stateRoot = join(f.options.storeRoot, 'class-b-triage');
+    process.env.ORCHESTRATOR_PACK_STATE_ROOT = stateRoot;
+    const journalFinding = (delta?.findings[0] ?? original.findings[0]) as Record<string, unknown>;
+    const finding = { ...journalFinding, id: code, prNumber, headSha: head, status: 'open' };
+    function adjudicate(verdict: 'DEFER' | 'BLOCK') {
+      const call = (command: string, data: Record<string, unknown>) => {
+        const result = runProcessSync({ command: process.execPath,
+          args: [join(process.cwd(), 'docs/merge-triage-gate.mjs'), command],
+          cwd: process.cwd(), inheritParentEnv: true,
+          env: { OPK_SESSION_KIND: 'architect', ORCHESTRATOR_PACK_STATE_ROOT: stateRoot },
+          input: JSON.stringify({ stateRoot, ...data }),
+        });
+        expect(result.ok, result.stderr).toBe(true);
+        return JSON.parse(result.stdout);
+      };
+      const appeal = call('fileWorkerAppeal', { prNumber, headSha: head, finding, gateRunId: 'class-b-' + verdict });
+      const adjudicationId = appeal.inbox.adjudication_id;
+      const token = call('issueArchitectToken', { adjudicationId });
+      expect(call('adjudicateArchitectFinding', { adjudicationId,
+        adjudicationProvenanceToken: token.adjudication_provenance_token, actorSession: 'synthetic-architect',
+        verdict, finding, findings: [finding] }).verdict).toBe(verdict);
+    }
+    const send = vi.fn(() => { throw new Error('exact result reuse must not send a reviewer'); });
+    const request = { ...f.input, fixtureCurrentPrHeadSha: head, fixtureIssueBody: body,
+      fixtureReviewCompareStatus: mode === 'H1' ? 'identical' : 'ahead',
+      fixtureChangedPaths: ['feature.txt', 'fix.txt'], fixtureStrictDescendantTreeChanged: true,
+      deltaClaimOwned: send };
+    const initialTerminal = readPackReviewAuthority(prNumber, f.options)?.terminal;
+    adjudicate('DEFER');
+    const settled = await reconcileStalePackReviewRuns(request);
+    expect(settled.results, JSON.stringify(settled)).toContainEqual(expect.objectContaining({
+      settled: true, reason: 'final_cap_architect_defer_settled', publicationHeadSha: head,
+    }));
+    expect(f.statuses.at(-1)?.state).toBe('success');
+    expect(readPackReviewAuthority(prNumber, f.options)?.terminal).toEqual(initialTerminal);
+    if (delta) expect(getPackReviewRun(delta.id, f.options)?.findings).toEqual(delta.findings);
+    const runCount = listPackReviewRuns(f.options).length;
+    await reconcileStalePackReviewRuns(request);
+    expect(listPackReviewRuns(f.options)).toHaveLength(runCount);
+    expect(send).not.toHaveBeenCalled();
+    adjudicate('BLOCK');
+    const blocked = await reconcileStalePackReviewRuns(request);
+    expect(blocked.results).toContainEqual(expect.objectContaining({ settled: false }));
+    expect(f.statuses.at(-1)?.state).not.toBe('success');
+  });
+
+  it.each(['clean', 'findings'] as const)('class B round-2 fixer %s', async verdict => {
+    const g = finalCapDeltaBoundGraph('linear');
+    const body = revisedBody.replace('src/**', 'src/**\nfeature.txt\nfix.txt');
+    const f = fixture({ frozenBodyOverride: body, reviewedHeadSha: g.h1, sourceRepoRoot: g.checkout,
+      scopeType: 'quality' });
+    const original = authenticateFinalCapOriginal(f);
+    const comments = f.transports.sourceProofs.map(row => row.comment);
+    const reviews: GithubReviewSummary[] = [f.transports.review];
+    const sends: PackGptSourceIdentity[] = [];
+    const notify = vi.fn(async () => ({ state: 'delivered' as const, reason: 'fixture' }));
+    const statusesByHead = new Map<string, string>();
+    let liveHead = g.h2;
+    const input = {
+      ...f.input, fixtureCurrentPrHeadSha: g.h2, fixtureReadCurrentPrHead: async () => liveHead,
+      fixtureReviewCompareStatus: 'ahead', fixtureIssueBody: body,
+      fixtureIssueTitle: '[T3] Frozen Issue 228', fixturePrBody: `Closes #${issueNumber}`,
+      fixtureIssueNumber: issueNumber, fixturePrState: 'OPEN',
+      fixtureChangedPaths: ['feature.txt', 'fix.txt'], fixtureStrictDescendantTreeChanged: true,
+      fixtureReviewStdout: cleanPayload(), fixtureWorkerNotifier: notify,
+      fixtureRequiredStatusReader: async (head: string) => statusesByHead.get(head),
+      fixtureRequiredStatusWriter: async (request: { state: string; context: string }) => {
+        statusesByHead.set(liveHead, request.state);
+      },
+      fixtureGithubReviewTransport: {
+        ...f.input.fixtureGithubReviewTransport,
+        listReviews: async () => [...reviews],
+        postReview: async ({ body, commitId }: { body: string; commitId: string }) => {
+          const id = 29730000 + reviews.length;
+          const url = `https://github.com/${repository}/pull/${prNumber}#pullrequestreview-${id}`;
+          reviews.push({ id, url, body, commitId, userLogin: 'chetwerikoff',
+            state: 'COMMENTED', submittedAt: new Date().toISOString() });
+          return { id, url };
+        },
+      },
+      fixtureGptSourceCommentTransport: {
+        resolveActorLogin: async () => 'chetwerikoff',
+        listComments: async () => [...comments],
+        getComment: async (id: number | string) => {
+          const comment = comments.find(row => String(row.id) === String(id));
+          if (!comment) throw new Error('synthetic source missing');
+          return comment;
+        },
+      },
+      fixtureBeforeGptSourceCommentCensus: async ({ identity }: { identity: PackGptSourceIdentity }) => {
+        sends.push(identity);
+        const id = 29731000 + sends.length;
+        const timestamp = new Date().toISOString();
+        const findings = liveHead === g.h2 || verdict === 'findings';
+        const payload = findings && identity.slotId === original.reviewRound!.sourceSlots[0]!.slotId
+          ? JSON.stringify({ findings: [{ ...witnessSource.findings[0], type: 'quality' }] })
+          : 'NO_FINDINGS';
+        comments.push({ id, body: formatPackGptSourceCommentEnvelope(identity, payload),
+          actorLogin: 'chetwerikoff', createdAt: timestamp, updatedAt: timestamp,
+          url: `https://github.com/${repository}/pull/${prNumber}#issuecomment-${id}`,
+          issueUrl: `https://api.github.com/repos/${repository}/issues/${prNumber}` });
+      },
+      deltaClaimOwned: vi.fn(() => true),
+    };
+    const execute = (head: string) => reconcileStalePackReviewRuns({ ...input, fixtureCurrentPrHeadSha: head });
+    const first = await execute(g.h2);
+    expect(first.results, JSON.stringify(first)).toContainEqual(expect.objectContaining({
+      settled: false, reason: 'final_cap_delta_findings_fixer_verification_required',
+      nextAction: expect.stringContaining('one non-consuming F..T fix-verification batch'),
+    }));
+    const h2 = listPackReviewRuns(f.options).find(run => run.finalCapDelta)!;
+    expect(h2.reviewVerdict).toBe('findings');
+    expect(statusesByHead.get(g.h2)).toBe('failure');
+    expect(notify).toHaveBeenCalledTimes(1);
+    const slots = original.reviewRound!.cardinality;
+    expect(sends).toHaveLength(slots);
+    await execute(g.h2);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(sends).toHaveLength(slots);
+    // Simulated fixer advances the live head without granting review success.
+    liveHead = g.h3;
+    expect(statusesByHead.get(g.h3)).not.toBe('success');
+    const next = await execute(g.h3);
+    expect(next.results, JSON.stringify(next)).toContainEqual(expect.objectContaining(verdict === 'clean'
+      ? { settled: true, reason: 'final_cap_descendant_settled', publicationHeadSha: g.h3 }
+      : { settled: false, reason: 'final_cap_delta_findings_bound_reached',
+          nextAction: expect.stringContaining('make one final fix commit') }));
+    const deltas = listPackReviewRuns(f.options).filter(run => run.finalCapDelta);
+    expect(deltas).toHaveLength(2);
+    expect(deltas.find(run => run.targetSha === g.h3)).toMatchObject({
+      reviewVerdict: verdict, finalCapDelta: { fromSha: g.h2, toSha: g.h3, originalRunId: original.id },
+    });
+    expect(sends).toHaveLength(2 * slots);
+    expect(statusesByHead.get(g.h3)).toBe(verdict === 'clean' ? 'success' : 'failure');
+    expect(readPackReviewAuthority(prNumber, f.options)?.cycle?.consumedRoundOrdinals).toEqual([1, 2]);
+    const notificationCount = notify.mock.calls.length;
+    await execute(g.h3);
+    expect(sends).toHaveLength(2 * slots);
+    expect(notify).toHaveBeenCalledTimes(notificationCount);
+    if (verdict === 'findings') {
+      // A later non-equivalent head receives order C, not a third batch.
+      const git = (...args: string[]) => runProcessSync({ command: 'git', args, cwd: g.checkout, inheritParentEnv: true });
+      writeFileSync(join(g.checkout, 'fix.txt'), 'third fix H4\n');
+      expect(git('add', 'fix.txt').ok).toBe(true);
+      expect(git('commit', '-m', 'fix H4').ok).toBe(true);
+      liveHead = git('rev-parse', 'HEAD').stdout.trim();
+      const later = await execute(liveHead);
+      expect(later.results, JSON.stringify(later)).toContainEqual(expect.objectContaining({
+        settled: false, reason: 'final_cap_delta_findings_bound_reached',
+        nextAction: expect.stringContaining('architect diff check'),
+      }));
+      expect(sends).toHaveLength(2 * slots);
+      expect(listPackReviewRuns(f.options).filter(run => run.finalCapDelta)).toHaveLength(2);
+      expect(statusesByHead.get(liveHead)).not.toBe('success');
+    }
+  });
+
+  it('PR 2852: a nonqualifying legacy findings delta retains the architect diff-check route', async () => {
     const f = finalCapDeltaBoundCase('linear', 'findings');
     const runsBefore = listPackReviewRuns(f.options).length;
     const result = await reconcileStalePackReviewRuns(f.input);
@@ -8447,7 +8767,8 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }],
   });
 
-  async function fixture() {
+  async function fixture(mode: 'findings' | 'clean' | 'advisory' = 'findings', tier: 'T1' | 'T3' = 'T1') {
+    const boundBody = tier === 'T3' ? issueBody + '\n\n```complexity-tier\ntier: T3\n```' : issueBody;
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2573-persisted-json-'));
     roots.push(root);
     const storeRoot = join(root, 'store');
@@ -8462,17 +8783,17 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
 
     const options = { projectId: 'orchestrator-pack', storeRoot };
     const authority = initializePackReviewAuthority({
-      prNumber, headSha: HEAD, tier: 'T1',
+      prNumber, headSha: HEAD, tier,
       capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options: { storeRoot },
     });
     const round: PackReviewGptRoundRecord = {
       schema: 'pack-review-gpt-round/v1',
       reviewer: 'gpt',
-      tier: 'T1',
+      tier,
       roundOrdinal: 1,
       cardinality: 3,
       issueNumber: prNumber,
-      boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(issueBody),
+      boundIssueSnapshotDigest: computeBoundIssueSnapshotHash(boundBody),
       sourceSlots: [1, 2, 3].map((ordinal) => ({
         slotId: 'source-' + String(ordinal).padStart(2, '0'),
         ordinal,
@@ -8484,8 +8805,9 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       trustedPackRoot: process.cwd(), sourceRepoRoot: process.cwd(),
       canonicalRepository: repository,
       reviewCycleId: authority.cycle!.cycleId,
-      logicalRoundOrdinal: 1, logicalRoundCap: 1,
+      logicalRoundOrdinal: 1, logicalRoundCap: tier === 'T3' ? 2 : 1,
       resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume',
+      linkedSessionId: tier === 'T3' ? '' : 'synthetic-class-b-owner',
       reviewRound: round,
     }).run;
 
@@ -8509,7 +8831,11 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       comments.push({
         id: commentId,
         body: formatPackGptSourceCommentEnvelope(
-          identity, index === 0 ? rawPathlessFinding : 'NO_FINDINGS',
+          identity, index === 0 && mode !== 'clean'
+            ? (mode === 'advisory'
+              ? rawPathlessFinding.replace('"severity":"blocking"', '"severity":"non-blocking"')
+              : rawPathlessFinding)
+            : 'NO_FINDINGS',
         ),
         url: 'https://github.com/' + repository + '/pull/' + prNumber + '#issuecomment-' + commentId,
         issueUrl: 'https://api.github.com/repos/' + repository + '/issues/' + prNumber,
@@ -8522,7 +8848,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       return {
         ...slot, lifecycle: 'terminal' as const, invocationId,
         attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T00:00:00Z',
-        terminalClass: index === 0 ? 'complete_findings' : 'complete_clean',
+        terminalClass: index === 0 && mode !== 'clean' ? 'complete_findings' : 'complete_clean',
         terminalResult: {
           schema: 'turn-result/v1', state: 'ok', scope: 'none',
           cause: 'github_source_comment_credentialed',
@@ -8543,9 +8869,11 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     const storedPayload = restored.reviewRound!.sourceSlots[0]!.payload as {
       verdict: string; findings: Array<{ filePath?: string; body: string }>;
     };
-    expect(storedPayload.verdict).toBe('findings');
-    expect(storedPayload.findings[0]!.body).toContain('path: (none)');
-    expect(Object.prototype.hasOwnProperty.call(storedPayload.findings[0], 'filePath')).toBe(false);
+    if (mode !== 'clean') {
+      expect(storedPayload.verdict).toBe('findings');
+      expect(storedPayload.findings[0]!.body).toContain('path: (none)');
+      expect(Object.prototype.hasOwnProperty.call(storedPayload.findings[0], 'filePath')).toBe(false);
+    } else expect(storedPayload.verdict).toBe('clean');
     const originalBody = comments[0]!.body;
     const originalReceipt = (restored.reviewRound!.sourceSlots[0]!.terminalResult as {
       source_comment_receipt: Record<string, unknown>;
@@ -8557,6 +8885,19 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }> = [];
     let currentStatus: string | undefined;
     const statuses: string[] = [];
+    const notify = vi.fn(async () => ({ state: 'delivered' as const, reason: 'fixture' }));
+    const bindClaim = (liveHolder = false) => {
+      const claim = acquireReviewStartClaim({ projectId: options.projectId, prNumber, headSha: HEAD,
+        surface: 'class-b-dead-runner', startReason: 'manual', reviewRuns: [],
+        holderContext: { pid: liveHolder ? process.pid : 2147483647 } });
+      expect(claim.acquired).toBe(true);
+      expect(bindReviewStartClaimToInitiatingRun(claim, run.id, options)).toMatchObject({ ok: true });
+      if (tier !== 'T3') updatePackReviewRun(run.id, { workerNotificationBinding: {
+        schemaVersion: 1, runtime: 'orca', id: 'synthetic-worker', generation: 'synthetic-generation',
+        workspacePath: process.cwd(), headSha: HEAD,
+      } } as unknown as Partial<PackReviewRunRecord>, options);
+      return claim;
+    };
     const reconcile = () => reconcileStalePackReviewRuns({
       ...options, sourceRepoRoot: process.cwd(), repoSlug: repository,
       prNumber, immediate: true, fixtureCurrentPrHeadSha: HEAD,
@@ -8580,15 +8921,214 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
         currentStatus = request.state;
         statuses.push(request.state);
       },
-      fixtureWorkerNotifier: async () => ({ state: 'delivered' as const, reason: 'fixture' }),
-      fixtureIssueTitle: '[T1] Synthetic pathless source',
-      fixtureIssueBody: issueBody, fixtureIssueNumber: prNumber,
+      fixtureWorkerNotifier: notify,
+      fixturePrBody: `Closes #${prNumber}`,
+      fixtureIssueTitle: '[' + tier + '] Synthetic pathless source',
+      fixtureIssueBody: boundBody, fixtureIssueNumber: prNumber,
       fixtureChangedPaths: ['scripts/pack-review-runner.ts'],
-      fixtureBoundIssueSnapshotBytes: issueBody,
+      fixtureBoundIssueSnapshotBytes: boundBody,
       resolveRepositorySlug: async () => repository,
     });
-    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile };
+    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim, transport };
   }
+
+  it.each(['clean', 'findings', 'advisory'] as const)('class B post-exit clean or deliverable findings: %s', async mode => {
+    const f = await fixture(mode);
+    const claim = f.bindClaim();
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+      ownerNotification: expect.objectContaining({ state: 'delivered' }),
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.statuses.at(-1)).toBe(mode === 'findings' ? 'failure' : 'success');
+    const settled = getPackReviewRun(f.runId, f.options);
+    expect(settled?.reviewVerdict).toBe(mode === 'clean' ? 'clean' : 'findings');
+    if (mode === 'advisory') {
+      expect(settled).toMatchObject({ status: 'commented', findingCount: 1,
+        reviewRound: { settledSourceCount: 3 },
+        deliveryOutcomes: { requiredStatus: { state: 'succeeded' } } });
+      expect(readPackReviewAuthority(prNumber, f.options)).toMatchObject({
+        terminal: { runId: f.runId, reviewVerdict: 'findings', reviewStatus: 'commented' },
+        cycle: { state: 'closed', reviewStageComplete: true },
+      });
+    }
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    const writes = f.statuses.length;
+    await f.reconcile();
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(f.statuses).toHaveLength(writes);
+    expect(f.reviews).toHaveLength(1);
+  });
+
+  it('class B post-exit clean: overlapping reconciles observe the elected owner before terminal and notification', async () => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim();
+    const gate = () => {
+      let entered!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      return { reached, release, pause: async () => { entered(); await resume; } };
+    };
+    const census = gate();
+    const notification = gate();
+    const list = f.transport.listComments;
+    vi.spyOn(f.transport, 'listComments').mockImplementationOnce(async () => {
+      await census.pause();
+      return list();
+    });
+    f.notify.mockImplementationOnce(async () => {
+      await notification.pause();
+      return { state: 'delivered' as const, reason: 'fixture' };
+    });
+    const winner = f.reconcile();
+    const waitForGate = (reached: Promise<void>) => Promise.race([
+      reached,
+      winner.then(result => { throw new Error('recovery returned before gate: ' + JSON.stringify(result)); }),
+    ]);
+    const expectObserver = async (generation: string) => {
+      const before = readFileSync(claim.path!, 'utf8');
+      const observer = await f.reconcile();
+      expect(observer.results, JSON.stringify(observer)).toContainEqual(expect.objectContaining({
+        runId: f.runId, recovered: false, statusReconciled: false,
+        reason: 'post_exit_recovery_incumbent_observation_required',
+      }));
+      expect(readFileSync(claim.path!, 'utf8')).toBe(before);
+      expect(JSON.parse(before).holder.generation).toBe(generation);
+    };
+    try {
+      await waitForGate(census.reached);
+      const elected = JSON.parse(readFileSync(claim.path!, 'utf8'));
+      expect(elected.holder.generation).not.toBe(claim.claim!.holder.generation);
+      expect(elected.holder.pid).toBe(process.pid);
+      expect(elected.boundRunId).toBe(f.runId);
+      expect(readPackReviewAuthority(prNumber, f.options)?.terminal).toBeUndefined();
+      await expectObserver(elected.holder.generation);
+      expect(f.reviews).toHaveLength(0);
+      census.release();
+      await waitForGate(notification.reached);
+      expect(f.statuses.at(-1)).toBe('success');
+      await expectObserver(elected.holder.generation);
+      expect(f.notify).toHaveBeenCalledTimes(1);
+    } finally {
+      census.release();
+      notification.release();
+      await winner;
+    }
+    const result = await winner;
+    expect(result.results).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+      ownerNotification: expect.objectContaining({ state: 'delivered' }),
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.reviews).toHaveLength(1);
+    expect(f.statuses).toEqual(['success']);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    await f.reconcile();
+    expect(f.reviews).toHaveLength(1);
+    expect(f.statuses).toEqual(['success']);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('class B post-exit clean: unbound dead T3 R1 releases before same-head R2 without a success notification', async () => {
+    const f = await fixture('clean', 'T3');
+    const claim = f.bindClaim();
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+    }));
+    expect(f.statuses).toEqual(['pending']);
+    expect(f.notify).not.toHaveBeenCalled();
+    const cycle = readPackReviewAuthority(prNumber, f.options)?.cycle;
+    expect(cycle?.consumedRoundOrdinals).toEqual([1]);
+    expect(cycle?.reviewStageComplete).not.toBe(true);
+    expect(existsSync(claim.path!)).toBe(false);
+    const r2 = acquireReviewStartClaim({ projectId: f.options.projectId, prNumber, headSha: HEAD,
+      surface: 'class-b-required-r2', startReason: 'fixture-r2', reviewRuns: listPackReviewRuns(f.options) });
+    expect(r2.acquired).toBe(true);
+    const before = readFileSync(r2.path!, 'utf8');
+    await f.reconcile();
+    expect(readFileSync(r2.path!, 'utf8')).toBe(before);
+    expect(f.reviews).toHaveLength(1);
+    expect(f.notify).not.toHaveBeenCalled();
+  });
+
+  it('class B post-exit clean: a live claim holder on a dead runner is observed, not taken over', async () => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim(true);
+    const before = readFileSync(claim.path!, 'utf8');
+    const authority = readPackReviewAuthority(prNumber, f.options);
+    const run = getPackReviewRun(f.runId, f.options);
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: false, statusReconciled: false,
+      reason: 'post_exit_recovery_incumbent_observation_required',
+    }));
+    expect(readFileSync(claim.path!, 'utf8')).toBe(before);
+    expect(readPackReviewAuthority(prNumber, f.options)).toEqual(authority);
+    expect(getPackReviewRun(f.runId, f.options)).toEqual(run);
+    expect(f.reviews).toHaveLength(0);
+    expect(f.statuses).toHaveLength(0);
+    expect(f.notify).not.toHaveBeenCalled();
+  });
+
+  it.each(['before-notification', 'after-notification', 'unknown-notification'] as const)(
+    'class B post-exit clean: interrupted durable delivery %s', async interruption => {
+      const f = await fixture('clean');
+      // Build the actual durable verdict/COMMENT/status via isolated normal
+      // reconciliation. Reconstruct the interrupted exact claim and channel
+      // receipt boundary without a second source invocation.
+      await f.reconcile();
+      const claim = f.bindClaim();
+      const file = join(f.storeRoot, 'runs', f.runId + '.json');
+      const persisted = JSON.parse(readFileSync(file, 'utf8')) as PackReviewRunRecord;
+      expect(persisted.deliveryOutcomes.requiredStatus?.state).toBe('succeeded');
+      expect(persisted.deliveryOutcomes.workerNotification?.state).toBe('delivered');
+      if (interruption === 'before-notification') {
+        delete persisted.deliveryOutcomes.workerNotification;
+        f.notify.mockClear();
+      } else if (interruption === 'unknown-notification') {
+        persisted.deliveryOutcomes.workerNotification = {
+          ...persisted.deliveryOutcomes.workerNotification!,
+          state: 'escalated', reason: 'submission_outcome_unresolved',
+        };
+      }
+      writeFileSync(file, JSON.stringify(persisted));
+      const writes = f.statuses.length;
+      const result = await f.reconcile();
+      const confirmed = interruption !== 'unknown-notification';
+      expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+        runId: f.runId, claimRelease: { ok: confirmed, outcome: confirmed
+          ? 'released_after_run_terminalized' : 'escalated_ambiguous' },
+      }));
+      expect(existsSync(claim.path!)).toBe(false);
+      expect(f.statuses).toHaveLength(writes);
+      expect(f.reviews).toHaveLength(1);
+      expect(f.notify).toHaveBeenCalledTimes(1);
+      await f.reconcile();
+      expect(f.notify).toHaveBeenCalledTimes(1);
+      expect(f.reviews).toHaveLength(1);
+    });
+
+  it.each(['missing', 'conflicting'] as const)('class B post-exit ambiguous: %s source evidence', async mode => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim();
+    if (mode === 'missing') f.comments.pop();
+    else f.comments[0]!.body += '\n';
+    const result = await f.reconcile();
+    expect(result.results).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: false, reason: 'post_exit_state_ambiguous',
+      claimRelease: { ok: false, outcome: 'escalated_ambiguous' },
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.statuses).not.toContain('success');
+    expect(f.notify).not.toHaveBeenCalled();
+    expect(getPackReviewRun(f.runId, f.options)?.reviewVerdict).toBeUndefined();
+  });
 
   it('complete slot persisted JSON accepts a reloaded pathless finding and settles scoped reconcile', async () => {
     const f = await fixture();

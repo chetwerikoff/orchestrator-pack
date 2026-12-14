@@ -29,6 +29,7 @@ import {
   retainPersistedOpenCycle,
   listPackReviewImmutableRecords,
   settleAtCapPackReviewFindingByArchitectDefer,
+  settleAtCapPackReviewDeltaFindingByArchitectDefer,
   soleBlockingQualityFindingCode,
   selectPackReviewGptSourceCardinality,
   sha256,
@@ -2025,5 +2026,126 @@ describe('Issue #2870 architect DEFER at-cap settlement', () => {
     });
     expect(state.cycle?.state).toBe('at_cap_open_findings');
     expect(state.cycle?.reviewStageComplete).not.toBe(true);
+  });
+});
+
+describe('class B architect DEFER reuse — delta state authority', () => {
+  const projectId = 'orchestrator-pack';
+  const repository = 'chetwerikoff/orchestrator-pack';
+  const prNumber = 2973;
+  const h1 = sha('7');
+  const h2 = sha('8');
+  const quality = { code: 'class-b-quality', type: 'quality', severity: 'blocking', title: 'synthetic quality finding' };
+  const journal = { state: 'persisted' as const, recordedAtUtc: '2026-08-05T00:00:00.000Z',
+    reason: 'fixture', idempotencyKey: 'verdict-fixture', attempts: 1 };
+  function fixture(carried = quality) {
+    const config = options();
+    const storeOptions = { ...config, projectId };
+    const issueDigest = computeBoundIssueSnapshotHash('## Acceptance criteria\n- synthetic');
+    const round = { ...aggregateTestRound('complete_findings'), tier: 'T2' as const,
+      accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      boundIssueSnapshotDigest: issueDigest,
+      sourceSlots: aggregateTestRound('complete_findings').sourceSlots.map((slot, index) => index === 0
+        ? { ...slot, payload: { verdict: 'findings' as const, findingCount: 1, findings: [quality] } }
+        : slot) };
+    const planned = { ...round, settledSourceCount: undefined,
+      sourceSlots: round.sourceSlots.map(slot => ({ slotId: slot.slotId, ordinal: slot.ordinal, lifecycle: 'planned' as const })) };
+    const initial = initializePackReviewAuthority({
+      prNumber, headSha: h1, tier: 'T2', capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      options: config,
+    });
+    const common = { ...storeOptions, prNumber, sourceRepoRoot: repoRoot, trustedPackRoot: repoRoot,
+      canonicalRepository: repository, resolvedReviewer: 'gpt' as const,
+      reviewCycleId: initial.cycle!.cycleId, accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+      boundIssueSnapshotDigest: issueDigest };
+    const original = createPackReviewRun({ ...common, headSha: h1, reviewRound: planned,
+      logicalRoundOrdinal: 1, logicalRoundCap: 1 }).run;
+    const originalFindings = [{ ...carried, sourceSlotId: 'source-01' }];
+    const originalRound = { ...round, sourceSlots: round.sourceSlots.map((slot, index) => index === 0
+      ? { ...slot, payload: { verdict: 'findings' as const, findingCount: 1, findings: [carried] } }
+      : slot) };
+    setPackReviewRunTerminal(original.id, 'changes_requested', {
+      reviewRound: originalRound, findings: originalFindings, findingCount: 1, reviewVerdict: 'findings',
+      journalOutcome: { ...journal, idempotencyKey: 'verdict:' + original.id + ':' + h1 },
+    }, storeOptions);
+    const capped = commitPackReviewTerminal({
+      prNumber, expectedTransitionSeq: initial.transitionSeq, status: 'changes_requested', findingCount: 1,
+      terminal: { ...findingsTerminal(original.id, h1), findingsDigest: sha256(JSON.stringify(originalFindings)),
+        logicalRoundOrdinal: 1, automaticBudgetDisposition: 'consume' },
+      options: config,
+    });
+    const moved = observePackReviewHead({ prNumber, expectedTransitionSeq: capped.transitionSeq, headSha: h2, options: config });
+    const sourceSlotIds = round.sourceSlots.map(slot => slot.slotId);
+    const delta = createPackReviewRun({
+      ...common, headSha: h2, reviewRound: planned, automaticBudgetDisposition: 'non_consuming_explicit',
+      surface: 'pack-review-runner', startReason: 'final-cap-delta',
+      allowRunnerFinalCapDeltaStart: true,
+      finalCapDelta: {
+        originalRunId: original.id, originalCycleId: initial.cycle!.cycleId,
+        repository, prNumber, selectedBaseRef: 'origin/main', fromSha: h1, toSha: h2, reviewer: 'gpt',
+        sourceSlotIds, issueDigest, priorFindings: originalFindings,
+        contextDigest: sha256(stableJson({
+          originalRunId: original.id, cycleId: initial.cycle!.cycleId, repository, prNumber,
+          selectedBaseRef: 'origin/main', fromSha: h1, toSha: h2, reviewer: 'gpt',
+          sourceSlotIds, issueDigest, unresolved: originalFindings,
+        })),
+      },
+    }).run;
+    const deltaFindings = [{ ...quality, sourceSlotId: 'source-01' }];
+    setPackReviewRunTerminal(delta.id, 'changes_requested', {
+      reviewRound: round, findings: deltaFindings, findingCount: 1, reviewVerdict: 'findings',
+      journalOutcome: { ...journal, idempotencyKey: 'verdict:' + delta.id + ':' + h2 },
+      deliveryOutcomes: { githubComment: { state: 'succeeded', recordedAtUtc: journal.recordedAtUtc,
+        reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.id + ':' + h2 } },
+    }, storeOptions);
+    const findings = [...originalFindings, ...deltaFindings];
+    const row = { pr_number: prNumber, head_sha: h2, finding_id: quality.code,
+      verdict: 'DEFER', reason: 'architect_adjudication' };
+    const args = {
+      prNumber, expectedTransitionSeq: moved.transitionSeq, terminalRunId: original.id, deltaRunId: delta.id,
+      deltaHeadSha: h2, projectId, repository, findings, findingSnapshotDigest: sha256(stableJson(findings)),
+      adjudication: row, committedAtUtc: journal.recordedAtUtc, options: config,
+    };
+    return { config, storeOptions, moved, delta, capped, deltaFindings, args };
+  }
+
+  it('settles only the exact persisted delta, preserving H1 terminal and raw findings', () => {
+    const f = fixture();
+    const rawBefore = getPackReviewRun(f.delta.id, f.storeOptions);
+    const recordsBefore = listPackReviewImmutableRecords('terminal', f.config);
+    const settled = settleAtCapPackReviewDeltaFindingByArchitectDefer(f.args);
+    expect(settled.cycle).toMatchObject({ state: 'closed', reviewStageComplete: true, consumedRoundOrdinals: [1] });
+    expect(settled.terminal).toEqual(f.capped.terminal);
+    expect(settled.triage).toMatchObject({ verdict: 'DEFER', source: 'architect',
+      findingSnapshotDigest: f.args.findingSnapshotDigest });
+    expect(getPackReviewRun(f.delta.id, f.storeOptions)).toEqual(rawBefore);
+    expect(listPackReviewImmutableRecords('terminal', f.config)).toEqual(recordsBefore);
+  });
+
+  it.each(['wrong-run', 'wrong-head', 'wrong-pr', 'wrong-finding', 'wrong-digest', 'omit-carried',
+    'not-authoritative', 'block'] as const)('refuses %s without closing or mutating H1', variant => {
+    const f = fixture();
+    const args = { ...f.args };
+    switch (variant) {
+      case 'wrong-run': args.deltaRunId = 'prr-other'; break;
+      case 'wrong-head': args.deltaHeadSha = sha('9'); break;
+      case 'wrong-pr': args.adjudication = { ...args.adjudication, pr_number: 99 }; break;
+      case 'wrong-finding': args.adjudication = { ...args.adjudication, finding_id: 'other' }; break;
+      case 'wrong-digest': args.findingSnapshotDigest = '0'.repeat(64); break;
+      case 'omit-carried':
+        args.findings = f.deltaFindings;
+        args.findingSnapshotDigest = sha256(stableJson(args.findings));
+        break;
+      case 'not-authoritative': args.adjudication = { ...args.adjudication, reason: 'issue_comment' }; break;
+      case 'block': args.adjudication = { ...args.adjudication, verdict: 'BLOCK' }; break;
+    }
+    expect(() => settleAtCapPackReviewDeltaFindingByArchitectDefer(args)).toThrow(PackReviewAuthorityError);
+    expect(readPackReviewAuthority(prNumber, f.config)).toEqual(f.moved);
+  });
+
+  it('cannot drop a different carried blocking quality code', () => {
+    const f = fixture({ ...quality, code: 'other-carried-blocker' });
+    expect(() => settleAtCapPackReviewDeltaFindingByArchitectDefer(f.args)).toThrow(PackReviewAuthorityError);
+    expect(readPackReviewAuthority(prNumber, f.config)).toEqual(f.moved);
   });
 });

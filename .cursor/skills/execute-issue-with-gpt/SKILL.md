@@ -146,7 +146,9 @@ findings fix advances to a proven strict-descendant head with green required CI;
 an independently credentialed final-cap Issue-only scope correction can instead
 settle on the original head through scoped reconcile and its original cap.
 Use the final-cap rules in the execution runbook: one non-consuming delta batch
-per active criteria cycle, then order C for a later non-equivalent head. Do not
+per active criteria cycle, then order C for a later non-equivalent head.
+Exception: in the active T3 GPT round-2 CHANGES_REQUESTED cycle, exactly one prior reviewer-invoked, persisted and delivered findings delta H2 permits the existing fixer to commit any green strict descendant H3 (no fixer-authorship/provenance gate), then one additional non-consuming H2..H3 verification with the original slots. Fixer submission is not clean; a clean verification settles, findings exhaust the cycle budget and lead to order C at the next non-equivalent head. Proven uninvoked failures do not spend this budget; no logical round 3.
+Do not
 resend uncertain sources or treat a criteria-equal Issue edit as a new cycle.
 A completed review stage stays complete; smoke/CI-only changes do not reopen it. The manager never manufactures scheduler `ready_for_review` state or
 delegates required smoke to a separate smoke actor.

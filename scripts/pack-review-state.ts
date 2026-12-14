@@ -1534,14 +1534,28 @@ export interface PackReviewArchitectAdjudicationRow {
 export function soleBlockingQualityFindingCode(findings: readonly unknown[]): string | undefined {
   const blocking = findings.filter((finding) => (
     finding !== null && typeof finding === 'object'
-    && (finding as Record<string, unknown>).severity === 'blocking'
+    && ['blocking', 'error'].includes(String((finding as Record<string, unknown>).severity))
   )) as Array<Record<string, unknown>>;
-  if (blocking.length === 0) return undefined;
-  if (!blocking.every((finding) => finding.type === 'quality'
-      && typeof finding.code === 'string' && finding.code.trim() !== '')) {
-    return undefined;
+  const codes = new Set<string>();
+  for (const finding of blocking) {
+    if (finding.severity === 'blocking') {
+      if (finding.type !== 'quality' || typeof finding.code !== 'string' || !finding.code.trim()
+          || (finding.category !== undefined && finding.category !== 'quality')) return undefined;
+      codes.add(finding.code);
+      continue;
+    }
+    // The existing structured reviewer emitter maps blocking -> error,
+    // type -> category, and puts the original code in the fixed header of
+    // body. Read only that canonical header, never a code in summary/details.
+    // The raw persisted findings and their digests are not rewritten.
+    if (finding.category !== 'quality' || typeof finding.body !== 'string') return undefined;
+    const header = /^type: quality\r?\ncode: ([^\r\n]+)\r?\nseverity: blocking\r?\npath: /.exec(finding.body);
+    const code = header?.[1];
+    if (!code || code !== code.trim()
+        || (finding.type !== undefined && finding.type !== 'quality')
+        || (finding.code !== undefined && finding.code !== code)) return undefined;
+    codes.add(code);
   }
-  const codes = new Set(blocking.map((finding) => finding.code as string));
   return codes.size === 1 ? [...codes][0] : undefined;
 }
 
@@ -1609,6 +1623,111 @@ export function settleAtCapPackReviewFindingByArchitectDefer(input: {
         throw new PackReviewAuthorityError('findings_settlement_invalid',
           'immutable terminal findings digest does not match the original findings');
       }
+      cycle.state = 'closed';
+      cycle.closedAtUtc = nowIso(input.options);
+      cycle.atCapHash = undefined;
+      markReviewStageComplete(current, cycle.closedAtUtc);
+      current.triage = {
+        verdict: 'DEFER',
+        source: 'architect',
+        findingSnapshotDigest: input.findingSnapshotDigest,
+        committedAtUtc: input.committedAtUtc,
+      };
+      current.publication = undefined;
+      return current;
+    },
+  });
+}
+
+/**
+ * #2973: an architect can adjudicate the sole unresolved blocking quality
+ * code of an exact persisted ordinary delta. The required-round H1 terminal
+ * remains authoritative history; the findings delta is never a clean witness.
+ */
+export function settleAtCapPackReviewDeltaFindingByArchitectDefer(input: {
+  prNumber: number;
+  expectedTransitionSeq: number;
+  terminalRunId: string;
+  deltaRunId: string;
+  deltaHeadSha: string;
+  projectId: string;
+  repository: string;
+  findings: readonly unknown[];
+  findingSnapshotDigest: string;
+  adjudication: PackReviewArchitectAdjudicationRow;
+  committedAtUtc: string;
+  options: PackReviewAuthorityOptions;
+}): PackReviewAuthorityDocument {
+  const deltaHeadSha = normalizeSha(input.deltaHeadSha, 'deltaHeadSha');
+  const code = soleBlockingQualityFindingCode(input.findings);
+  const row = input.adjudication;
+  if (!code || row.reason !== 'architect_adjudication' || row.verdict !== 'DEFER'
+      || Number(row.pr_number) !== input.prNumber
+      || String(row.head_sha ?? '').trim().toLowerCase() !== deltaHeadSha
+      || row.finding_id !== code
+      || input.findingSnapshotDigest !== sha256(stableJson(input.findings))) {
+    throw new PackReviewAuthorityError('findings_settlement_invalid',
+      'architect DEFER must match the exact delta head and sole unresolved quality finding digest');
+  }
+  if (!/^prr-[a-zA-Z0-9._-]+$/.test(input.deltaRunId)) {
+    throw new PackReviewAuthorityError('findings_settlement_invalid', 'invalid delta run identity');
+  }
+  return commitPackReviewAuthorityTransition({
+    prNumber: input.prNumber,
+    expectedTransitionSeq: input.expectedTransitionSeq,
+    nextPhase: 'head_observed',
+    options: input.options,
+    mutate(current) {
+      const cycle = current.cycle;
+      if (current.currentHeadSha !== deltaHeadSha) {
+        throw new PackReviewAuthorityError('findings_settlement_head_stale', current.currentHeadSha);
+      }
+      if (!cycle || !isLogicalRoundCycle(cycle)
+          || !['at_cap_open_findings', 'at_cap_continuation_required'].includes(cycle.state)
+          || cycleConsumedCount(cycle) !== cycle.frozenCap
+          || current.terminal?.reviewVerdict !== 'findings'
+          || current.terminal.runId !== input.terminalRunId
+          || current.terminal.targetSha === deltaHeadSha) {
+        throw new PackReviewAuthorityError('findings_settlement_invalid',
+          'no authoritative capped original findings terminal for this delta');
+      }
+
+      // The authority and run store share this existing lock. Compare the
+      // caller's verified evidence with the durable record while holding it;
+      // a caller-supplied self-consistent digest alone cannot settle findings.
+      let persisted: import('./lib/pack-review-run-store.ts').PackReviewRunRecord;
+      try {
+        persisted = JSON.parse(readFileSync(join(input.options.storeRoot, 'runs',
+          input.deltaRunId + '.json'), 'utf8'));
+      } catch {
+        throw new PackReviewAuthorityError('findings_settlement_invalid', 'persisted delta run unavailable');
+      }
+      const delta = persisted?.finalCapDelta;
+      if (!persisted || persisted.id !== input.deltaRunId || persisted.runId !== input.deltaRunId
+          || persisted.schemaVersion !== 1 || persisted.prNumber !== input.prNumber
+          || persisted.projectId !== input.projectId
+          || persisted.canonicalRepository !== input.repository.toLowerCase()
+          || persisted.reviewCycleId !== cycle.cycleId
+          || persisted.targetSha !== deltaHeadSha || persisted.headSha !== deltaHeadSha
+          || persisted.automaticBudgetDisposition !== 'non_consuming_explicit'
+          || persisted.reviewVerdict !== 'findings'
+          || !['up_to_date', 'commented', 'changes_requested'].includes(persisted.status)
+          || persisted.journalOutcome?.state !== 'persisted'
+          || persisted.journalOutcome.idempotencyKey !== `verdict:${input.deltaRunId}:${deltaHeadSha}`
+          || !Number.isInteger(persisted.journalOutcome.attempts) || persisted.journalOutcome.attempts < 1
+          || persisted.deliveryOutcomes?.githubComment?.state !== 'succeeded'
+          || persisted.deliveryOutcomes.githubComment.idempotencyKey !== `github-comment:${input.deltaRunId}:${deltaHeadSha}`
+          || !Array.isArray(persisted.findings) || persisted.findingCount !== persisted.findings.length
+          || !delta || delta.originalRunId !== input.terminalRunId
+          || delta.originalCycleId !== cycle.cycleId
+          || delta.repository !== input.repository.toLowerCase() || delta.prNumber !== input.prNumber
+          || delta.toSha !== deltaHeadSha || delta.fromSha === deltaHeadSha
+          || !Array.isArray(delta.priorFindings)
+          || sha256(stableJson([...delta.priorFindings, ...persisted.findings])) !== input.findingSnapshotDigest) {
+        throw new PackReviewAuthorityError('findings_settlement_invalid',
+          'persisted delta run/head/findings or carried blockers do not match adjudication');
+      }
+
       cycle.state = 'closed';
       cycle.closedAtUtc = nowIso(input.options);
       cycle.atCapHash = undefined;

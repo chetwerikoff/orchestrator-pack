@@ -52,6 +52,7 @@ import {
   type CarryoverReplayResult,
 } from './pack-review-carryover.ts';
 import {
+  PackReviewAuthorityError,
   PACK_REVIEW_AUTHORITY_PHASES,
   PACK_REVIEW_CAP_MAP_VERSION,
   PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
@@ -72,6 +73,7 @@ import {
   readPackReviewAuthority,
   recordPackReviewPublication,
   settleAtCapPackReviewFindingByArchitectDefer,
+  settleAtCapPackReviewDeltaFindingByArchitectDefer,
   settleLogicalPackReviewFindingsByStrictDescendant,
   settleLogicalPackReviewFindingsByRewrittenHead,
   soleBlockingQualityFindingCode,
@@ -98,7 +100,7 @@ import {
   testReviewStartClaimOwnership,
   type ClaimResult,
 } from './lib/review-start-claim-store.ts';
-import { releaseForTerminalizedRun, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
+import { POST_EXIT_RECOVERY_SURFACE, acquirePostExitRecoveryClaim, releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
 import {
   PACK_REVIEW_ARBITER_TIMEOUT_MS,
   formatArbiterNotFixingSection,
@@ -123,6 +125,7 @@ import {
   isPackReviewRunStale,
   isPackReviewUnfinishedTerminalRun,
   packReviewFinalCapDeltaProvesNoInvocation as finalCapDeltaProvesNoInvocation,
+  isFinalCapFixVerificationFrontier,
   listPackReviewRunRecordsRaw,
   listPackReviewRunRecordsReadonly,
   listPackReviewRuns,
@@ -212,7 +215,7 @@ import {
   extractClosingIssueNumber,
   resolvePrIssueBinding,
 } from './pr-scope-contract.ts';
-import { readBehaviorCriteriaSection } from './lib/reviewer-contract-mapping.ts';
+import { readBehaviorCriteriaSection, scrubForProviderInput, MAPPING_PREFLIGHT_SCRUB_OPTIONS } from './lib/reviewer-contract-mapping.ts';
 import {
   parseComplexityTierFromIssueBody,
 } from '../docs/review-cycle-cap.mjs';
@@ -530,6 +533,7 @@ interface ClaimLease {
   deadForeignRunClaimReclaimed?: boolean;
   owns: () => boolean;
   bindRunId: (runId: string) => void;
+  postExitClaim?: () => ClaimResult;
   release: (action: 'run_started' | 'failure', reviewRuns: PackReviewRunRecord[], detail?: string,
     currentTerminalRunId?: string) => Promise<{ ok: true; outcome: string } | undefined>;
 }
@@ -549,6 +553,7 @@ export interface ClaimReleaseObservation {
   outcome: string | null;
   reason?: string;
   nextAction?: string;
+  settledRun?: PackReviewRunRecord;
 }
 
 // Early-return claim terminals keyed by the invocation input; attached to the
@@ -2650,6 +2655,7 @@ async function acquireClaimLease(options: {
     deadForeignRunClaimReclaimed: Boolean(
       options.takeover && claim.reason === 'dead_foreign_reviewer_reclaimed'),
     owns: () => testReviewStartClaimOwnership(claim),
+    postExitClaim: () => claim as ClaimResult,
     bindRunId: (runId) => {
       const bound = bindReviewStartClaimToInitiatingRun(claim as ClaimResult, runId, {
         projectId: options.projectId, storeRoot: options.storeRoot,
@@ -4315,7 +4321,8 @@ function architectDeferNextAction(prNumber: number, headSha: string, code: strin
       + ', the architect/operator records docs/merge-triage-gate.mjs adjudicateArchitectFinding DEFER for a pending item whose finding id is that code'
       + ' (when no pending item exists and a worker appeal is authorized, file one with fileWorkerAppeal for a fresh token; never replay a resolved item),'
       + ' then rerun scoped reconcile --immediate; otherwise fix the finding on a strict descendant'
-    : 'the at-cap findings are not one blocking quality code; fix them on a strict descendant or obtain an explicit architect/operator decision';
+    : 'the at-cap findings on PR #' + prNumber + ' head ' + headSha
+      + ' are not one blocking quality code; fix them on a strict descendant or obtain an explicit architect/operator decision';
 }
 
 // Issue #2870: a terminal failed GPT run without an aggregate verdict is
@@ -5192,6 +5199,7 @@ async function resumeRecoveredGptDelivery(options: {
   storeRoot: string;
   repoSlug: string;
   writeRequiredStatus: PackReviewRequiredStatusWriter;
+  postExitClaim?: ClaimResult;
 }): Promise<Awaited<ReturnType<typeof resumePackReviewVerdictDelivery>>> {
   const payload = packReviewJournaledPayload(options.run);
   if (!payload) throw new Error(`recovered pack review run ${options.run.id} has no journaled payload`);
@@ -5301,13 +5309,36 @@ async function resumeRecoveredGptDelivery(options: {
         options.input.fixtureIssueBody,
       ),
     ),
-    notifyWorker: options.input.fixtureWorkerNotifier ?? ((request) => sendPackReviewWorkerNotification({
-      trustedPackRoot: options.run.trustedPackRoot,
-      sessionId: options.run.linkedSessionId,
-      projectId: options.projectId,
-      storeRoot: options.storeRoot,
-      request,
-    })),
+    notifyWorker: async (request) => {
+      if (options.postExitClaim) {
+        const fresh = getPackReviewRun(options.run.id, { projectId: options.projectId, storeRoot: options.storeRoot });
+        if (!fresh || !testReviewStartClaimOwnership(options.postExitClaim)
+            || !await verifyOriginalGithubSourcesAndReview(fresh, options.input, options.repoSlug, options.input.sourceRepoRoot)) {
+          return { state: 'ambiguous', reason: 'post_exit_owner_or_census_unverified' };
+        }
+        const confirmed = await observePackReviewVerdictDelivery({
+          input: options.input, projectId: options.projectId, storeRoot: options.storeRoot,
+          runId: fresh.id, prNumber: fresh.prNumber, headSha: fresh.targetSha,
+          repoSlug: options.repoSlug, sourceRepoRoot: options.input.sourceRepoRoot,
+          readHead: () => readCheckedReviewPrHead(options.input, options.repoSlug, fresh.prNumber, fresh.targetSha),
+          writeRequiredStatus: options.writeRequiredStatus, readOnlyStatusConfirmation: true,
+        });
+        if (!confirmed.verified) return { state: 'ambiguous', reason: confirmed.reason };
+        if (!parsePersistedWorkerNotificationBinding(fresh)) {
+          // The unbound intermediate round has no supervised notification
+          // recipient. Its confirmed pending status is not final success.
+          return { state: 'pre_dispatch_failure', reason: 'notification_unbound' };
+        }
+      }
+      const notify = options.input.fixtureWorkerNotifier ?? ((value) => sendPackReviewWorkerNotification({
+        trustedPackRoot: options.run.trustedPackRoot,
+        sessionId: options.run.linkedSessionId,
+        projectId: options.projectId,
+        storeRoot: options.storeRoot,
+        request: value,
+      }));
+      return notify(request);
+    },
   });
 }
 
@@ -5434,6 +5465,7 @@ async function settleRecoveredGptDelivery(options: {
   storeRoot: string;
   repoSlug: string;
   writeRequiredStatus: PackReviewRequiredStatusWriter;
+  postExitClaim?: ClaimResult;
 }): Promise<Awaited<ReturnType<typeof resumePackReviewVerdictDelivery>>> {
   if (options.run.automaticBudgetDisposition !== 'non_consuming_explicit') {
     await commitRecoveredGptAuthority(options);
@@ -5470,7 +5502,7 @@ async function settleRecoveredGptDelivery(options: {
     });
     if (publication.verified) resumed = { ...resumed, reason: 'completed' };
   }
-  if (resumed.reason === 'completed') {
+  if (resumed.reason === 'completed' && !options.postExitClaim) {
     releaseForTerminalizedRun({ projectId: options.projectId, runId: latestRun.id,
       prNumber: latestRun.prNumber, headSha: latestRun.targetSha });
   }
@@ -5514,6 +5546,95 @@ async function settleRecoveredGptDelivery(options: {
   return resumed;
 }
 
+/** Recover only the initiating ordinary GPT run; never elect a new source or
+ * use the process holder as notification authority. The exact active claim
+ * remains owned until status read-back and the durable notification outcome. */
+async function recoverPostExitGptClaim(options: {
+  run: PackReviewRunRecord; claim: ClaimResult; input: ReconcileStalePackReviewRunsInput;
+  projectId: string; storeRoot: string; repoSlug: string;
+  writeRequiredStatus: PackReviewRequiredStatusWriter;
+}): Promise<{ settledRun?: PackReviewRunRecord; outcome: string }> {
+  const { claim, projectId, storeRoot, repoSlug, input } = options;
+  const observation = () => ({ outcome: 'post_exit_recovery_incumbent_observation_required' });
+  const fail = () => {
+    // A competing owner or completed generation is observation, not evidence
+    // of an inconsistent source census. Never retire another generation.
+    if (!testReviewStartClaimOwnership(claim)) return observation();
+    const result = releaseAfterRunFailure(claim, [options.run], 'post_exit_state_ambiguous');
+    return result.ok === true ? { outcome: trim(result.outcome) || 'escalated_ambiguous' }
+      : observation();
+  };
+  try {
+    let run = getPackReviewRun(options.run.id, { projectId, storeRoot });
+    const held = claim.claim;
+    if (!run || !held || !testReviewStartClaimOwnership(claim)
+        || held.boundRunId !== run.id || held.projectNamespace !== projectId
+        || run.prNumber !== held.prNumber || run.projectId !== projectId
+        || run.targetSha !== held.headSha || run.headSha !== held.headSha
+        || run.canonicalRepository?.toLowerCase() !== repoSlug.toLowerCase()
+        || run.reviewRound?.reviewer !== 'gpt' || run.automaticBudgetDisposition === 'non_consuming_explicit'
+        || await readCheckedReviewPrHead(input, repoSlug, run.prNumber, run.targetSha) !== run.targetSha) return fail();
+    const authority = readPackReviewAuthority(run.prNumber, { storeRoot });
+    if (!authority || authority.currentHeadSha !== run.targetSha
+        || authority.cycle?.cycleId !== run.reviewCycleId
+        || completedFinalCapStagePublicationSupersedesRunStatus(run, authority)) return fail();
+    const unboundIntermediate = !trim(run.linkedSessionId)
+      && (!('workerNotificationBinding' in run) || run.workerNotificationBinding === undefined)
+      && run.logicalRoundOrdinal === 1 && run.logicalRoundCap === 2
+      && authority.cycle?.frozenTier === 'T3' && authority.cycle.frozenCap === 2
+      && authority.cycle.state === 'open' && authority.cycle.reviewStageComplete !== true;
+    if (!parsePersistedWorkerNotificationBinding(run) && !unboundIntermediate) return fail();
+    if (!hasPersistedPackReviewVerdict(run)) {
+      const recovery = await recoverStaleGptSourceComments({
+        run, input: { ...input, settlePartialAfterGrace: false }, projectId, storeRoot, repoSlug,
+      });
+      if (!recovery.recovered) return fail();
+      run = getPackReviewRun(run.id, { projectId, storeRoot });
+    }
+    if (!run || !run.reviewRound || run.reviewRound.settledSourceCount !== run.reviewRound.cardinality
+        || (unboundIntermediate && run.reviewVerdict !== 'clean')
+        || !hasPersistedPackReviewVerdict(run)
+        || !await verifyOriginalGithubSourceCensus(run, input, repoSlug, input.sourceRepoRoot)
+        || !testReviewStartClaimOwnership(claim)) return fail();
+    const resumed = await settleRecoveredGptDelivery({ ...options, run, postExitClaim: claim });
+    if (resumed.reason !== 'completed') return fail();
+    const confirmed = await observePackReviewVerdictDelivery({
+      input, projectId, storeRoot, runId: run.id, prNumber: run.prNumber, headSha: run.targetSha,
+      repoSlug, sourceRepoRoot: input.sourceRepoRoot,
+      readHead: () => readCheckedReviewPrHead(input, repoSlug, run!.prNumber, run!.targetSha),
+      writeRequiredStatus: options.writeRequiredStatus, readOnlyStatusConfirmation: true,
+    });
+    const fresh = getPackReviewRun(run.id, { projectId, storeRoot });
+    if (!fresh || !confirmed.verified || !confirmed.requiredStatusState
+        || !await verifyOriginalGithubSourcesAndReview(fresh, input, repoSlug, input.sourceRepoRoot)) return fail();
+    const released = releaseVerifiedPostExitClaim(claim, [fresh], 'post_exit_state_ambiguous', {
+      runId: fresh.id, projectId, storeRoot, requiredStatusState: confirmed.requiredStatusState,
+    });
+    return released.ok === true && released.outcome === 'released_after_run_terminalized'
+      ? { settledRun: fresh, outcome: released.outcome }
+      : released.ok === true ? { outcome: trim(released.outcome) || 'escalated_ambiguous' }
+        : observation();
+  } catch (error) {
+    // Even an unexpected same-run authority CAS loss is not source
+    // disagreement. Re-read the exact run and authority; leave its active
+    // claim for observation/reconciliation instead of retiring it as ambiguous.
+    if (error instanceof PackReviewAuthorityError && error.code === 'authority_transition_conflict') {
+      try {
+        const current = getPackReviewRun(options.run.id, { projectId, storeRoot });
+        const authority = readPackReviewAuthority(options.run.prNumber, { storeRoot });
+        if (current && current.projectId === projectId
+            && current.prNumber === options.run.prNumber && current.targetSha === options.run.targetSha
+            && current.headSha === current.targetSha && current.reviewCycleId === options.run.reviewCycleId
+            && current.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+            && hasPersistedPackReviewVerdict(current)
+            && authority?.currentHeadSha === current.targetSha && authority.cycle?.cycleId === current.reviewCycleId
+            && (!authority.terminal || authority.terminal.runId === current.id)) return observation();
+      } catch { /* retain the original exact-evidence failure handling */ }
+    }
+    return fail();
+  }
+}
+
 function githubEvidenceObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('GitHub evidence is not an object');
   return value as Record<string, unknown>;
@@ -5553,7 +5674,9 @@ export async function resolveFinalCapIssueBodyRevision(input: {
       throw new Error('live REST Issue identity or body unavailable');
     }
   }
-  if (before.body !== after.body || computeBoundIssueSnapshotHash(before.body as string) === input.frozenBodyHash) {
+  if (!sameVerifiedAmendmentRepresentation(before.body as string, after.body as string)
+      || computeBoundIssueSnapshotHash(before.body as string) === input.frozenBodyHash
+      || computeBoundIssueSnapshotHash(after.body as string) === input.frozenBodyHash) {
     throw new Error('corrected live Issue body not independently verified');
   }
   const revisions = [...(before.body as string).matchAll(/<!--\s*source-revision:\s*(r\d+)\s*-->/g)];
@@ -5565,6 +5688,25 @@ export async function resolveFinalCapIssueBodyRevision(input: {
  * denylist fence is empty (repository policy still applies), never a refusal. */
 function issueScopeFences(body: string): { denylist: string[]; allowed_roots?: string[] } {
   return parseIssueScopeFences(body).constraints;
+}
+
+/** Only a representation produced by the existing safe scrub of the other
+ * exact body may satisfy a repeated amendment read. Comparing two scrubbed
+ * raw bodies would hide a real edit (e.g. two different secret values).
+ * Never substitute this for an immutable snapshot/hash check.
+ */
+function sameVerifiedAmendmentRepresentation(expected: string, observed: string): boolean {
+  const expectedDigest = computeBoundIssueSnapshotHash(expected);
+  const observedDigest = computeBoundIssueSnapshotHash(observed);
+  if (expectedDigest === observedDigest) return true;
+  if (!sameReviewBehaviorCriteria(expected, observed)
+      || !isDeepStrictEqual(issueScopeFences(expected), issueScopeFences(observed))) return false;
+  const left = scrubForProviderInput(expected, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+  const right = scrubForProviderInput(observed, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+  return left.ok && right.ok && (
+    computeBoundIssueSnapshotHash(left.scrubbed) === observedDigest
+    || computeBoundIssueSnapshotHash(right.scrubbed) === expectedDigest
+  );
 }
 
 /** Compare the actual contract, not its revision or surrounding prose. Legacy
@@ -6921,7 +7063,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       if (process.env.OPK_VITEST_HARNESS === '1') {
         return trim(input.fixtureCurrentPrHeadSha).toLowerCase() === livePr.headSha
           && input.fixturePrBody === livePr.body
-          && computeBoundIssueSnapshotHash(input.fixtureIssueBody ?? '') === nextDigest;
+          && sameVerifiedAmendmentRepresentation(currentIssue.body, input.fixtureIssueBody ?? '');
       }
       const [pr, issue] = await Promise.all([
         resolveCurrentPrTarget(input.sourceRepoRoot, options.repoSlug, prNumber),
@@ -6929,7 +7071,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       ]);
       return pr.headSha === livePr.headSha
         && extractClosingIssueNumber(pr.body) === issueNumber
-        && computeBoundIssueSnapshotHash(issue.body) === nextDigest;
+        && sameVerifiedAmendmentRepresentation(currentIssue.body, issue.body);
     };
     let operation: PackReviewAmendmentBinding = 'pr_head_lineage';
     try {
@@ -7168,7 +7310,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
         || latest.cycle?.cycleId !== cycle.cycleId) return false;
     if (process.env.OPK_VITEST_HARNESS === '1') {
       return livePr.headSha === trim(input.fixtureCurrentPrHeadSha).toLowerCase()
-        && computeBoundIssueSnapshotHash(input.fixtureIssueBody ?? '') === nextDigest;
+        && sameVerifiedAmendmentRepresentation(currentIssue.body, input.fixtureIssueBody ?? '');
     }
     const [pr, issue] = await Promise.all([
       resolveCurrentPrTarget(input.sourceRepoRoot, options.repoSlug, prNumber),
@@ -7176,7 +7318,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     ]);
     return pr.headSha === livePr.headSha
       && extractClosingIssueNumber(pr.body) === issueNumber
-      && computeBoundIssueSnapshotHash(issue.body) === nextDigest;
+      && sameVerifiedAmendmentRepresentation(currentIssue.body, issue.body);
   };
   let operation: PackReviewAmendmentBinding = 'pr_head_lineage';
   try {
@@ -7333,7 +7475,12 @@ const finalCapSmokeMergeSteps = (prNumber: number, first: number): string =>
   + ' без ревью" via --merge-waiver-line';
 
 /** First persisted delta findings: the whole ordered route, starting at the fix. */
-export function finalCapFindingsNextAction(prNumber: number, handoffState?: string): string {
+export function finalCapFindingsNextAction(prNumber: number, handoffState?: string, fixVerificationAvailable = false): string {
+  if (fixVerificationAvailable) {
+    return 'final-cap delta findings persisted for PR #' + prNumber + finalCapNotificationNote(handoffState)
+      + '. Use the existing fixer to commit a strict descendant with green required CI, then reconcile for one non-consuming F..T fix-verification batch. '
+      + 'Fixer submission is not clean; wait for the exact-head verdict. If findings remain, fix them and use order C on the next non-equivalent head. No logical round 3.';
+  }
   return 'final-cap delta findings persisted for PR #' + prNumber + finalCapNotificationNote(handoffState)
     + '. Continue in this order, with no new review on the same head: '
     + '(1) make one final fix commit for the persisted delta findings; '
@@ -7486,6 +7633,7 @@ interface FinalCapDeltaOutcome {
   fromSha?: string;
   zeroCall?: boolean;
   storeAccessFailed?: boolean;
+  fixVerificationAvailable?: boolean;
 }
 
 /** The existing run-store, source identities, review parser and PR-led start
@@ -7625,10 +7773,18 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     lastComplete = r;
     unresolved = r.reviewVerdict === 'clean' ? [] : [...unresolved, ...r.findings];
   }
+  const invokedOrUncertainCount = cycleDeltas.length - spentUninvokedFailures.length;
+  const firstFindingsFrontier = previous.length === 1 && lastComplete
+    && isFinalCapFixVerificationFrontier(currentAuthority, original, lastComplete);
   if (frontier === opts.targetSha && lastComplete) {
+    const exhaustedVerification = invokedOrUncertainCount === 2 && previous.length === 2
+      && lastComplete.reviewVerdict === 'findings'
+      && previous[0]!.reviewVerdict === 'findings'
+      && lastComplete.finalCapDelta?.fromSha === previous[0]!.targetSha;
     return { state: lastComplete.reviewVerdict === 'clean' ? 'clean' : 'findings',
-      reason: 'final_cap_delta_exact_result_reused', runId: lastComplete.id,
-      fromSha: lastComplete.finalCapDelta!.fromSha };
+      reason: exhaustedVerification ? 'final_cap_delta_findings_bound_reached' : 'final_cap_delta_exact_result_reused',
+      runId: lastComplete.id, fromSha: lastComplete.finalCapDelta!.fromSha,
+      fixVerificationAvailable: invokedOrUncertainCount === 1 && Boolean(firstFindingsFrontier) };
   }
   // S is the exact authenticated settled head: the last completed clean
   // delta (`lastComplete`), else the reviewed H1 itself. T === S needs no
@@ -7667,7 +7823,9 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
   // Only a reviewer-invoked delta spends the cycle-wide budget. A terminal
   // allocation proven never to have invoked the reviewer stays historical and
   // cannot block the first actual batch after its concrete failure is fixed.
-  if (cycleDeltas.length > spentUninvokedFailures.length && !journaledIncumbent) {
+  const admitFixVerification = invokedOrUncertainCount === 1 && Boolean(firstFindingsFrontier)
+    && frontier !== opts.targetSha && lastComplete?.targetSha === frontier;
+  if (invokedOrUncertainCount > 0 && !journaledIncumbent && !admitFixVerification) {
     return { state: 'findings', reason: 'final_cap_delta_findings_bound_reached', fromSha: frontier };
   }
   const contextDigest = sha256Bytes(stableJson({
@@ -7809,8 +7967,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
         return refused('final_cap_delta_original_comment_delivery_unconfirmed');
       }
     }
+    const verification = previous.length === 1 && Boolean(firstFindingsFrontier);
     return { state: persisted.reviewVerdict === 'clean' ? 'clean' : 'findings',
-      reason: 'final_cap_delta_exact_result_reused', runId: persisted.id, fromSha: frontier };
+      reason: verification && persisted.reviewVerdict === 'findings'
+        ? 'final_cap_delta_findings_bound_reached' : 'final_cap_delta_exact_result_reused',
+      runId: persisted.id, fromSha: frontier,
+      fixVerificationAvailable: !verification && invokedOrUncertainCount <= 1
+        && isFinalCapFixVerificationFrontier(currentAuthority, original, persisted) };
   }
   let run = created.run;
   ownedRunId = run.id;
@@ -7943,8 +8106,13 @@ async function runFinalCapOrdinaryDelta(input: ReconcileStalePackReviewRunsInput
     }
     return { state: payload.verdict === 'clean' ? 'clean' : 'findings',
       reason: payload.verdict === 'clean' ? 'final_cap_delta_clean'
-        : 'final_cap_delta_findings_existing_fixer_required',
-      runId: run.id, fromSha: frontier };
+        : admitFixVerification ? 'final_cap_delta_findings_bound_reached'
+        : isFinalCapFixVerificationFrontier(currentAuthority, original, final)
+          ? 'final_cap_delta_findings_fixer_verification_required'
+          : 'final_cap_delta_findings_existing_fixer_required',
+      runId: run.id, fromSha: frontier,
+      fixVerificationAvailable: invokedOrUncertainCount === 0
+        && isFinalCapFixVerificationFrontier(currentAuthority, original, final) };
   } catch {
     // Store access can fail after a source was possibly sent. Retain the
     // stable primary refusal even when the failed run cannot be read back.
@@ -8564,7 +8732,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     description: string,
     digest: string,
     successReason: string,
-    lane: { ordinaryCleanDelta?: boolean } = {},
+    lane: { ordinaryCleanDelta?: boolean; architectDeferStillValid?: () => boolean } = {},
   ): Promise<Record<string, unknown>> => {
     const publicationHead = authority?.currentHeadSha ?? '';
     const publicationCycle = authority?.cycle?.cycleId;
@@ -8636,7 +8804,11 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           });
         }
       } catch { freshCiAndBase = false; }
-      return freshCiAndBase && currentIssueStillBound
+      let adjudicationStillValid = true;
+      try {
+        if (lane.architectDeferStillValid) adjudicationStillValid = lane.architectDeferStillValid();
+      } catch { adjudicationStillValid = false; }
+      return adjudicationStillValid && freshCiAndBase && currentIssueStillBound
         && liveHead === publicationHead.toLowerCase()
         && latest?.currentHeadSha.toLowerCase() === publicationHead.toLowerCase()
         && latest.terminal?.runId === priorRun.id
@@ -8716,6 +8888,25 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
     };
   };
 
+  const projectRevokedArchitectDefer = async (headSha: string): Promise<boolean> => {
+    try {
+      if (await readCheckedReviewPrHead(input, options.repoSlug, prNumber, headSha) !== headSha) return false;
+      const previous = await readFinalCapRequiredStatus(input, options.repoSlug, headSha);
+      if (!['pending', 'error', 'failure'].includes(previous ?? '')) {
+        await (input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+          repoRoot: input.sourceRepoRoot, repoSlug: options.repoSlug, headSha, request,
+        })))({
+          state: 'failure', context: PACK_REVIEW_REQUIRED_STATUS_CONTEXT,
+          description: 'Current architect DEFER adjudication is not verified.',
+          idempotencyKey: 'final-cap-defer-unverified:' + priorRun.id + ':' + headSha,
+        });
+      }
+      return ['pending', 'error', 'failure'].includes(
+        (await readFinalCapRequiredStatus(input, options.repoSlug, headSha)) ?? '')
+        && await readCheckedReviewPrHead(input, options.repoSlug, prNumber, headSha) === headSha;
+    } catch { return false; }
+  };
+
   if (logicalAccounting) {
     const reviewedHeadSha = priorRun.targetSha;
     if (authority.currentHeadSha === reviewedHeadSha) {
@@ -8748,11 +8939,14 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           'review_stage_complete: architect DEFER adjudication',
           findingSnapshotDigest,
           'final_cap_architect_defer_settled',
+          { architectDeferStillValid: () => Boolean(deferCode
+            && readArchitectDeferAdjudication(prNumber, reviewedHeadSha, deferCode)) },
         );
       }
       if (deferSettled) {
+        const nonSuccess = await projectRevokedArchitectDefer(reviewedHeadSha);
         return { prNumber, headSha: authority.currentHeadSha, finalCapSettlement: true, settled: false,
-          reason: 'architect_defer_adjudication_missing',
+          reason: nonSuccess ? 'architect_defer_adjudication_missing' : 'status_not_published',
           nextAction: architectDeferNextAction(prNumber, reviewedHeadSha, deferCode) };
       }
       try {
@@ -8846,6 +9040,81 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           return { ...finalCapStoreAccessRefusal(prNumber, currentHead), reason: deltaOutcome.reason };
         }
         const boundReached = deltaOutcome.reason === 'final_cap_delta_findings_bound_reached';
+        const currentTarget = authority.currentHeadSha;
+        let deferFailure: { reason: string; detail?: string; nextAction: string } | undefined;
+        if (deltaOutcome.state === 'findings' && deltaOutcome.runId) {
+          const deltaRunId = deltaOutcome.runId;
+          let deltaRun: PackReviewRunRecord | null;
+          try {
+            deltaRun = getPackReviewRun(deltaRunId, { projectId: options.projectId, storeRoot: options.storeRoot });
+          } catch { return finalCapStoreAccessRefusal(prNumber, currentTarget); }
+          const validDelta = (run: PackReviewRunRecord | null) => Boolean(run
+            && run.id === deltaRunId && run.runId === deltaRunId
+            && run.projectId === options.projectId && run.prNumber === prNumber
+            && run.canonicalRepository?.toLowerCase() === options.repoSlug.toLowerCase()
+            && run.targetSha === currentTarget && run.headSha === currentTarget
+            && run.reviewVerdict === 'findings' && hasPersistedPackReviewVerdict(run)
+            && run.deliveryOutcomes.githubComment?.state === 'succeeded'
+            && run.finalCapDelta?.originalRunId === priorRun.id
+            && run.finalCapDelta.originalCycleId === authority?.cycle?.cycleId
+            && run.finalCapDelta.fromSha === deltaOutcome?.fromSha
+            && run.finalCapDelta.toSha === currentTarget);
+          const findings = deltaRun?.finalCapDelta
+            ? [...deltaRun.finalCapDelta.priorFindings, ...deltaRun.findings] : [];
+          const code = soleBlockingQualityFindingCode(findings);
+          const deferSettled = completedFinalFindings && authority.triage?.source === 'architect'
+            && authority.triage.verdict === 'DEFER';
+          const findingSnapshotDigest = sha256Bytes(stableJson(findings));
+          const publicationDigest = sha256Bytes(stableJson({ deltaRunId, headSha: currentTarget, findingSnapshotDigest }));
+          const stillApplicable = () => {
+            const latest = getPackReviewRun(deltaRunId, { projectId: options.projectId, storeRoot: options.storeRoot });
+            return Boolean(code && validDelta(latest) && latest?.finalCapDelta
+              && sha256Bytes(stableJson([...latest.finalCapDelta.priorFindings, ...latest.findings])) === findingSnapshotDigest
+              && readArchitectDeferAdjudication(prNumber, currentTarget, code));
+          };
+          try {
+            if (!validDelta(deltaRun)) throw new Error('persisted delta run/head binding changed');
+            const row = code ? readArchitectDeferAdjudication(prNumber, currentTarget, code) : null;
+            // Do not ignore an attempted adjudication of only part of the
+            // carried blockers. A non-sole code can never settle the union.
+            const partialDefer = !code && findings.some(finding => {
+              const individualCode = soleBlockingQualityFindingCode([finding]);
+              return Boolean(individualCode
+                && readArchitectDeferAdjudication(prNumber, currentTarget, individualCode));
+            });
+            if (partialDefer) throw new Error('architect DEFER does not cover all unresolved blockers');
+            if (row) {
+              if (!stillApplicable()) throw new Error('architect DEFER binding changed before settlement');
+              if (!deferSettled) {
+                authority = settleAtCapPackReviewDeltaFindingByArchitectDefer({
+                  prNumber, expectedTransitionSeq: authority.transitionSeq,
+                  terminalRunId: priorRun.id, deltaRunId, deltaHeadSha: currentTarget,
+                  projectId: options.projectId, repository: options.repoSlug,
+                  findings, findingSnapshotDigest, adjudication: row,
+                  committedAtUtc: new Date().toISOString(), options: { storeRoot: options.storeRoot },
+                });
+              } else if (authority.triage?.findingSnapshotDigest !== findingSnapshotDigest
+                  || (authority.publication?.status === 'succeeded'
+                    && authority.publication.headSha === currentTarget
+                    && authority.publication.publicationDigest !== publicationDigest)) {
+                throw new Error('settled architect DEFER no longer matches the exact delta findings');
+              }
+              const result = await publishFinalCapStatus(
+                'review_stage_complete: architect DEFER adjudication of delta findings',
+                publicationDigest, 'final_cap_architect_defer_settled',
+                { architectDeferStillValid: stillApplicable },
+              );
+              if (result.settled === true || stillApplicable()) return result;
+              throw new Error('architect DEFER binding changed during publication');
+            }
+            if (deferSettled) throw new Error('applicable architect DEFER no longer exists');
+          } catch (error) {
+            deferFailure = {
+              reason: 'architect_defer_settlement_invalid', detail: describeError(error),
+              nextAction: architectDeferNextAction(prNumber, currentTarget, code),
+            };
+          }
+        }
         // Use the existing fixer/worker transport, once per persisted delta.
         const findingsHandoff = deltaOutcome.state === 'findings' && deltaOutcome.runId
           ? await handoffFinalCapDeltaFindings({
@@ -8853,7 +9122,6 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
               projectId: options.projectId, storeRoot: options.storeRoot,
               notifier: input.fixtureWorkerNotifier,
             }) : undefined;
-        const currentTarget = authority.currentHeadSha;
         try {
           if (await readCheckedReviewPrHead(input, options.repoSlug, prNumber, currentTarget)
               === currentTarget) {
@@ -8864,7 +9132,9 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
               state: deltaOutcome.state === 'findings' ? 'failure' : 'pending',
               context: PACK_REVIEW_REQUIRED_STATUS_CONTEXT,
               description: boundReached
-                ? 'Final-cap delta findings bound reached; architect diff check required.'
+                ? deltaOutcome.runId
+                  ? 'Final-cap fix-verification findings; fix before the architect diff check.'
+                  : 'Final-cap delta findings bound reached; architect diff check required.'
                 : deltaOutcome.state === 'findings'
                 ? 'Final-cap ordinary delta has unresolved review findings.'
                 : 'Final-cap F..T ordinary review unresolved; no ancestry shortcut.',
@@ -8873,7 +9143,7 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             });
           }
         } catch { /* observe the effect below; never retry an uncertain POST */ }
-        if (boundReached) {
+        if (boundReached || deferFailure) {
           // Order C is substantive progress, but cannot inherit a stale green
           // on T. Observe the existing non-success projection even when the
           // POST response was lost; do not launch a reviewer to repair status.
@@ -8886,23 +9156,25 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
           if (!nonSuccess) return {
             prNumber, headSha: currentTarget, finalCapSettlement: true, settled: false,
             reason: 'status_not_published',
-            nextAction: 'Restore GitHub required-status write/read access and confirm non-success on the exact live PR head before the existing architect diff check (order C); observe the original delta, do not resend.',
+            nextAction: deferFailure?.nextAction
+              ?? 'Restore GitHub required-status write/read access and confirm non-success on the exact live PR head before the existing architect diff check (order C); observe the original delta, do not resend.',
           };
         }
         return {
           prNumber, headSha: currentTarget, finalCapSettlement: true, settled: false,
-          reason: deltaOutcome.reason,
+          reason: deferFailure?.reason ?? deltaOutcome.reason,
+          ...(deferFailure?.detail ? { detail: deferFailure.detail } : {}),
           ...(deltaOutcome.state === 'observing' || deltaOutcome.state === 'findings'
             ? { finalCapProgress: true } : {}),
           ...(deltaOutcome.runId ? { deltaRunId: deltaOutcome.runId } : {}),
           ...(findingsHandoff ? { findingsHandoff } : {}),
-          nextAction: boundReached
+          nextAction: deferFailure?.nextAction ?? (boundReached && !deltaOutcome.runId
             ? finalCapBoundReachedNextAction(prNumber, findingsHandoff?.state)
             : deltaOutcome.state === 'findings'
-            ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state)
+            ? finalCapFindingsNextAction(prNumber, findingsHandoff?.state, deltaOutcome.fixVerificationAvailable)
             : deltaOutcome.state === 'observing'
             ? 'Observe the incumbent delta run and its original source census until delivery is settled; do not send another reviewer batch.'
-            : finalCapDeltaRefusalNextAction(deltaOutcome.reason),
+            : finalCapDeltaRefusalNextAction(deltaOutcome.reason)),
         };
       }
       if (!deltaOutcome.zeroCall) {
@@ -9329,6 +9601,18 @@ export async function reconcileStalePackReviewRuns(
     if (closedPrs.has(candidate.prNumber)) continue;
     const activeStale = isPackReviewRunStale(candidate);
     if (input.staleOnly && !activeStale) continue;
+    // Non-scoped stale recovery must not bypass an elected post-exit owner
+    // through the older generic delivery path. Only scoped recovery may
+    // transfer that exact claim after its holder dies.
+    if ((input.staleOnly || input.prNumber !== candidate.prNumber
+        || !(input.immediate || input.recoverActiveGptSources))
+        && candidate.reviewRound?.reviewer === 'gpt'
+        && candidate.automaticBudgetDisposition === 'consume') {
+      const namespace = resolveReviewStartClaimNamespace({ projectId });
+      const held = readClaimRecord(claimPath(namespace, candidate.prNumber, candidate.targetSha));
+      if (held.ok && held.record?.state === 'active' && held.record.boundRunId === candidate.id
+          && held.record.holder.surface === POST_EXIT_RECOVERY_SURFACE) continue;
+    }
     // The live final-cap delta owner is still settling its source batch.
     // Do not let generic active recovery freeze or journal that same round
     // concurrently. Dead-owner source recovery remains available; same-head
@@ -9404,6 +9688,52 @@ export async function reconcileStalePackReviewRuns(
       // original GPT run's findings status is historical and must not be
       // restored over it before the stage-complete Issue binding is rechecked.
       continue;
+    }
+    // A scoped dead-run recovery may also finish an interrupted claim after
+    // all delivery channels were persisted. Keep fleet and live-owner paths unchanged.
+    if (!input.staleOnly && input.prNumber === candidate.prNumber
+        && (input.immediate || input.recoverActiveGptSources)
+        && candidate.reviewRound?.reviewer === 'gpt'
+        && candidate.automaticBudgetDisposition === 'consume'
+        && candidate.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+        && packReviewRunnerPidDead(candidate.runnerPid)) {
+      const namespace = resolveReviewStartClaimNamespace({ projectId });
+      const path = claimPath(namespace, candidate.prNumber, candidate.targetSha);
+      const held = readClaimRecord(path);
+      if (held.ok && held.record?.state === 'active' && held.record.boundRunId === candidate.id) {
+        const claim = acquirePostExitRecoveryClaim({
+          projectId, prNumber: candidate.prNumber, headSha: candidate.targetSha,
+          runId: candidate.id, expected: held.record,
+        });
+        if (!claim.acquired) {
+          // Do not fall through to generic journal recovery or final-cap
+          // status repair while the exact incumbent may still be delivering.
+          // The PR-led pre-start caller also consumes this observation.
+          return { ok: true, results: [...results, {
+            runId: candidate.id, recovered: false, statusReconciled: false,
+            reason: 'post_exit_recovery_incumbent_observation_required',
+            nextAction: 'observe the original run and its claim holder; let the live or unproven owner finish; do not resend sources',
+          }] };
+        }
+        const recovered = await recoverPostExitGptClaim({
+          run: candidate, claim,
+          input, projectId, storeRoot, repoSlug,
+          writeRequiredStatus: input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+            repoRoot: input.sourceRepoRoot, repoSlug, headSha: candidate.targetSha, request,
+          })),
+        });
+        results.push({
+          runId: candidate.id, recovered: Boolean(recovered.settledRun),
+          statusReconciled: Boolean(recovered.settledRun),
+          claimRelease: { ok: Boolean(recovered.settledRun), outcome: recovered.outcome },
+          ...(recovered.settledRun
+            ? { reason: 'gpt_source_comments_recovered_and_delivered', status: recovered.settledRun.status,
+                ownerNotification: recovered.settledRun.deliveryOutcomes.workerNotification }
+            : { reason: recovered.outcome === 'post_exit_recovery_incumbent_observation_required'
+                ? recovered.outcome : 'post_exit_state_ambiguous', nextAction: scopedReconcileAction(candidate.prNumber) }),
+        });
+        continue;
+      }
     }
     // The original delivered findings COMMENT is not a same-head disposition.
     // Leave the explicit scoped final-cap decision to its substantive owner.
@@ -10925,6 +11255,15 @@ async function startPackReviewImpl(input: StartInput): Promise<Record<string, un
     const result = await startPackReviewBody(input);
     const claimRelease = earlyClaimReleases.get(input);
     if (!claimRelease) return result;
+    if (claimRelease.settledRun) {
+      const { settledRun: run, ...observedRelease } = claimRelease;
+      return { ok: true, created: false, reused: true, recovered: true,
+        reason: 'resumed_journaled_delivery', ...reviewerProvenanceReceipt(run),
+        publicationVerified: true, publicationHeadSha: run.targetSha,
+        prNumber: run.prNumber, headSha: run.targetSha, runId: run.id, status: run.status,
+        githubReviewId: run.githubReviewId, githubReviewUrl: run.githubReviewUrl,
+        claimRelease: observedRelease, ownerNotification: run.deliveryOutcomes.workerNotification, httpStatus: 200 };
+    }
     // The runless claim terminal and an H2 settlement have no production
     // Task/Dispatch owner binding (the claim holder is process identity and an
     // H1 run binding cannot prove the H2 owner), so no wake is claimed.
@@ -11219,6 +11558,10 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
   // Do not re-enter the failed store or start an additional reviewer.
   const recoveryRefusal = preStartReconciliation?.results.find((row) => row.refusalMeasurement);
   if (recoveryRefusal) return { ok: false, created: false, reused: true, httpStatus: 409, ...recoveryRefusal };
+  const recoveryIncumbent = preStartReconciliation?.results.find((row) =>
+    row.reason === 'post_exit_recovery_incumbent_observation_required');
+  if (recoveryIncumbent) return { ok: false, created: false, reused: true,
+    prNumber: target.prNumber, headSha: target.headSha, httpStatus: 409, ...recoveryIncumbent };
   // A dead original GPT runner can have its credentialed journal, COMMENT and
   // exact-head required status settled by the incumbent pre-start reconciler.
   // Both explicit and default GPT starts acknowledge only that recovered run,
@@ -11569,6 +11912,25 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     try {
       const eligibleRuns = listPackReviewRuns({ projectId, storeRoot })
         .filter((run) => !completedBeforeClaim.has(run.id));
+      const exactClaim = claimLease.postExitClaim?.();
+      const bound = exactClaim?.claim?.boundRunId;
+      const exactRun = typeof bound === 'string' ? getPackReviewRun(bound, { projectId, storeRoot }) : null;
+      if (exactClaim && exactRun?.reviewRound?.reviewer === 'gpt'
+          && exactRun.automaticBudgetDisposition === 'consume' && claimLease.owns()) {
+        const recovered = await recoverPostExitGptClaim({
+          run: exactRun, claim: exactClaim, projectId, storeRoot, repoSlug: target.repoSlug,
+          input: { ...input, repoSlug: target.repoSlug, prNumber: target.prNumber, sourceRepoRoot: target.sourceRepoRoot },
+          writeRequiredStatus: input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+            repoRoot: target.sourceRepoRoot, repoSlug: target.repoSlug, headSha: target.headSha, request,
+          })),
+        });
+        observation = { ok: Boolean(recovered.settledRun), outcome: recovered.outcome,
+          ...(recovered.settledRun ? { settledRun: recovered.settledRun } : {
+            reason: 'post_exit_state_ambiguous', nextAction: readOnlyClaimObservationAction(),
+          }) };
+        earlyClaimReleases.set(input, observation);
+        return;
+      }
       const completed = await claimLease.release('failure', eligibleRuns, reason);
       observation = completed?.outcome === 'released_for_retry'
         ? { ok: true, outcome: completed.outcome }
