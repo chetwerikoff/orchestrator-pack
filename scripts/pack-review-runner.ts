@@ -214,7 +214,7 @@ import {
   extractClosingIssueNumber,
   resolvePrIssueBinding,
 } from './pr-scope-contract.ts';
-import { readBehaviorCriteriaSection } from './lib/reviewer-contract-mapping.ts';
+import { readBehaviorCriteriaSection, scrubForProviderInput, MAPPING_PREFLIGHT_SCRUB_OPTIONS } from './lib/reviewer-contract-mapping.ts';
 import {
   parseComplexityTierFromIssueBody,
 } from '../docs/review-cycle-cap.mjs';
@@ -5556,7 +5556,9 @@ export async function resolveFinalCapIssueBodyRevision(input: {
       throw new Error('live REST Issue identity or body unavailable');
     }
   }
-  if (before.body !== after.body || computeBoundIssueSnapshotHash(before.body as string) === input.frozenBodyHash) {
+  if (!sameVerifiedAmendmentRepresentation(before.body as string, after.body as string)
+      || computeBoundIssueSnapshotHash(before.body as string) === input.frozenBodyHash
+      || computeBoundIssueSnapshotHash(after.body as string) === input.frozenBodyHash) {
     throw new Error('corrected live Issue body not independently verified');
   }
   const revisions = [...(before.body as string).matchAll(/<!--\s*source-revision:\s*(r\d+)\s*-->/g)];
@@ -5568,6 +5570,25 @@ export async function resolveFinalCapIssueBodyRevision(input: {
  * denylist fence is empty (repository policy still applies), never a refusal. */
 function issueScopeFences(body: string): { denylist: string[]; allowed_roots?: string[] } {
   return parseIssueScopeFences(body).constraints;
+}
+
+/** Only a representation produced by the existing safe scrub of the other
+ * exact body may satisfy a repeated amendment read. Comparing two scrubbed
+ * raw bodies would hide a real edit (e.g. two different secret values).
+ * Never substitute this for an immutable snapshot/hash check.
+ */
+function sameVerifiedAmendmentRepresentation(expected: string, observed: string): boolean {
+  const expectedDigest = computeBoundIssueSnapshotHash(expected);
+  const observedDigest = computeBoundIssueSnapshotHash(observed);
+  if (expectedDigest === observedDigest) return true;
+  if (!sameReviewBehaviorCriteria(expected, observed)
+      || !isDeepStrictEqual(issueScopeFences(expected), issueScopeFences(observed))) return false;
+  const left = scrubForProviderInput(expected, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+  const right = scrubForProviderInput(observed, MAPPING_PREFLIGHT_SCRUB_OPTIONS);
+  return left.ok && right.ok && (
+    computeBoundIssueSnapshotHash(left.scrubbed) === observedDigest
+    || computeBoundIssueSnapshotHash(right.scrubbed) === expectedDigest
+  );
 }
 
 /** Compare the actual contract, not its revision or surrounding prose. Legacy
@@ -6924,7 +6945,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       if (process.env.OPK_VITEST_HARNESS === '1') {
         return trim(input.fixtureCurrentPrHeadSha).toLowerCase() === livePr.headSha
           && input.fixturePrBody === livePr.body
-          && computeBoundIssueSnapshotHash(input.fixtureIssueBody ?? '') === nextDigest;
+          && sameVerifiedAmendmentRepresentation(currentIssue.body, input.fixtureIssueBody ?? '');
       }
       const [pr, issue] = await Promise.all([
         resolveCurrentPrTarget(input.sourceRepoRoot, options.repoSlug, prNumber),
@@ -6932,7 +6953,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
       ]);
       return pr.headSha === livePr.headSha
         && extractClosingIssueNumber(pr.body) === issueNumber
-        && computeBoundIssueSnapshotHash(issue.body) === nextDigest;
+        && sameVerifiedAmendmentRepresentation(currentIssue.body, issue.body);
     };
     let operation: PackReviewAmendmentBinding = 'pr_head_lineage';
     try {
@@ -7171,7 +7192,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
         || latest.cycle?.cycleId !== cycle.cycleId) return false;
     if (process.env.OPK_VITEST_HARNESS === '1') {
       return livePr.headSha === trim(input.fixtureCurrentPrHeadSha).toLowerCase()
-        && computeBoundIssueSnapshotHash(input.fixtureIssueBody ?? '') === nextDigest;
+        && sameVerifiedAmendmentRepresentation(currentIssue.body, input.fixtureIssueBody ?? '');
     }
     const [pr, issue] = await Promise.all([
       resolveCurrentPrTarget(input.sourceRepoRoot, options.repoSlug, prNumber),
@@ -7179,7 +7200,7 @@ async function maybeAdmitPackReviewBodyAmendmentImpl(
     ]);
     return pr.headSha === livePr.headSha
       && extractClosingIssueNumber(pr.body) === issueNumber
-      && computeBoundIssueSnapshotHash(issue.body) === nextDigest;
+      && sameVerifiedAmendmentRepresentation(currentIssue.body, issue.body);
   };
   let operation: PackReviewAmendmentBinding = 'pr_head_lineage';
   try {
