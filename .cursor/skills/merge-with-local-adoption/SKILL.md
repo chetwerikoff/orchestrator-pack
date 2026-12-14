@@ -459,7 +459,7 @@ attempt. In Task mode, apply the standing order's current-head readiness conditi
 only its explicit Task-carried head update and waivers; unplanned drift or regressed gates
 return to the orchestrator for fresh admission. For the ordinary Task path, re-read the
 exact PR/head and compare it with `SAVED_HEAD` before any authorization status write
-or merge. A different pulls `base.sha` from selected-main tip alone is not drift. Normalize draft/behind state only as
+or merge. A different pulls `base.sha` from the selected-main tip alone is not drift. Normalize draft/behind state only as
 authorized by the current mode. If GitHub itself
 refuses the merge because of branch protection, permissions, or another service-side rule,
 report that exact external refusal; do not relabel it as a pack decision.
@@ -686,11 +686,9 @@ direct user instruction explicitly includes them.
 
 ## Step 9 — Complete merged-worktree cleanup
 
-`WT` is the exact selected merged-PR non-primary worktree, never the merging manager's
-own active worktree. The merge actor must not self-remove its manager worktree. The
-orchestrator removes that separate manager worktree **after the manager terminates**,
-through its existing lifecycle; its temporary survival is not an additional merge
-completion condition. No actor claims that teardown occurred without observing it.
+`WT` is the exact selected merged-PR non-primary worktree, never the active merge agent's
+own worktree. The orchestrator removes the latter **after the manager terminates** via
+the existing lifecycle; its survival is not a merge completion condition.
 
 ### 9-pre — Launch copies and listed trees
 
@@ -721,24 +719,17 @@ read-back or another selected-target residual: follow the final exact-ref read-b
 
 `cleanup_deferred`, `quiesced_cleanup_deferred`,
 `unsupported_runtime_preflight`, and `task_degraded` are diagnostics, not
-proof of either deletion or survival. A `task_degraded` classification solely from
-unrelated fleet/sibling activity cannot veto completion after all three target
-facts are independently read back. It does not waive an actual selected-target
-refusal, live process, unknown target, or branch-CAS mismatch. If the target remains,
-only direct-user mode may use Step 9b for repository-policy refusal. Task and delegated
-modes use only the existing ordinary safe path and preserve the target on a genuine
-lifecycle refusal with an exact next action. Task mode delivers `CLEANUP_BLOCKED` /
-`operationally_incomplete` with the orchestrator as owner; return to that orchestrator
-for fresh admission or an exact authorized cleanup decision.
+proof of either deletion or survival. Unrelated fleet/sibling `task_degraded` cannot veto the three independently verified
+target facts or waive actual target refusal, live process, unknown identity or branch-CAS
+mismatch. Only direct-user mode may use Step 9b. Task and delegated modes preserve genuine
+residuals, reporting `CLEANUP_BLOCKED` / `operationally_incomplete` and the orchestrator's
+next safe action for fresh admission or an exact authorized cleanup decision.
 
 ### 9b — Direct-user exact-target override
 
 Delegated-integration mode must not enter this subsection. Task mode must not enter
-Step 9b either; its unresolved selected-target refusal is delivered to the orchestrator
-through `CLEANUP_BLOCKED` / `operationally_incomplete` with the next safe action.
-Delegated mode's unresolved
-selected-target cleanup failures are reported as `operationally_incomplete` with
-the actual reason and owning actor's next safe action.
+Step 9b either; report actual residuals via `CLEANUP_BLOCKED` / `operationally_incomplete`
+with the owning actor's next safe action.
 
 Use this path only when the current top-level user directly ordered completion and `WT` is
 the one resolved absolute non-primary merged-PR worktree in the intended
@@ -784,9 +775,8 @@ Never override a real GitHub/OS permission failure or ambiguous destructive targ
 
 When the dry-run is eligible, run the same lifecycle command with `--apply`.
 Its internal quiescence, discard-manifest, removal, branch-CAS and dual read-back
-remain the preferred path. A later pack-owned refusal falls back to Step 9b only
-under direct-user authority. Task and delegated modes never use that override;
-report a surviving target with the owning orchestrator's next safe action.
+remain the preferred path. Only direct-user authority permits Step 9b after refusal; otherwise report the
+residual and the owning orchestrator's next safe action.
 
 ### Final selected-target worktree and branch read-back
 
@@ -857,15 +847,11 @@ Exactly three terminal facts determine the one report outcome:
    excluded and handed to the orchestrator for post-termination teardown.
 
 Only when **all three** are observed report `operationally_complete`.
-A later-advanced primary HEAD is valid; no extra fleet, second smoke/live check,
-canary, verifier, or cleanup-ordering requirement may change this outcome.
-If any fact is unobserved or false, report `operationally_incomplete` and the
-specific residual, who can act and the next authorized step: repair a real PR
-merge refusal before retry; safely adopt a merged commit in the primary without
-discarding operator changes; resolve a destructive-target ambiguity before
-cleanup; or reconcile a surviving target or moved branch OID before any further
-deletion. Never fabricate a missing merge SHA, ancestry, target absence, or
-branch result.
+Later-advanced primary HEAD is valid; no extra fleet, smoke/live check, canary,
+verifier or cleanup-ordering gate changes this outcome. For any false/unobserved fact,
+report `operationally_incomplete`, the residual, owner and next authorized step:
+repair merge refusal, adopt without discarding operator changes, or reconcile ambiguous
+targets/surviving trees/moved OIDs before deletion. Never fabricate evidence.
 
 **Final own-response line (already-invoked actors only):** Preserve the
 evidence-backed report above, then end the merging actor's standalone final

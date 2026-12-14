@@ -515,7 +515,7 @@ function readTargetIdentity(
     throw new TypeError(`target head ${head} is outside the authorized H0/H1 set`);
   }
   const branchResult = runner({
-    command: 'git', args: ['-C', target, 'symbolic-ref', '--short', 'HEAD'],
+    command: 'git', args: ['-C', target, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
   });
   if (detached) {
     if (branchResult.ok) throw new TypeError('target is branch-bound but detached mode was authorized');
