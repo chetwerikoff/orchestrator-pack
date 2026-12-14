@@ -34,5 +34,5 @@
     "scripts/worktree-teardown.test.ts",
     "scripts/worktree-teardown.ts"
   ],
-  "source_revision": "fd76820adf63577646cca078e264f92dc8e217ce"
+  "source_revision": "d4571c61e92d1464d9f231c8e4e201dc21daf53d"
 }
