@@ -703,7 +703,7 @@ describe('AO-free PR scope declaration contract', () => {
     ]);
     if (!output) throw new Error('guarded producer should return a declaration');
     expect(output.declared_paths).toEqual(['scripts/.env.*']);
-    expect(output.allowed_roots).toEqual(['scripts/']);
+    expect(output.allowed_roots).toEqual(['docs/declarations/', 'scripts/']);
     const selectedPath = 'docs/declarations/42.pr-scope.json';
     const artifact = JSON.parse(readFileSync(join(root, selectedPath), 'utf8')) as unknown;
     expect(validatePrScopeDeclaration(artifact, 42)).toMatchObject({ ok: true });
