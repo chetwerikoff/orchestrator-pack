@@ -10270,3 +10270,165 @@ describe('Class A AC4 same Task restart and rebind — exact-terminal predecesso
       } finally { rmSync(root, { recursive: true, force: true }); }
     });
 });
+
+
+describe('Class A AC4 same Task restart and rebind — launch and real publication seam', () => {
+  it.each([
+    ['exact', 'failed'], ['exact', 'ready'], ['exact', 'dispatched'], ['exact', 'blocked'],
+    ['provider', 'failed'], ['provider', 'ready'], ['provider', 'dispatched'], ['provider', 'blocked'],
+    ['exact', 'gone-ready'], ['provider', 'gone-ready'], ['exact', 'live-failed'], ['provider', 'live-failed'],
+    ['exact', 'native-refused'], ['provider', 'native-refused'], ['exact', 'admission-failed'],
+    ['exact', 'live-ready'], ['provider', 'live-ready'],
+  ] as const)('%s / %s', async (route, scenario) => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac4-'));
+    try {
+      const env = { ...profileEnv(), OPK_BASE_DIR: root };
+      const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
+      const file = resolveWorkerAssignmentStorePath(key.projectId, env);
+      const taskId = 'task-1', predecessor = 'dispatch-old', successor = 'dispatch-new', id = 'repo::native-worktree';
+      const path = join(root, 'actual-native-root', key.worktreeName);
+      const oldWorker: RuntimeWorker = { ...worker, workspacePath: path, identity: { runtime: 'orca', id: 'term-old', generation: 'old-gen' } };
+      const nextWorker: RuntimeWorker = { ...worker, workspacePath: path };
+      const provider = route === 'provider';
+      const initialStatus = ['gone-ready', 'live-ready'].includes(scenario) ? 'ready'
+        : ['live-failed', 'native-refused', 'admission-failed'].includes(scenario) ? 'failed' : scenario;
+      let taskStatus: string = initialStatus;
+      let oldDispatchStatus = ['gone-ready', 'live-ready'].includes(scenario) ? 'dispatched' : 'failed';
+      let oldLive = ['live-ready', 'live-failed'].includes(scenario);
+      let currentDispatch = predecessor;
+      const events: string[] = [];
+      const starts: string[][] = [];
+      const old = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+        issueNumber: 1479, taskId, kind: 'local', provider: 'orca', bindingKey: predecessor, role: key.role });
+      if (!old.ok) throw new Error(old.reason);
+      const claimHeld = () => {
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({ taskId, owner: { pid: process.pid } });
+        expect(currentWorkerAssignment(file, 1479)).toEqual(old.assignment);
+      };
+      const adapter: RuntimeAdapter = {
+        ...runtimeAdapter({ worker: nextWorker, liveness: scenario === 'admission-failed' ? 'busy' : 'idle' }),
+        resolveAssignmentWorker: ({ bindingKey }) => bindingKey === predecessor && !oldLive
+          ? { status: 'ok', value: { kind: 'gone' } }
+          : { status: 'ok', value: { kind: 'resolved', worker: bindingKey === predecessor ? oldWorker : nextWorker } },
+        spawnWorker: request => {
+          expect(provider).toBe(false); claimHeld();
+          expect(request.workspace).toBe(path);
+          expect(request.terminalGoneRecovery).toMatchObject({ assignment: old.assignment, worktreeId: id });
+          events.push('spawn'); return { status: 'ok', value: nextWorker };
+        },
+      };
+      Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: ({ bindingKey }: { bindingKey: string }) =>
+        bindingKey === predecessor && !oldLive ? { status: 'ok', value: { kind: 'gone', evidence: 'producer_exact_absence' } }
+          : { status: 'ok', value: { kind: 'active', worker: bindingKey === predecessor ? oldWorker : nextWorker } } });
+      const dispatch = (d: string) => ({ id: d, task_id: taskId, run_id: 'run-1', status: d === predecessor ? oldDispatchStatus : 'dispatched' });
+      const show = (d: string) => {
+        const unit = d === predecessor ? oldWorker : nextWorker;
+        const live = d !== predecessor || oldLive;
+        return { dispatch: dispatch(d),
+          worker: { worktree_id: id, agent_terminal_handle: unit.identity.id,
+            startOptions: { terminal: provider ? null : unit.identity.id, agent: provider ? 'cursor' : null } },
+          terminalResource: { ownershipState: provider ? 'owned' : 'external', retainedReason: provider ? null : 'external_terminal',
+            originDispatchId: d, ownerDispatchId: d, worktreeId: id, terminalHandle: unit.identity.id },
+          observation: { exactWorker: live, status: live ? 'live' : 'missing' },
+          terminal: live ? { handle: unit.identity.id, incarnationId: unit.identity.generation, worktreeId: id, worktreePath: path } : null };
+      };
+      const execute = async (argv: readonly string[]) => {
+        const ok = (result: Record<string, unknown>) => ({ ok: true, stdout: okEnvelope(result) });
+        const op = argv.slice(0, 3).join(' ');
+        if (op === 'orca orchestration task-list') return ok({ runId: 'run-1', tasks: [{ id: taskId, title: key.taskTitle, status: taskStatus }] });
+        if (op === 'orca orchestration dispatch-show') return ok({ dispatch: dispatch(currentDispatch) });
+        if (op === 'orca orchestration worker-show') return ok(show(argv[argv.indexOf('--dispatch') + 1]!));
+        if (op === 'orca orchestration worker-list') return ok({
+          workers: [predecessor, ...(currentDispatch === successor ? [successor] : [])].map(d => ({ taskId, dispatchId: d,
+            dispatchStatus: dispatch(d).status, agentTerminalHandle: d === predecessor ? oldWorker.identity.id : nextWorker.identity.id })),
+          page: { hasMore: false },
+        });
+        if (op === 'orca orchestration worker-stop' || op === 'orca orchestration worker-abandon') {
+          const stop = argv[2] === 'worker-stop'; claimHeld();
+          expect(argv).toEqual(['orca', 'orchestration', argv[2], '--dispatch', predecessor, '--json']);
+          expect(oldLive).toBe(stop); events.push(stop ? 'stop' : 'abandon'); oldLive = false;
+          oldDispatchStatus = stop ? 'failed' : 'abandoned'; return ok({ dispatchId: predecessor });
+        }
+        if (op === 'orca orchestration task-update') {
+          claimHeld(); expect(events).toContain('quiescence');
+          expect(argv).toEqual(['orca', 'orchestration', 'task-update', '--id', taskId, '--status', 'failed', '--result', 'cancelled', '--json']);
+          events.push('cancel'); taskStatus = 'failed'; return ok({});
+        }
+        if (op === 'orca worktree show') { expect(argv).toContain('id:' + id); return ok({ worktree: { id, path } }); }
+        if (op === 'orca terminal show') return ok({ terminal: { handle: nextWorker.identity.id,
+          incarnationId: nextWorker.identity.generation, worktreeId: id, worktreePath: path } });
+        if (argv[0] === 'git' && argv[1] === 'rev-parse') return { ok: true, stdout: argv.includes('--show-toplevel') ? path + '\n' : 'a'.repeat(40) + '\n' };
+        if (argv[0] === 'git' && argv[1] === 'remote') return { ok: true, stdout: 'https://github.com/' + key.repository + '.git\n' };
+        if (argv[0] === 'git' && argv[1] === 'worktree') return { ok: true, stdout: 'worktree ' + path + '\nHEAD ' + 'a'.repeat(40) + '\nbranch refs/heads/owned-1479\n\n' };
+        if (argv[0] === 'git' && argv[1] === 'status') return { ok: true, stdout: ' M retained-dirty-work.txt\n' };
+        if (argv[0] === 'git' && argv[1] === 'symbolic-ref') return { ok: true, stdout: 'owned-1479\n' };
+        throw new Error('Unexpected native command: ' + argv.join(' '));
+      };
+      const quiet = async (selected: string): Promise<EdgeResult<true>> => {
+        claimHeld(); expect(selected).toBe(path); expect(oldLive).toBe(false);
+        events.push('quiescence'); return { status: 'ok', value: true };
+      };
+      const result = await runSupervisedTaskLaunchAssistant({ ...launchInput('manager'), taskId, env, worktreeSelector: 'id:' + id }, {
+        ...deps({ adapter, onManagerCreate: () => { throw new Error('replacement Task'); } }),
+        assignmentStoreFile: file,
+        readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
+        observeKeyedTasks: (run, title) => observeKeyedLaunchTasksWithOrca(run, title, execute),
+        observeDispatch: async () => ({ status: 'ok', value: { kind: 'present', dispatchId: currentDispatch, status: dispatch(currentDispatch).status } }),
+        prepareOwnedExactRetry: (assignment, intent, run, selector, current) =>
+          prepareOwnedExactRetryWithOrca(assignment, intent, run, selector, current, quiet, execute),
+        proveTerminalGone: assignment => readTerminalGoneDispatch(assignment, argv => execute(['orca', ...argv])),
+        resolveRestoreWorktree: async selector => {
+          expect(selector).toBe('id:' + id); return { status: 'ok', value: { id, path } };
+        },
+        observeRestoreQuiescence: quiet,
+        prepareWorktree: request => { expect(provider).toBe(false); return prepareWorktreeWithOrca(request, execute); },
+        observeRecoveredLaunch: (intent, d, run, selector) => observeRecoveredLaunchWithOrca(intent, d, run, selector, adapter, execute),
+        runSupervisedStart: request => runSupervisedWorkerStart({ ...request, adapter,
+          inspect: argv => execute(['orca', ...argv]), execute: async argv => {
+            claimHeld(); expect(taskStatus).toBe('failed'); starts.push([...argv]); events.push('start');
+            expect(argv).toEqual(['--task', taskId, '--retry-of', predecessor,
+              ...(provider ? [] : ['--terminal', nextWorker.identity.id]), '--full', '--json']);
+            if (scenario === 'native-refused') return { ok: false,
+              stdout: JSON.stringify({ ok: false, error: { code: 'task_not_startable', message: 'Native retry refused exactly' } }) };
+            currentDispatch = successor; taskStatus = 'dispatched';
+            return { ok: true, stdout: okEnvelope({ taskId, dispatchId: successor, state: 'ready',
+              worktree: { id, path }, terminal: { handle: nextWorker.identity.id },
+              effects: [
+                { kind: 'worktree', action: 'reused', id },
+                { kind: 'terminal', role: 'agent', action: provider ? 'created' : 'reused', id: nextWorker.identity.id },
+                { kind: 'dispatch_input', role: 'agent', state: 'accepted', id: nextWorker.identity.id },
+              ] }) };
+          },
+        }),
+      });
+      const ordinaryLive = scenario === 'live-ready';
+      const refusal = scenario === 'native-refused' || scenario === 'admission-failed';
+      expect(starts, JSON.stringify(result)).toHaveLength(!ordinaryLive && scenario !== 'admission-failed' ? 1 : 0);
+      expect(events.filter(e => e === 'spawn')).toHaveLength(!provider && !ordinaryLive ? 1 : 0);
+      expect(events.filter(e => e === 'stop')).toHaveLength(scenario === 'live-failed' ? 1 : 0);
+      expect(events.filter(e => e === 'abandon')).toHaveLength(scenario === 'gone-ready' ? 1 : 0);
+      expect(events.filter(e => e === 'cancel')).toHaveLength(!ordinaryLive && initialStatus !== 'failed' ? 1 : 0);
+      if (scenario === 'live-failed') expect(events.indexOf('stop')).toBeLessThan(events.indexOf('quiescence'));
+      if (events.includes('cancel')) {
+        expect(events.indexOf('quiescence')).toBeLessThan(events.indexOf('cancel'));
+        if (events.includes('start')) expect(events.indexOf('cancel')).toBeLessThan(events.indexOf('start'));
+      }
+      if (refusal) {
+        expect(result).toMatchObject({ outcome: 'continue' });
+        if (scenario === 'native-refused') expect(result).toMatchObject({ evidence: {
+          errorCode: 'task_not_startable', errorMessage: 'Native retry refused exactly',
+        } });
+        expect(currentWorkerAssignment(file, 1479)).toEqual(old.assignment);
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({ taskId, worktreePath: path });
+      } else {
+        expect(result, JSON.stringify(result)).toMatchObject({ outcome: 'ready', resources: {
+          taskId, dispatchId: ordinaryLive ? predecessor : successor, worktreeId: id, worktreePath: path,
+          terminal: ordinaryLive ? oldWorker.identity : nextWorker.identity,
+        } });
+        expect(currentWorkerAssignment(file, 1479)).toMatchObject({ taskId,
+          bindingKey: ordinaryLive ? predecessor : successor, generation: ordinaryLive ? 1 : 2 });
+        expect(readWorkerAssignmentStore(file)?.launchIntents).toBeUndefined();
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
