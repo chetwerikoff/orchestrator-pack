@@ -1,0 +1,39 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2973,
+  "declared_paths": [
+    ".cursor/skills/execute-issue-with-gpt/SKILL.md",
+    "docs/chat-executor-rules.md",
+    "docs/declarations/2973.pr-scope.json",
+    "docs/orchestration-runbook.md",
+    "scripts/lib/pack-review-run-store.ts",
+    "scripts/lib/review-start-claim-cli.ts",
+    "scripts/pack-review-runner.test.ts",
+    "scripts/pack-review-runner.ts",
+    "scripts/pack-review-state.test.ts",
+    "scripts/pack-review-state.ts",
+    "scripts/review-start-claim.test.ts"
+  ],
+  "denylist": [
+    ".env*",
+    "credentials/",
+    "packages/core/",
+    "scripts/fleet/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    ".cursor/skills/execute-issue-with-gpt/SKILL.md",
+    "docs/chat-executor-rules.md",
+    "docs/declarations/",
+    "docs/orchestration-runbook.md",
+    "scripts/lib/pack-review-run-store.ts",
+    "scripts/lib/review-start-claim-cli.ts",
+    "scripts/pack-review-runner.test.ts",
+    "scripts/pack-review-runner.ts",
+    "scripts/pack-review-state.test.ts",
+    "scripts/pack-review-state.ts",
+    "scripts/review-start-claim.test.ts"
+  ],
+  "source_revision": "bad565012f9b361a4279c2218f34453bf4839c76"
+}
