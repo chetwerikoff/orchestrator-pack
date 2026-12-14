@@ -146,10 +146,20 @@ It is a continuation-safe launch assistant, not a lifecycle authority. It owns
 only the shared mechanical sequence: Node/repository preflight; the production
 profile/route admission edge; manager Run/Task admission; supported worktree
 setup/reuse proof; at most one fresh RuntimeAdapter-created internal terminal;
-two fresh-start Dispatch absence witnesses; launch timing/diagnostics; and the
-call to the existing supervised-start boundary. It creates no durable retry
-state, queue, lease, WorkerReport/WorkerStatus, scheduler, or second assignment
-store.
+fresh-start Dispatch admission; launch timing/diagnostics; and the call to the
+existing supervised-start boundary. For numbered non-merge launches the one
+persisted claim is an owner-bearing launch intent in the existing assignment
+store, keyed by selected project, Issue and assignment role, exclusive across
+roles of the same Issue. It records the derived name and actual observed path,
+Task and available mutation request ID. Store transitions use the existing
+crash-recoverable lock; ten attempts with 200ms linear backoff allow up to nine
+seconds of waiting for an incumbent claim. Only a proven-dead owner permits
+takeover; successful assignment publication consumes the intent atomically.
+The optional top-level field is not an assignment row. Older binaries can read
+the assignments but can drop the intent when rewriting the store; lost intent
+is not evidence of native absence, and continuation still requires exact native
+correlation. There is no second store, lock service, queue, WorkerReport/WorkerStatus
+or scheduler.
 
 The supported `--worktree` CLI selects and validates the existing
 `exact_terminal_worktree` executor route before effects, rather than silently
@@ -174,23 +184,28 @@ argv nor generic terminal liveness suffices. New and `--existing-terminal` manag
 routes apply the same check. The returned admitted route is attempt state: later
 recovery reuses it and never re-reads mutable live profile values.
 
-Invoke through the canonical wrapper under the Node major declared in `scripts/toolchain/node-version.json`. Exactly one of `--worktree` (a
-supported proven-reuse target) or `--worktree-name` (a fresh setup path) is
-required by the assistant.
+Invoke through the canonical wrapper under the Node major declared in `scripts/toolchain/node-version.json`. For numbered non-merge launches, the exact
+Task title key is `opk:<project>#<issue>:<role>` (manager = orchestrator, T1–T3
+= worker). The derived unsuffixed worktree name is
+`opk-<project>-<issue>-<role>`; omit `--worktree-name` or supply that exact
+name. Other names refuse before allocation. An explicit `--worktree` remains
+a separate, proven-reuse target and must pass existing validation. Unnumbered
+and merge routes keep their existing selector contract.
 
-T1 — canonical worker launch:
+T1–T3 — canonical numbered worker launch:
 
 ```bash
 node --experimental-strip-types scripts/lib/Invoke-TypeScriptCli.ts \
   --script scripts/pr2-foundation/supervised-task-launch-assistant.ts -- \
   --repository <owner/repo> --work-class <t1|t2|t3> --issue-number <N> \
-  --task <task-id> --worktree-name <worktree-name> --base-branch <base-ref>
+  --task <task-id> --base-branch <base-ref>
 ```
 
 Manager with an existing Task uses `--work-class manager --run <run-id> --task
-<task-id> --worktree <worktree-selector>`. Manager creation uses `--work-class
-manager --run <run-id> --manager-brief <caller-serialized-brief> --worktree-name
-<name> --base-branch origin/main`.
+<task-id> --worktree <worktree-selector>`. Numbered manager creation uses
+`--work-class manager --run <run-id> --issue-number <N> --manager-brief
+<caller-serialized-brief> --base-branch origin/main` (derived name omitted).
+Unnumbered manager creation still supplies `--worktree-name <name>`.
 
 For Issue #2754, an explicit **one-at-a-time, operator-serialized**
 `--worktree` restore/switch may reuse the *same* Task or a new Task only
