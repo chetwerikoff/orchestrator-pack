@@ -10153,6 +10153,18 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
       }));
       expect(result).toMatchObject({ status: 'continue', cause: 'launch_task_census_unavailable' });
     });
+
+  it.each(['task_title-match', 'display_name-only-match'] as const)(
+    'reads the keyed Task title from task_title on full rows: %s', async (kind) => {
+      const key = 'opk:p#1:worker';
+      const row = { id: 'task-1', run_id: 'run-1', status: 'ready',
+        task_title: kind === 'task_title-match' ? key : 'opk:p#2:other', display_name: key };
+      const result = await observeKeyedLaunchTasksWithOrca('run-1', key, async () => ({
+        ok: true, stdout: okEnvelope({ runId: 'run-1', tasks: [row] }),
+      }));
+      expect(result).toEqual({ status: 'ok',
+        value: kind === 'task_title-match' ? [{ taskId: 'task-1', status: 'ready' }] : [] });
+    });
 });
 
 describe('Class A AC1 partial launch reuses identity — committed start before publication', () => {

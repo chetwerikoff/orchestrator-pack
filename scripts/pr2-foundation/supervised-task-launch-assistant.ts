@@ -3113,6 +3113,13 @@ export interface ManagerTaskCreateOptions {
 
 export interface KeyedLaunchTask { readonly taskId: string; readonly status: string }
 
+// Orca full task-list rows carry the Task title as task_title (title is the
+// display name there); older shapes expose it as title.
+function launchTaskKey(row: Record<string, unknown>): string | null {
+  const key = row.task_title ?? row.title;
+  return typeof key === 'string' ? key : null;
+}
+
 export async function observeKeyedLaunchTasksWithOrca(
   runId: string, taskTitle: string, execute: ChildExecutor,
 ): Promise<EdgeResult<readonly KeyedLaunchTask[]>> {
@@ -3123,12 +3130,12 @@ export async function observeKeyedLaunchTasksWithOrca(
   if (!result || (exposedRun && exposedRun !== runId) || result.truncated === true
     || (result.page !== undefined && (!record(result.page) || result.page.hasMore !== false))
     || !Array.isArray(rows) || (result.totalCount !== undefined && result.totalCount !== rows.length)
-    || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || typeof row.title !== 'string')
+    || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || launchTaskKey(row) === null)
     || new Set(rows.map((row) => text(row.id))).size !== rows.length) {
     return { status: 'continue', cause: 'launch_task_census_unavailable', actor: 'provider',
       nextAction: { kind: 'reconcile_manager_task', note: 'Obtain a complete native Task list for the exact selected Run before allocating any Task.' } };
   }
-  return { status: 'ok', value: rows.filter((row) => row.title === taskTitle
+  return { status: 'ok', value: rows.filter((row) => launchTaskKey(row) === taskTitle
     && !['done', 'completed', 'succeeded', 'cancelled', 'abandoned'].includes(text(row.status).toLowerCase()))
     .map((row) => ({ taskId: text(row.id), status: text(row.status) })) };
 }
