@@ -8,6 +8,7 @@
     "scripts/lib/worker-assignment-store.ts",
     "scripts/pr2-foundation/supervised-task-launch-assistant.test.ts",
     "scripts/pr2-foundation/supervised-task-launch-assistant.ts",
+    "scripts/pr2-foundation/supervised-worker-start.test.ts",
     "scripts/pr2-foundation/supervised-worker-start.ts"
   ],
   "denylist": [
@@ -33,5 +34,5 @@
     "scripts/pr2-foundation/supervised-worker-start.test.ts",
     "scripts/pr2-foundation/supervised-worker-start.ts"
   ],
-  "source_revision": "67b5e449f674ede968fc10d8bef5985906d92ecf"
+  "source_revision": "e729f7ced2ac33eda94e57340dbd8a18630b884d"
 }
