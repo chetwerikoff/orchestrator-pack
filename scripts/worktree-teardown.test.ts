@@ -113,6 +113,8 @@ interface State {
   validHelp: boolean;
   targetDriftsAfterQuiescence: boolean;
   manifestChanges: boolean;
+  dirty: boolean;
+  moveBranchOnRemoval?: string;
   identityReads: number;
   statusReads: number;
   terminals: Array<{ handle: string; worktreePath: string; tabId?: string }>;
@@ -132,6 +134,7 @@ function defaultState(paths: Fixture): State {
     validHelp: true,
     targetDriftsAfterQuiescence: false,
     manifestChanges: false,
+    dirty: false,
     identityReads: 0,
     statusReads: 0,
     terminals: [
@@ -225,9 +228,9 @@ function runner(paths: Fixture, state: State) {
       if (args.includes('-z')) {
         state.statusReads += 1;
         const suffix = state.manifestChanges && state.statusReads >= 2 ? '?? late.txt\0' : '';
-        return result({ stdout: ` M tracked.txt\0?? untracked.txt\0${suffix}` });
+        return result({ stdout: (state.dirty ? ' M tracked.txt\0?? untracked.txt\0' : '') + suffix });
       }
-      return result({ stdout: ' M tracked.txt\n?? untracked.txt\n' });
+      return result({ stdout: state.dirty ? ' M tracked.txt\n?? untracked.txt\n' : '' });
     }
     if (invocation.command === 'git' && args.includes('ls-files')) {
       return result({ stdout: 'private-cache/token.txt\0node_modules/pkg/index.js\0' });
@@ -235,6 +238,8 @@ function runner(paths: Fixture, state: State) {
     if (invocation.command === 'git' && args.includes('worktree') && args.includes('remove')) {
       expect(args).toContain('--force');
       state.gitPresent = false;
+      rmSync(paths.target, { recursive: true, force: true });
+      if (state.moveBranchOnRemoval) state.branchOid = state.moveBranchOnRemoval;
       return result();
     }
     if (invocation.command === 'git' && args.includes('rev-parse') && args.includes('--verify')) {
@@ -263,6 +268,7 @@ function runner(paths: Fixture, state: State) {
       return result({ stdout: JSON.stringify({ ok: true, result: { terminals: state.terminals } }) });
     }
     if (args[0] === 'terminal' && args[1] === 'stop') {
+      state.active = false;
       return result({ stdout: JSON.stringify({ ok: true, result: { stopped: 1 } }) });
     }
     if (args[0] === 'terminal' && args[1] === 'close') {
@@ -281,6 +287,8 @@ function runner(paths: Fixture, state: State) {
       state.gitPresent = false;
       state.orcaPresent = false;
       state.active = false;
+      rmSync(paths.target, { recursive: true, force: true });
+      if (state.moveBranchOnRemoval) state.branchOid = state.moveBranchOnRemoval;
       return result({ stdout: JSON.stringify({ ok: true, result: { removed: true } }) });
     }
 
@@ -434,7 +442,7 @@ describe('post-merge destructive teardown', () => {
     },
   );
 
-  it('accepts H0 target, H1 merged PR, active agents, dirty files, and a moving main', async () => {
+  it('accepts H0 target, H1 merged PR, active agents, clean files, and a moving main', async () => {
     const paths = fixture();
     const state = defaultState(paths);
     const report = await runPostMergeTeardown(paths.args, dependencies(paths, state));
@@ -445,7 +453,7 @@ describe('post-merge destructive teardown', () => {
         exactIdentity: true,
         mergedPr: true,
         runtimeCapability: 'supported',
-        dirty: true,
+        dirty: false,
         activeOrInterrupted: true,
       },
     });
@@ -455,13 +463,11 @@ describe('post-merge destructive teardown', () => {
     ))).toBe(true);
     expect(report.manifest?.entries).toEqual([
       { category: 'ignored', path: 'private-cache/token.txt' },
-      { category: 'tracked', path: 'tracked.txt' },
-      { category: 'untracked', path: 'untracked.txt' },
     ]);
     expect(state.invocations.some((item) => item.args.includes('HEAD') && item.args.includes('origin/main'))).toBe(false);
   });
 
-  it('quiesces an active dirty exact-dual target, force-removes it, and preserves the unrelated mixed-tab pane', async () => {
+  it('quiesces an active clean exact-dual target, force-removes it, and preserves the unrelated mixed-tab pane', async () => {
     const paths = fixture();
     const state = defaultState(paths);
     const report = await runPostMergeTeardown(
@@ -527,20 +533,38 @@ describe('post-merge destructive teardown', () => {
     expect(state.invocations.some((item) => item.args.includes('--force'))).toBe(false);
   });
 
-  it('preserves a moved branch without downgrading successful worktree cleanup', async () => {
+  it('preserves an outside-set clean unpushed branch without CAS', async () => {
     const paths = fixture();
     const state = defaultState(paths);
     state.branchOid = H2;
-    const report = await runPostMergeTeardown(
-      { ...paths.args, apply: true },
-      dependencies(paths, state),
-    );
-
-    expect(report).toMatchObject({
-      outcome: 'cleanup_complete',
-      branchDeletion: { decision: 'refused', observedOid: H2 },
-    });
+    state.targetHead = H2;
+    const report = await runPostMergeTeardown({ ...paths.args, apply: true }, dependencies(paths, state));
+    expect(report.outcome).not.toBe('cleanup_complete');
     expect(state.branchOid).toBe(H2);
+    expect(state.gitPresent).toBe(true);
+    expect(state.invocations.some(item => item.args.includes('update-ref'))).toBe(false);
+  });
+
+  it.each([H1, H2])('preserves a branch moved after capture to %s', async (moved) => {
+    const paths = fixture();
+    const state = defaultState(paths);
+    state.moveBranchOnRemoval = moved;
+    const report = await runPostMergeTeardown({ ...paths.args, apply: true }, dependencies(paths, state));
+    expect(report.outcome).not.toBe('cleanup_complete');
+    expect(state.branchOid).toBe(moved);
+    expect(state.invocations.some(item => item.args.includes('update-ref'))).toBe(false);
+  });
+
+  it('preserves dirty tracked work and launch copy before quiescence or mutation', async () => {
+    const paths = fixture();
+    const state = defaultState(paths);
+    state.dirty = true;
+    writeFileSync(join(paths.target, '.env'), 'LOCAL=1');
+    const report = await runPostMergeTeardown({ ...paths.args, apply: true }, dependencies(paths, state));
+    expect(report.outcome).toBe('cleanup_deferred');
+    expect(existsSync(join(paths.target, '.env'))).toBe(true);
+    expect(state.gitPresent).toBe(true);
+    expect(state.invocations.some(item => item.args.includes('update-ref'))).toBe(false);
   });
 
   it('reports a residual observable process and never removes the target', async () => {
@@ -598,40 +622,30 @@ describe('post-merge destructive teardown', () => {
     expect(state.gitPresent).toBe(true);
   });
 
-  it('removes an identical launch copy with the tree and refuses removal when a copy differs', async () => {
-    const identical = fixture();
-    writeFileSync(join(identical.repo, '.env'), 'K=1\n');
-    writeFileSync(join(identical.target, '.env'), 'K=1\n');
-    const identicalState = defaultState(identical);
-    const withIgnoredGit = (state: State, paths: Fixture) => {
+  it.each(['.env', '.claude/skills/discuss-with-gpt/local.config.json'])('removes ignored copy %s for missing or differing primary content', async (copy) => {
+    for (const primaryPresent of [true, false]) {
+      const paths = fixture();
+      const state = defaultState(paths);
+      mkdirSync(dirname(join(paths.target, copy)), { recursive: true });
+      writeFileSync(join(paths.target, copy), 'LOCAL=1');
+      if (primaryPresent) {
+        mkdirSync(dirname(join(paths.repo, copy)), { recursive: true });
+        writeFileSync(join(paths.repo, copy), 'PRIMARY=1');
+      }
       const inner = dependencies(paths, state);
-      return {
+      const report = await runPostMergeTeardown({ ...paths.args, apply: true }, {
         ...inner,
-        runner: (invocation: CommandInvocation) => {
+        runner: (invocation) => {
           if (invocation.args.includes('check-ignore')) return result();
-          if (invocation.args.includes('ls-files') && invocation.args.includes('--cached') && invocation.args.includes('-z')) {
-            return result({ stdout: '' });
-          }
+          if (invocation.args.includes('ls-files') && invocation.args.includes('--cached')) return result({ stdout: '' });
           return inner.runner(invocation);
         },
-      };
-    };
-    const done = await runPostMergeTeardown({ ...identical.args, apply: true }, withIgnoredGit(identicalState, identical));
-    expect(done.outcome).toBe('cleanup_complete');
-    expect(existsSync(join(identical.target, '.env'))).toBe(false);
-
-    const differing = fixture();
-    writeFileSync(join(differing.repo, '.env'), 'K=1\n');
-    writeFileSync(join(differing.target, '.env'), 'K=local\n');
-    const differingState = defaultState(differing);
-    const refused = await runPostMergeTeardown({ ...differing.args, apply: true }, withIgnoredGit(differingState, differing));
-    expect(refused).toMatchObject({
-      outcome: 'quiesced_cleanup_deferred',
-      launchCopies: { preserved: [{ path: '.env', reason: 'differs_from_primary' }] },
-    });
-    expect(existsSync(join(differing.target, '.env'))).toBe(true);
-    expect(differingState.gitPresent).toBe(true);
-    expect(differingState.invocations.some((item) => item.args.includes('--force'))).toBe(false);
+      });
+      expect(report.outcome).toBe('cleanup_complete');
+      expect(existsSync(paths.target)).toBe(false);
+      expect(existsSync(join(paths.repo, copy))).toBe(primaryPresent);
+      expect(state.branchOid).toBeNull();
+    }
   });
 
   it('uses Git force removal for exact-git-only while retaining dual read-back', async () => {

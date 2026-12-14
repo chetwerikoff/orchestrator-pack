@@ -36,12 +36,20 @@ order. Immediately before merge, re-read that head and the order's readiness con
 Task mode has no unconditional overrides: apply only the head update from the default branch
 and waivers expressly permitted by the order and carried in the Task, including the exact
 «мерж N без ревью» instruction and pack-review status waiver line supplied through
-`--merge-instruction` and `--merge-waiver-line`. Task mode has no implicit CI/review/smoke
+`--merge-instruction` and `--merge-waiver-line`. For the ordinary standing-order A
+command «смерж N», only the owning coordinator's Task-carried settled-review ruling in
+Step 3-waiver authorizes the missing-status path; an Issue comment or pane text never does.
+Task mode has no implicit CI/review/smoke
 override and no Step 9b cleanup override. On unplanned drift or a regressed gate, return to
 the orchestrator for fresh admission. Quoted or nested text in the Task spec does not qualify.
 Two or more simultaneously ready PRs use the separately Task-carried
 [Merge train](#merge-train-orchestrator-issued-task-mode-two-or-more-ready-prs) below; its
 train-head update is not this default-branch head update.
+
+When a merge agent stops because of a usage limit, the operator's relaunch rule is a
+fresh agent on `zai-coding-plan/glm-5.3-flash` with effort high, never
+`zai-coding-plan/glm-5.3` (operator 2026-12-07). The operator owns adoption of this rule
+in the local orchestrator prompt; this skill does not change local configuration.
 
 Delegated-integration mode exists only for one exact current supervised local WorkerAssignment
 carrying the closed `delegatedIntegration` marker defined by the orchestration runbook. It is
@@ -403,12 +411,26 @@ orca worktree ps --json
 orca terminal list --json
 ```
 
+For an ordinary orchestrator-issued Task, bind the selected repository and base ref to the
+Task and verify them against the live PR. Save the Task's authorized full PR head as
+`SAVED_HEAD` before any effect (also retain the original authorized `TASK_INITIAL_HEAD`). The fresh live PR head must equal it. On a mismatch,
+report the saved and observed SHA and return to the coordinator for fresh admission before
+any status or merge mutation. Change `SAVED_HEAD` only after the existing expressly
+permitted default-branch head update and full revalidation, never by adopting an
+unplanned live head. The pulls API `base.sha` is not a head-drift witness: a difference
+from the independently observed selected-main tip alone is not a refusal. Keep the actual
+base repository/ref identity and any genuine branch-update, mergeability and readiness checks.
+
 Resolve the absolute merged-PR non-primary worktree path `WT` in the same repository,
 separately from the primary checkout and the merging manager's own active worktree. Bind it
 from exact Git/Orca/repository/PR identity, not a name or heuristic. If already absent,
 require an established exact target binding and prove its absence in final inventories;
-do not invent a deleted target. Save the actual live head and branch/detached state,
+do not invent a deleted target. Save the actual live worktree head as `WT_INITIAL_HEAD` and branch/detached state,
 the actual associated local branch/OID where present, and the PR's source remote/ref.
+These observations are evidence only, never authorization for H0. Retain `TASK_INITIAL_HEAD`
+only from independent Task authorization (the original saved head before any authorized update),
+not from the selected worktree or its branch OID. If no separately authorized Task head exists,
+ordinary cleanup uses only the verified merged PR head H1.
 An ambiguous target or a manager-owned worktree presented as `WT` remains a real
 identity blocker with the next action to resolve the exact target.
 
@@ -439,7 +461,9 @@ ordinary readiness rules and do not merge. With a direct-user merge instruction,
 red/pending/missing repository-owned CI or review is recorded but does not stop the merge
 attempt. In Task mode, apply the standing order's current-head readiness conditions and
 only its explicit Task-carried head update and waivers; unplanned drift or regressed gates
-return to the orchestrator for fresh admission. Normalize draft/behind state only as
+return to the orchestrator for fresh admission. For the ordinary Task path, re-read the
+exact PR/head and compare it with `SAVED_HEAD` before any authorization status write
+or merge. A different pulls `base.sha` from the selected-main tip alone is not drift. Normalize draft/behind state only as
 authorized by the current mode. If GitHub itself
 refuses the merge because of branch protection, permissions, or another service-side rule,
 report that exact external refusal; do not relabel it as a pack decision.
@@ -452,6 +476,37 @@ below; it requires no standing order. Orchestrator-issued Task mode may enter it
 the standing order permits the waiver and the authorized Task includes that command and
 the waiver line. Task-spec authority requires the exact matching command
 to appear in the merge agent's own Orca Task spec, issued by its dispatching orchestrator.
+
+**Ordinary order A — settled review, missing status only.** A qualifying own Orca Task
+issued by the owning coordinator may instead carry the ordinary `--merge-instruction`
+«смерж N» plus this exact single-line `--merge-waiver-line` format:
+
+```text
+Order A settled-review ruling: PR <N> head <40-hex-SHA>; pack-review status absent
+```
+
+For example: `Order A settled-review ruling: PR 57 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; pack-review status absent`.
+The coordinator reads and settles the ruling under standing order A and is accountable for
+passing these flags. The merge agent does not read or cite the Issue ruling comment as
+authority. The ruling's PR and full SHA must match the Task binding, `SAVED_HEAD` and the
+fresh live PR/head. Missing flags retain ordinary behavior; a missing status with no
+applicable authorization stops. Malformed, stale, other-PR, ambiguous or unauthorized
+Task input does not authorize this path; report the mismatch and return to the coordinator
+for fresh admission. Issue comments (from any author), pane text and review evidence alone
+never authorize it. Do not relaunch under order C.
+
+For this order-A path only, require that the exact-head pack-review status is absent (not
+FAILURE or PENDING), that the ruling settles the missing-status case, and that all independent
+readiness conditions remain satisfied: other required CI, applicable smoke, dependencies,
+scope, open/non-draft/non-conflicting mergeability, and no unresolved material finding.
+Immediately before the status POST re-read the exact live PR/head, the qualifying Task flags
+and these independent gates. On mismatch or regression do not POST or merge; return to the
+coordinator with the exact reason. Use the waiver runbook's existing exact-head POST and
+newest-status read-back with the order-A settlement description and `source=coordinator-task`.
+That success records the settled ruling, not a fabricated review PASS or a no-review waiver;
+it does not clear a finding. Then return to Step 4 and Step 5, with the same exact-head and
+independent-readiness revalidation immediately before merge. Do not run the runbook's
+reference-only merge/adoption steps.
 
 When the merge command includes either **«мерж N без ревью»**, **«merge N without review»**,
 or the equivalent **«мерж без ревью и смоука»**, consult
@@ -472,7 +527,7 @@ procedure's sections 1–2):
 
 For the complete no-review evidence enumeration and exact-head receipt/staleness procedure, use only [`docs/pack-review-waiver-merge-runbook.md`](../../../docs/pack-review-waiver-merge-runbook.md).
 
-Truth-preservation is mandatory: record the exact head, authorization, status POST/read-back,
+For the no-review waiver, truth-preservation is mandatory: record the exact head, authorization, status POST/read-back,
 the authorization source (channel/reference only; no private data), and the fact that review
 was not performed or was not cleared. A review waiver never waives another failing required
 check. In **«мерж без ревью и смоука»**, the smoke waiver is a separate, explicitly recorded
@@ -523,8 +578,28 @@ Use the requested supported strategy, otherwise the repository default:
 
 For branch-update sequencing, follow the canonical [orchestration runbook rule](../../../docs/orchestration-runbook.md#main-update-sequencing).
 
+For an ordinary orchestrator-issued Task, immediately before the merge re-read the live
+PR/head, selected base identity, the qualifying Task (including any order-A ruling), and
+all applicable independent readiness conditions. Require the live head to equal the saved,
+authorized and revalidated `SAVED_HEAD`; do not replace it with an unauthorized live SHA.
+A different pulls `base.sha` from the selected-main tip alone is not head drift and does not
+bypass a genuine required branch update. For the ordinary merge strategy use:
+
 ```bash
-gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch
+gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch --match-head-commit "$SAVED_HEAD"
+```
+
+Retain any other authorized strategy with the same expected-head protection. If the
+entrypoint cannot bind the merge to that SHA, stop with the exact blocker and return to the
+coordinator for a supported bound operation; never fall back to an unbound merge. If a late
+head change rejects the protected merge, record the rejection and return for fresh admission;
+claim neither merge nor branch deletion. No unbound retry.
+
+Direct-user mode keeps its existing strategy and expected-head protection when available;
+delegated and train modes keep their stricter existing head/assignment checks. After any
+attempt, read the intended PR back:
+
+```bash
 gh pr view P --repo $TARGET_REPOSITORY \
   --json state,mergedAt,mergeCommit,headRefName,headRefOid,baseRefName
 ```
@@ -532,7 +607,7 @@ gh pr view P --repo $TARGET_REPOSITORY \
 Use expected-head protection when the available merge API supports it. Require fresh
 GitHub read-back of the intended PR as `merged=true` (or `state=MERGED` with actual
 `mergedAt`) and its real merge commit SHA before claiming a merge. Record `MERGE_SHA`,
-the pre-merge target facts, and the live merged PR head. The PR's original head SHA
+the pre-merge target facts, and the live merged PR head as `MERGED_PR_HEAD` (H1). The PR's original head SHA
 must not be substituted for an unobserved merge SHA.
 
 ## Step 6 — Adopt the merged selected default branch
@@ -615,20 +690,27 @@ direct user instruction explicitly includes them.
 
 ## Step 9 — Complete merged-worktree cleanup
 
-`WT` is the exact selected merged-PR non-primary worktree, never the merging manager's
-own active worktree. The merge actor must not self-remove its manager worktree. The
-orchestrator removes that separate manager worktree **after the manager terminates**,
-through its existing lifecycle; its temporary survival is not an additional merge
-completion condition. No actor claims that teardown occurred without observing it.
+`WT` is the exact selected merged-PR non-primary worktree, never the active merge agent's
+own worktree. The orchestrator removes the latter **after the manager terminates** via
+the existing lifecycle; its survival is not a merge completion condition.
 
 ### 9-pre — Launch copies and listed trees
 
-Identical ignored launch copies and every exact listed tree follow
+The two proven disposable ignored launch copies and every exact listed tree follow
 [Launch copies and listed-tree cleanup](#launch-copies-and-listed-tree-cleanup) below.
 
 ### 9a — Ordinary lifecycle attempt
 
-Run the normal dry-run for selected-target census and diagnostics:
+Use only independently saved PR-specific Task H0 (`TASK_INITIAL_HEAD`, unset if none)
+and verified merged PR H1 (`MERGED_PR_HEAD`) from Step 5; for train members use their own
+Task stanza and merged read-back. Never derive H0 from `WT_INITIAL_HEAD` or the branch OID. If either observed
+value is outside H0/H1, preserve the tree and ref: no launch-copy removal, tree removal
+or CAS delete. Report `CLEANUP_BLOCKED` / `operationally_incomplete` with exact path/ref,
+observed and authorized OIDs, owner and next action: branch owner preserves/reconciles
+unpushed work; orchestrator obtains fresh cleanup admission. Only 9b is an explicit
+direct-user override.
+
+Run the dry-run:
 
 ```bash
 node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
@@ -636,36 +718,28 @@ node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
   --repo-root REPO \
   --worktree "$WT" \
   --pr "$P" \
-  --expected-head "$SAVED_HEAD" \
+  --expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}" \
   --expected-branch "$SAVED_BRANCH" \
   --json
 ```
 
-Use `--detached` for a saved detached target. Retain its exact-target classification,
-disagreeing fields, processes, terminals and errors. `cleanup_eligible` or
-`already_absent` permits the ordinary path; `already_absent` alone does not
-prove associated branch cleanup.
+Use `--detached` for a saved detached target. Record classification, mismatches, processes,
+terminals and errors. `cleanup_eligible` or `already_absent` permits ordinary cleanup;
+`already_absent` alone never proves branch cleanup. `cleanup_complete` is insufficient if
+`standardTeardown` reports refused refs, missing directory/pane/process read-back or other residuals.
 
-`cleanup_deferred`, `quiesced_cleanup_deferred`,
-`unsupported_runtime_preflight`, and `task_degraded` are diagnostics, not
-proof of either deletion or survival. A `task_degraded` classification solely from
-unrelated fleet/sibling activity cannot veto completion after all three target
-facts are independently read back. It does not waive an actual selected-target
-refusal, live process, unknown target, or branch-CAS mismatch. If the target remains,
-only direct-user mode may use Step 9b for repository-policy refusal. Task and delegated
-modes use only the existing ordinary safe path and preserve the target on a genuine
-lifecycle refusal with an exact next action. Task mode delivers `CLEANUP_BLOCKED` /
-`operationally_incomplete` with the orchestrator as owner; return to that orchestrator
-for fresh admission or an exact authorized cleanup decision.
+`cleanup_deferred`, `quiesced_cleanup_deferred`, `unsupported_runtime_preflight`, and
+`task_degraded` are diagnostics, not proof of deletion or survival. Unrelated fleet/sibling
+`task_degraded` neither vetoes verified target facts nor waives actual refusal, live holders,
+unknown identity or CAS mismatch. Task/delegated modes preserve residuals and report
+`CLEANUP_BLOCKED` / `operationally_incomplete` with the orchestrator's next safe action
+(fresh admission or exact authorized cleanup decision).
 
 ### 9b — Direct-user exact-target override
 
 Delegated-integration mode must not enter this subsection. Task mode must not enter
-Step 9b either; its unresolved selected-target refusal is delivered to the orchestrator
-through `CLEANUP_BLOCKED` / `operationally_incomplete` with the next safe action.
-Delegated mode's unresolved
-selected-target cleanup failures are reported as `operationally_incomplete` with
-the actual reason and owning actor's next safe action.
+Step 9b either; report actual residuals via `CLEANUP_BLOCKED` / `operationally_incomplete`
+with the owning actor's next safe action.
 
 Use this path only when the current top-level user directly ordered completion and `WT` is
 the one resolved absolute non-primary merged-PR worktree in the intended
@@ -709,40 +783,35 @@ Never override a real GitHub/OS permission failure or ambiguous destructive targ
 
 ### 9c — Ordinary apply path
 
-When the dry-run is eligible, run the same lifecycle command with `--apply`.
-Its internal quiescence, discard-manifest, removal, branch-CAS and dual read-back
-remain the preferred path. A later pack-owned refusal falls back to Step 9b only
-under direct-user authority. Task and delegated modes never use that override;
-report a surviving target with the owning orchestrator's next safe action.
+After eligible dry-run, re-read tip and ref/OID; apply 9a's H0/H1 refusal/report before any
+removal; if refused, do not apply. Otherwise run the same lifecycle command with `--apply` and
+`--expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}"`. Never substitute observed OIDs.
+Keep internal quiescence, discard-manifest, removal, branch-CAS and dual read-back.
+Only direct-user authority permits 9b after refusal.
 
 ### Final selected-target worktree and branch read-back
 
-Either safe ordering of selected worktree removal and local-branch
-compare-and-delete is valid; the final observed state controls completion.
-Do not delete a branch still attached to a worktree. If an actual associated
-local branch remains after safe detachment, delete it only using its captured
-expected-old-OID compare-and-delete:
+Retain pre-detach `WT_INITIAL_HEAD`, actual ref and captured OID as evidence only.
+Ordinary and listed cleanup reuse 9a's independent H0/H1 and `branchDecision()` proof
+of authorized H0/H1, merged PR and exclusive branch ownership. Outside-set values
+trigger 9a's preservation/report; final read-back never authorizes them or retries CAS
+or removal with a new OID. Delete a surviving associated local branch only after detachment from
+every worktree and revalidation of proof and captured expected-old-OID:
 
 ```bash
 git -C REPO update-ref -d "refs/heads/$ACTUAL_BRANCH" "$ACTUAL_BRANCH_OID"
 ```
 
-Re-read the associated local branch ref and the actual PR source remote/ref.
-Step 5's `--delete-branch` may already have removed the remote PR branch;
-if it survives, use only an existing authorized exact-ref/expected-OID-safe
-deletion route. Do not force/delete an unbound or moved branch; a CAS mismatch
-preserves that ref and requires the branch owner to reconcile or explicitly
-authorize the changed target. Inability to delete a surviving associated
-remote branch safely is a reported residual, not a claim of deletion.
+Re-read local ref and actual PR source remote/ref. If Step 5 left the remote branch,
+use only an authorized exact-ref/expected-OID-safe deletion route. Never force/delete
+unbound or moved refs; CAS mismatch preserves the ref for owner reconciliation or
+explicit authorization of the changed target. Unsafe remote deletion is a residual.
 
-Finally, read back Git worktrees, Orca worktrees, selected terminals/processes,
-associated local and remote branch refs, and the selected primary checkout.
-Require the exact `WT` absent and each actually associated branch cleaned
-(where present), with no primary/sibling damage. A global fleet
-`task_degraded` warning can be reported separately but is not itself a
-fourth completion fact. An actual surviving selected worktree/ref, ambiguous
-binding, unsafe moved branch, or unconfirmed removal is
-`operationally_incomplete`, with the factual residual and next allowed action.
+Read back Git/Orca, directories, terminals/processes, associated local/remote refs and
+primary checkout. Require `WT` and each listed tree absent from Git/Orca, directory,
+panes, holders and associated refs absent, primary/siblings unharmed. Surviving target/ref,
+ambiguous binding, moved OID or unconfirmed removal means `operationally_incomplete`
+with exact residual, owner and next action.
 
 ## Step 10 — Report
 
@@ -762,12 +831,9 @@ Report in the user's language:
 - exact-target terminal/process quiescence, worktree removal, actual local
   expected-OID CAS and associated remote branch-ref read-back, including all
   real destructive-target or GitHub/OS refusals;
-- independently observed target runtime, wiki, fleet, consumer, live-check or
-  other diagnostics with their own owner/next action. An unrelated
-  `task_degraded`, missing post-merge Issue live check, failed/missing canary,
-  or post-adoption verifier outcome is **not** a merge completion veto. Never
-  claim consumer freshness, a check PASS, a runtime restart, or a removed
-  manager worktree without corresponding observation.
+- separately observed runtime, wiki, fleet, consumer/live-check diagnostics and owner/action;
+  unrelated `task_degraded`, missing live check, failed/missing canary or verifier outcome
+  is not a completion veto. Never claim unobserved freshness, PASS, restart or manager removal.
 
 Exactly three terminal facts determine the one report outcome:
 
@@ -779,16 +845,10 @@ Exactly three terminal facts determine the one report outcome:
    branches absent where present. The merging manager's separate worktree is
    excluded and handed to the orchestrator for post-termination teardown.
 
-Only when **all three** are observed report `operationally_complete`.
-A later-advanced primary HEAD is valid; no extra fleet, second smoke/live check,
-canary, verifier, or cleanup-ordering requirement may change this outcome.
-If any fact is unobserved or false, report `operationally_incomplete` and the
-specific residual, who can act and the next authorized step: repair a real PR
-merge refusal before retry; safely adopt a merged commit in the primary without
-discarding operator changes; resolve a destructive-target ambiguity before
-cleanup; or reconcile a surviving target or moved branch OID before any further
-deletion. Never fabricate a missing merge SHA, ancestry, target absence, or
-branch result.
+Only when **all three** are observed report `operationally_complete`. Later-advanced primary
+HEAD is valid; no extra fleet, smoke/live check, canary, verifier or cleanup-ordering gate.
+Otherwise report `operationally_incomplete`: residual, owner and next authorized step
+(repair merge refusal, adopt preserving operator changes, or reconcile target/ref before deletion).
 
 **Final own-response line (already-invoked actors only):** Preserve the
 evidence-backed report above, then end the merging actor's standalone final
@@ -831,24 +891,27 @@ or read-back succeeded without corresponding remote/runtime evidence.
 
 ## Launch copies and listed-tree cleanup
 
-**Launch copies.** Ignored `.env` and `.claude/skills/discuss-with-gpt/local.config.json`
-inside a worktree to be removed are launch copies when they are byte-identical to the same
-file in `PRIMARY_ROOT`. Remove identical copies together with their selected tree, before the
-lifecycle ignored-data gate runs. This applies to the selected `WT` first: before Step 9a
-run `merge-cleanup.ts --launch-copies-only --repo-root REPO --primary-root "$PRIMARY_ROOT"
---worktree "$WT"`, and do not start 9b/9c removal while it exits non-zero. The post-merge
-teardown applies the same decision again after quiescence and defers removal (never
-force-deletes) when a differing or unverified copy remains. A copy that differs, has no readable primary counterpart, is
-tracked, or cannot be verified is preserved and reported by path and reason. Never print or
-copy file contents. `removeIdenticalLaunchCopies()` in
-`scripts/worktree-lifecycle/merge-cleanup.ts` is the one implementation; it never touches a
-tree that still has a live holder.
+**Launch copies.** Only regular `.env` and `.claude/skills/discuss-with-gpt/local.config.json`
+files proven ignored and untracked in the exact authorized selected non-primary tree are
+disposable, regardless of whether primary counterparts are missing or different. Never read,
+copy or print private bytes as proof. Dry-run may inspect these two paths without deleting
+them. Standalone `--launch-copies-only` is non-mutating/refuses; do not invoke it before 9a.
+The ordinary and listed paths remove copies only after exact repository and target binding,
+non-primary/non-own identity, holder/terminal/process quiescence, and verified clean tracked
+and untracked state. Unknown, tracked, nonregular or symlink paths and real removal failures
+remain refusals with exact residual and owner/action; no new force route.
 
 **Exact listed trees (delegated merge).** The merge specification names every Issue worktree
 and checkout that must go: manager, smoke, verify, continuation and `/tmp/opencode` trees.
 Derive this set from every worktree bound to the Issue's Orca Tasks (task list, dispatch
 bindings and terminal `worktreePath`), intersected with this repository's `git worktree list`.
-Never select by tree name or Issue-number heuristics; names need not contain the Issue number.
+Include the finished FF_LOCAL worker using its actual Task/Issue/PR and Git/Orca binding;
+never select by tree name or Issue-number heuristics; names need not contain the Issue number.
+Use the existing exact-target quiescence path for finished worker panes before listed cleanup;
+never stop a live/unrelated worker or the active merge agent. Capture the actual ref and OID
+before detach; use the Task-authorized H0 and live merged PR H1, not an arbitrary current tip.
+If an already absent tree has a previously proven binding, verify its exact refs and all
+inventories before excluding it from the effect list. Otherwise report the unproven residual.
 Clean up exactly those paths and nothing else. Each path must be a worktree of this
 repository in `git worktree list`, must not be `PRIMARY_ROOT` or your own worktree, and must
 have no live holder (readable cwd or fd, plus descendants; a denied `/proc` read is counted
@@ -864,14 +927,20 @@ process/identity protections and never uses Step 9b. After the PR worktree `WT` 
 ```bash
 node --experimental-strip-types scripts/worktree-lifecycle/merge-cleanup.ts \
   --repo-root REPO --primary-root "$PRIMARY_ROOT" --own-worktree "$OWN_WORKTREE" \
-  --pr "$P" --merge-sha "$MERGE_SHA" --orchestrator-handle "$ORCH_HANDLE" \
+  --pr "$P" --merge-sha "$MERGE_SHA" --expected-head "$TASK_INITIAL_HEAD" --orchestrator-handle "$ORCH_HANDLE" \
   --worktree "$LISTED_1" --worktree "$LISTED_2"
 ```
 
-`ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
-command removes the listed trees, reads Git back, and only then delivers one line with
+`TASK_INITIAL_HEAD` is the original Task-authorized head for this PR; omit `--expected-head` if no
+such saved authorization exists (only merged H1 then qualifies). Never derive it from the
+listed tree itself. As in 9a/9c, an outside-set observed tip or associated OID preserves that
+tree and ref with the exact residual, owner and next safe action; other eligible listed trees continue. `ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
+command removes the listed trees, reuses the existing branchDecision proof, CAS-deletes
+only detached captured refs, and reads back Git, Orca, directories, holders, panes and refs
+before delivering one line with
 `orca terminal send --terminal "$ORCH_HANDLE" --enter --text ...`: `MERGED <n> <sha>` when
-every listed tree is observed absent, otherwise `CLEANUP_BLOCKED <n> <sha> merged; <path>:
+every listed tree and associated ref is observed absent (including previously proven
+exact absent bindings), otherwise `CLEANUP_BLOCKED <n> <sha> merged; <path>:
 <reason> | ...`. Its JSON report carries `delivery.ok`; claim delivery only when it is true.
 A non-zero exit means a blocker or a failed delivery: report that exact result and, on a failed
 delivery, type the same line into the orchestrator pane yourself.

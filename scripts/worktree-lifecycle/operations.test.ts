@@ -19,7 +19,7 @@ import type { ExpectedWorktreeIdentity } from './core.ts';
 import { closeSync, openSync, realpathSync, readdirSync, readFileSync, readlinkSync, symlinkSync } from 'node:fs';
 import { defaultProcessCensus } from '../worktree-teardown.ts';
 import {
-  removeIdenticalLaunchCopies,
+  removeLaunchCopies,
   runMergeCleanup,
   type GitRunner,
   type MergeCleanupDeps,
@@ -1041,6 +1041,7 @@ const LOCAL_CONFIG = '.claude/skills/discuss-with-gpt/local.config.json';
 
 interface Fixture {
   readonly primary: string;
+  readonly head: string;
   readonly own: string;
   readonly manager: string;
   readonly smoke: string;
@@ -1070,6 +1071,9 @@ function fixture(): Fixture {
   };
   const own = make('own');
   const manager = make('manager');
+  sh(manager, 'switch', '-c', 'finished-worker');
+  const head = sh(primary, 'rev-parse', 'HEAD').trim();
+  sh(primary, 'update-ref', 'refs/remotes/origin/main', head);
   const smoke = make('smoke');
   const unrelated = make('unrelated');
   for (const tree of [manager, smoke, unrelated]) {
@@ -1083,12 +1087,19 @@ function fixture(): Fixture {
     });
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr };
   };
-  return { primary, own, manager, smoke, unrelated, git };
+  return { primary, head, own, manager, smoke, unrelated, git };
 }
 
 function deps(fx: Fixture, overrides: Partial<MergeCleanupDeps> = {}, log: string[] = []): MergeCleanupDeps {
   return {
+    lockPath: join(dirname(fx.primary), 'lifecycle.lock'),
     git: fx.git,
+    runner: ({command, args, cwd}) => {
+      if (args[0] === 'pr' && args[1] === 'view') return result({ stdout: JSON.stringify({ headRefName: 'finished-worker', state: 'MERGED', headRefOid: fx.head, mergeCommit: { oid: fx.head }, headRepository: { nameWithOwner: 'fixture/example' }, baseRefName: 'main' }) });
+      if (args[0] === 'pr' && args[1] === 'list') return result({ stdout: '[]' });
+      if (command === 'git' && args.includes('fetch')) return result();
+      return runProcessSync({ command, args, cwd, inheritParentEnv: true, timeoutMs: 60_000 });
+    },
     holders: () => ({ holders: 0, unreadableCwd: 0, unreadableFd: 0 }),
     orcaState: () => ({ known: false, agents: 0, terminals: 0 }),
     removeTree: (path) => {
@@ -1104,218 +1115,38 @@ function deps(fx: Fixture, overrides: Partial<MergeCleanupDeps> = {}, log: strin
   };
 }
 
-describe('removeIdenticalLaunchCopies', () => {
-  const generated = 'APP_ENV=development\nCOMPOSE_PROJECT_NAME=leopoker_issue_333_abcdef12\nPOSTGRES_USER=leopoker\nPOSTGRES_PASSWORD=leopoker\nPOSTGRES_DB=leopoker\nPOSTGRES_HOST=localhost\nPOSTGRES_PORT=54321\nDATABASE_URL=postgresql+psycopg://leopoker:leopoker@localhost:54321/leopoker\nHERO_CONFIG__PLAYER_NAME=\n';
-
-  it.each([generated, 'APPLIEDIN_WEB_PORT=9123\n'])('removes exact setup-generated env with no primary copy', (content) => {
+describe('removeLaunchCopies', () => {
+  it.each(['.env', LOCAL_CONFIG])('removes ignored copy when primary counterpart %s is absent', (path) => {
     const fx = fixture();
-    rmSync(join(fx.primary, '.env'));
-    writeFileSync(join(fx.manager, '.env'), content);
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git);
-    expect(result.removed).toContain('.env');
-    expect(result.preserved).toEqual([]);
-    expect(existsSync(join(fx.manager, '.env'))).toBe(false);
+    rmSync(join(fx.primary, path));
+    expect(removeLaunchCopies(fx.manager, fx.git).removed).toEqual(['.env', LOCAL_CONFIG]);
+    expect(existsSync(join(fx.primary, path))).toBe(false);
+    expect(existsSync(join(fx.manager, path))).toBe(false);
   });
-
-  it.each([
-    generated.replace('APP_ENV=development', 'APP_ENV=production'),
-    `${generated}USER_DATA=keep\n`,
-    generated.replace('localhost:54321/', 'localhost:54322/'),
-    generated.replace('POSTGRES_DB=leopoker\n', ''),
-    `${generated}\n`,
-    'APPLIEDIN_WEB_PORT=9123\nUSER_DATA=keep\n',
-    'APPLIEDIN_WEB_PORT=9123',
-    'APPLIEDIN_WEB_PORT=8788\n',
-  ])('preserves env with edited, extra or missing content', (content) => {
+  it('removes differing ignored copies without touching primary', () => {
     const fx = fixture();
-    rmSync(join(fx.primary, '.env'));
-    writeFileSync(join(fx.manager, '.env'), content);
-    expect(removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git).preserved)
-      .toEqual([{ path: '.env', reason: 'primary_copy_missing' }]);
-    expect(readFileSync(join(fx.manager, '.env'), 'utf8')).toBe(content);
+    writeFileSync(join(fx.manager, '.env'), 'LOCAL=1');
+    writeFileSync(join(fx.manager, LOCAL_CONFIG), '{}');
+    expect(removeLaunchCopies(fx.manager, fx.git).removed).toEqual(['.env', LOCAL_CONFIG]);
+    expect(readFileSync(join(fx.primary, '.env'), 'utf8')).toBe('SECRET=1\n');
+    expect(readFileSync(join(fx.primary, LOCAL_CONFIG), 'utf8')).toBe('{"a":1}\n');
   });
-
-  it('removes byte-identical ignored copies and preserves differing ones', () => {
+  it.each(['tracked', 'unknown', 'nonignored', 'symlink', 'directory', 'parent-symlink'])('preserves both copies on %s evidence', (kind) => {
     const fx = fixture();
-    writeFileSync(join(fx.manager, '.env'), 'SECRET=changed\n');
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git);
-    expect(result.removed).toEqual([LOCAL_CONFIG]);
-    expect(result.preserved).toEqual([{ path: '.env', reason: 'differs_from_primary' }]);
-    expect(existsSync(join(fx.manager, '.env'))).toBe(true);
-    expect(existsSync(join(fx.manager, LOCAL_CONFIG))).toBe(false);
-  });
-
-  it('preserves a copy whose primary counterpart is missing', () => {
-    const fx = fixture();
-    rmSync(join(fx.primary, '.env'));
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git);
-    expect(result.preserved).toEqual([{ path: '.env', reason: 'primary_copy_missing' }]);
-    expect(existsSync(join(fx.manager, '.env'))).toBe(true);
-  });
-
-  it('removes an identical ignored copy when the tracked listing is successfully empty', () => {
-    const fx = fixture();
-    const calls: string[][] = [];
-    const git: GitRunner = (args) => {
-      if (args.includes('ls-files')) {
-        calls.push([...args]);
-        return { ok: true, stdout: '', stderr: '' };
-      }
-      return fx.git(args);
-    };
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, git);
-    expect(calls).toEqual([
-      ['-C', fx.manager, 'ls-files', '--cached', '-z', '--', '.env'],
-      ['-C', fx.manager, 'ls-files', '--cached', '-z', '--', LOCAL_CONFIG],
-    ]);
-    expect(result.removed).toEqual(['.env', LOCAL_CONFIG]);
-    expect(result.preserved).toEqual([]);
-    expect(existsSync(join(fx.manager, '.env'))).toBe(false);
-    expect(existsSync(join(fx.manager, LOCAL_CONFIG))).toBe(false);
-  });
-
-  it('preserves equal bytes when a successful tracked listing is nonempty', () => {
-    const fx = fixture();
-    const envBytes = readFileSync(join(fx.manager, '.env'));
-    const configBytes = readFileSync(join(fx.manager, LOCAL_CONFIG));
-    const git: GitRunner = (args) => args.includes('ls-files')
-      ? { ok: true, stdout: `${args.at(-1) ?? ''}\0`, stderr: '' }
-      : fx.git(args);
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, git);
-    expect(result.removed).toEqual([]);
-    expect(result.preserved).toEqual([
-      { path: '.env', reason: 'not_ignored' },
-      { path: LOCAL_CONFIG, reason: 'not_ignored' },
-    ]);
-    expect(readFileSync(join(fx.manager, '.env'))).toEqual(envBytes);
-    expect(readFileSync(join(fx.manager, LOCAL_CONFIG))).toEqual(configBytes);
-  });
-
-  it('preserves equal bytes when the tracked listing fails', () => {
-    const fx = fixture();
-    const envBytes = readFileSync(join(fx.manager, '.env'));
-    const git: GitRunner = (args) => args.includes('ls-files')
-      ? { ok: false, stdout: '', stderr: 'ls-files failed' }
-      : fx.git(args);
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, git);
-    expect(result.removed).toEqual([]);
-    expect(result.preserved).toEqual([
-      { path: '.env', reason: 'unverified' },
-      { path: LOCAL_CONFIG, reason: 'unverified' },
-    ]);
-    expect(readFileSync(join(fx.manager, '.env'))).toEqual(envBytes);
-  });
-
-  it('does not remove a recognized generated env when the tracked listing fails', () => {
-    const fx = fixture();
-    rmSync(join(fx.primary, '.env'));
-    writeFileSync(join(fx.manager, '.env'), generated);
-    const git: GitRunner = (args) => args.includes('ls-files')
-      ? { ok: false, stdout: '', stderr: 'ls-files failed' }
-      : fx.git(args);
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, git);
-    expect(result.removed).not.toContain('.env');
-    expect(result.preserved).toContainEqual({ path: '.env', reason: 'unverified' });
-    expect(readFileSync(join(fx.manager, '.env'), 'utf8')).toBe(generated);
-  });
-
-  it('preserves a tracked copy and a non-ignored copy', () => {
-    const tracked = fixture();
-    sh(tracked.manager, 'add', '-f', '--', '.env');
-    const trackedBytes = readFileSync(join(tracked.primary, '.env'));
-    const trackedResult = removeIdenticalLaunchCopies(tracked.manager, tracked.primary, tracked.git);
-    expect(trackedResult.removed).not.toContain('.env');
-    expect(trackedResult.preserved).toContainEqual({ path: '.env', reason: 'not_ignored' });
-    expect(readFileSync(join(tracked.manager, '.env'))).toEqual(trackedBytes);
-
-    const ignored = fixture();
-    writeFileSync(join(ignored.manager, '.gitignore'), 'nothing\n');
-    const ignoredBytes = readFileSync(join(ignored.primary, '.env'));
-    const ignoredResult = removeIdenticalLaunchCopies(ignored.manager, ignored.primary, ignored.git);
-    expect(ignoredResult.removed).toEqual([]);
-    expect(ignoredResult.preserved).toEqual([
-      { path: '.env', reason: 'not_ignored' },
-      { path: LOCAL_CONFIG, reason: 'not_ignored' },
-    ]);
-    expect(readFileSync(join(ignored.manager, '.env'))).toEqual(ignoredBytes);
-  });
-
-  it('skips a genuinely missing worktree copy', () => {
-    const fx = fixture();
-    rmSync(join(fx.manager, '.env'));
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git);
-    expect(result.removed).toEqual([LOCAL_CONFIG]);
-    expect(result.preserved).toEqual([]);
-    expect(existsSync(join(fx.manager, '.env'))).toBe(false);
-  });
-
-  it('preserves a dangling worktree symlink and a nonregular directory entry', () => {
-    const dangling = fixture();
-    rmSync(join(dangling.manager, '.env'));
-    symlinkSync('missing-target', join(dangling.manager, '.env'));
-    const danglingResult = removeIdenticalLaunchCopies(dangling.manager, dangling.primary, dangling.git);
-    expect(danglingResult.removed).not.toContain('.env');
-    expect(danglingResult.preserved).toContainEqual({ path: '.env', reason: 'unverified' });
-    expect(readlinkSync(join(dangling.manager, '.env'))).toBe('missing-target');
-
-    const directory = fixture();
-    rmSync(join(directory.manager, '.env'));
-    mkdirSync(join(directory.manager, '.env'));
-    writeFileSync(join(directory.manager, '.env', 'keep.txt'), 'keep');
-    const directoryResult = removeIdenticalLaunchCopies(directory.manager, directory.primary, directory.git);
-    expect(directoryResult.removed).not.toContain('.env');
-    expect(directoryResult.preserved).toContainEqual({ path: '.env', reason: 'unverified' });
-    expect(readFileSync(join(directory.manager, '.env', 'keep.txt'), 'utf8')).toBe('keep');
-  });
-
-  it('preserves a copy whose inspection fails because a parent is not a directory', () => {
-    const fx = fixture();
-    rmSync(join(fx.manager, '.claude'), { recursive: true });
-    writeFileSync(join(fx.manager, '.claude'), 'not-a-directory');
-    const result = removeIdenticalLaunchCopies(fx.manager, fx.primary, fx.git);
-    expect(result.removed).not.toContain(LOCAL_CONFIG);
-    expect(result.preserved).toContainEqual({ path: LOCAL_CONFIG, reason: 'unverified' });
-    expect(readFileSync(join(fx.manager, '.claude'), 'utf8')).toBe('not-a-directory');
-  });
-
-  it('reports a dangling or nonregular primary as unverified, including a generated env', () => {
-    const dangling = fixture();
-    rmSync(join(dangling.primary, '.env'));
-    symlinkSync('nowhere', join(dangling.primary, '.env'));
-    writeFileSync(join(dangling.manager, '.env'), generated);
-    const danglingResult = removeIdenticalLaunchCopies(dangling.manager, dangling.primary, dangling.git);
-    expect(danglingResult.removed).not.toContain('.env');
-    expect(danglingResult.preserved).toContainEqual({ path: '.env', reason: 'unverified' });
-    expect(readFileSync(join(dangling.manager, '.env'), 'utf8')).toBe(generated);
-    expect(readlinkSync(join(dangling.primary, '.env'))).toBe('nowhere');
-
-    const directory = fixture();
-    const original = readFileSync(join(directory.manager, '.env'));
-    rmSync(join(directory.primary, '.env'));
-    mkdirSync(join(directory.primary, '.env'));
-    const directoryResult = removeIdenticalLaunchCopies(directory.manager, directory.primary, directory.git);
-    expect(directoryResult.removed).not.toContain('.env');
-    expect(directoryResult.preserved).toContainEqual({ path: '.env', reason: 'unverified' });
-    expect(readFileSync(join(directory.manager, '.env'))).toEqual(original);
-  });
-
-  it('reports an uninspectable primary as unverified and keeps differing bytes', () => {
-    const broken = fixture();
-    const original = readFileSync(join(broken.manager, LOCAL_CONFIG));
-    rmSync(join(broken.primary, '.claude'), { recursive: true });
-    writeFileSync(join(broken.primary, '.claude'), 'not-a-directory');
-    const brokenResult = removeIdenticalLaunchCopies(broken.manager, broken.primary, broken.git);
-    expect(brokenResult.removed).not.toContain(LOCAL_CONFIG);
-    expect(brokenResult.preserved).toContainEqual({ path: LOCAL_CONFIG, reason: 'unverified' });
-    expect(readFileSync(join(broken.manager, LOCAL_CONFIG))).toEqual(original);
-
-    const changed = Buffer.from('LOCAL_ONLY=1\n');
-    const differing = fixture();
-    writeFileSync(join(differing.manager, '.env'), changed);
-    const differingResult = removeIdenticalLaunchCopies(differing.manager, differing.primary, differing.git);
-    expect(differingResult.removed).toEqual([LOCAL_CONFIG]);
-    expect(differingResult.preserved).toEqual([{ path: '.env', reason: 'differs_from_primary' }]);
-    expect(readFileSync(join(differing.manager, '.env'))).toEqual(changed);
+    const target = join(fx.manager, '.env');
+    let git = fx.git;
+    if (kind === 'tracked') sh(fx.manager, 'add', '-f', '--', '.env');
+    if (kind === 'unknown') git = (args) => args.includes('ls-files') ? { ok: false, stdout: '', stderr: 'unknown' } : fx.git(args);
+    if (kind === 'nonignored') writeFileSync(join(fx.manager, '.gitignore'), 'nothing\n');
+    if (kind === 'symlink') { rmSync(target); symlinkSync('missing-target', target); }
+    if (kind === 'directory') { rmSync(target); mkdirSync(target); }
+    if (kind === 'parent-symlink') { rmSync(join(fx.manager, '.claude'), { recursive: true }); symlinkSync(join(fx.primary, '.claude'), join(fx.manager, '.claude')); }
+    const report = removeLaunchCopies(fx.manager, git);
+    expect(report.removed).toEqual([]);
+    expect(report.preserved.length).toBeGreaterThan(0);
+    expect(existsSync(join(fx.manager, LOCAL_CONFIG))).toBe(true);
+    if (kind === 'symlink') expect(readlinkSync(target)).toBe('missing-target');
+    else expect(existsSync(target)).toBe(true);
   });
 });
 
@@ -1327,26 +1158,55 @@ describe('runMergeCleanup', () => {
       {
         primaryRoot: fx.primary,
         ownWorktree: fx.own,
-        listed: [fx.manager, fx.smoke, fx.own, join(fx.primary, '..', 'gone-already')],
+        listed: [fx.manager, fx.smoke, fx.own],
         prNumber: 2758,
-        mergeSha: 'abc123',
+        mergeSha: fx.head,
         orchestratorHandle: 'term_orch',
       },
       deps(fx, {}, log),
     );
     expect(report.blockers).toEqual([]);
-    expect(report.message).toBe('MERGED 2758 abc123');
+    expect(report.message).toBe(`MERGED 2758 ${fx.head}`);
+    expect(fx.git(['show-ref', '--verify', 'refs/heads/finished-worker']).ok).toBe(false);
     expect(report.delivery.ok).toBe(true);
     expect(existsSync(fx.manager)).toBe(false);
     expect(existsSync(fx.smoke)).toBe(false);
     expect(existsSync(fx.unrelated)).toBe(true);
     expect(existsSync(fx.own)).toBe(true);
     expect(existsSync(fx.primary)).toBe(true);
-    expect(report.trees.map((tree) => tree.status)).toEqual(['removed', 'removed', 'excluded_own_worktree', 'already_absent']);
+    expect(report.trees.map((tree) => tree.status)).toEqual(['removed', 'removed', 'excluded_own_worktree']);
     expect(report.trees[0]?.launchCopies?.removed).toEqual(['.env', LOCAL_CONFIG]);
     // the message is sent only after both removals
     expect(log.map((entry) => entry.split(':')[0])).toEqual(['remove', 'remove', 'send']);
     expect(report.order[report.order.length - 1]).toBe('send');
+  });
+
+  it.each(['held', 'unreadable'])('preserves every listed tree, launch copy and ref when lifecycle exclusion is %s', (kind) => {
+    const fx = fixture();
+    const log: string[] = [];
+    const lockPath = join(dirname(fx.primary), 'lifecycle.lock');
+    const lockContents = kind === 'held' ? `${String(process.pid)}\n` : 'malformed owner\n';
+    writeFileSync(lockPath, lockContents, 'utf8');
+    const before = sh(fx.primary, 'worktree', 'list', '--porcelain');
+    const refBefore = sh(fx.primary, 'rev-parse', 'refs/heads/finished-worker').trim();
+    const report = runMergeCleanup(
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 2758, mergeSha: fx.head, orchestratorHandle: 'term_orch' },
+      deps(fx, { lockPath }, log),
+    );
+    const reason = `lifecycle exclusion lock is held or unreadable at ${lockPath}; next: orchestrator verifies the exclusion owner/state and retries exact listed cleanup after it is available`;
+    expect(report.trees).toEqual([fx.manager, fx.smoke].map(path => ({ path, status: 'preserved', reason })));
+    expect(report.blockers).toEqual([fx.manager, fx.smoke].map(path => `${path}: ${reason}`));
+    expect(report.message).toBe(`CLEANUP_BLOCKED 2758 ${fx.head} merged; ${report.blockers.join(' | ')}`);
+    expect(report.delivery.ok).toBe(true);
+    expect(report.order).toEqual(['send']);
+    expect(log).toEqual([`send:term_orch:${report.message}`]);
+    for (const path of [fx.manager, fx.smoke]) {
+      expect(readFileSync(join(path, '.env'), 'utf8')).toBe('SECRET=1\n');
+      expect(readFileSync(join(path, LOCAL_CONFIG), 'utf8')).toBe('{"a":1}\n');
+    }
+    expect(sh(fx.primary, 'worktree', 'list', '--porcelain')).toBe(before);
+    expect(sh(fx.primary, 'rev-parse', 'refs/heads/finished-worker').trim()).toBe(refBefore);
+    expect(readFileSync(lockPath, 'utf8')).toBe(lockContents);
   });
 
   it('preserves a held tree and reports the exact blocker instead of MERGED', () => {
@@ -1358,7 +1218,7 @@ describe('runMergeCleanup', () => {
         ownWorktree: fx.own,
         listed: [fx.manager, fx.smoke],
         prNumber: 9,
-        mergeSha: 'def456',
+        mergeSha: fx.head,
         orchestratorHandle: 'term_orch',
       },
       deps(fx, {
@@ -1370,7 +1230,7 @@ describe('runMergeCleanup', () => {
     expect(existsSync(fx.smoke)).toBe(true);
     expect(existsSync(join(fx.smoke, '.env'))).toBe(true);
     expect(existsSync(fx.manager)).toBe(false);
-    expect(report.message).toMatch(/^CLEANUP_BLOCKED 9 def456 merged; .*smoke: 2 live process/);
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED 9 [0-9a-f]{40} merged; .*smoke: 2 live process/);
     expect(report.message).not.toMatch(/[`!]/);
     expect(report.trees[1]?.unreadableProcessObservations).toEqual({ cwd: 3, fd: 1 });
     expect(log[log.length - 1]).toMatch(/^send:term_orch:CLEANUP_BLOCKED/);
@@ -1384,7 +1244,7 @@ describe('runMergeCleanup', () => {
         ownWorktree: fx.own,
         listed: [fx.primary, fx.primary],
         prNumber: 1,
-        mergeSha: 's',
+        mergeSha: fx.head,
         orchestratorHandle: 'h',
       },
       deps(fx),
@@ -1398,7 +1258,7 @@ describe('runMergeCleanup', () => {
     const fx = fixture();
     const log: string[] = [];
     const report = runMergeCleanup(
-      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 5, mergeSha: 's5', orchestratorHandle: 'h' },
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 5, mergeSha: fx.head, orchestratorHandle: 'h' },
       deps(fx, {
         orcaState: () => ({ known: true, agents: 0, terminals: 0 }),
         removeTree: (path, orcaKnown) => {
@@ -1409,13 +1269,13 @@ describe('runMergeCleanup', () => {
     );
     expect(existsSync(fx.manager)).toBe(true);
     expect(log[0]).toBe(`remove:${fx.manager}:true`);
-    expect(report.message).toMatch(/^CLEANUP_BLOCKED 5 s5 merged; .*orca refused/);
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED 5 [0-9a-f]{40} merged; .*orca refused/);
   });
 
   it('preserves a tree with a live Orca agent or an incomplete Orca inventory', () => {
     const fx = fixture();
     const report = runMergeCleanup(
-      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 6, mergeSha: 's6', orchestratorHandle: 'h' },
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 6, mergeSha: fx.head, orchestratorHandle: 'h' },
       deps(fx, {
         orcaState: (path) => {
           if (path === fx.manager) return { known: true, agents: 1, terminals: 0 };
@@ -1433,7 +1293,7 @@ describe('runMergeCleanup', () => {
     const fx = fixture();
     const log: string[] = [];
     const report = runMergeCleanup(
-      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 7, mergeSha: 's7', orchestratorHandle: 'h' },
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager, fx.smoke], prNumber: 7, mergeSha: fx.head, orchestratorHandle: 'h' },
       deps(fx, {
         holders: (path) => {
           if (path === fx.manager) throw new Error('process census could not read /proc/9/cwd: EIO');
@@ -1444,7 +1304,7 @@ describe('runMergeCleanup', () => {
     expect(existsSync(fx.manager)).toBe(true);
     expect(existsSync(fx.smoke)).toBe(false);
     expect(log.filter((entry) => entry.startsWith('send:'))).toHaveLength(1);
-    expect(report.message).toMatch(/^CLEANUP_BLOCKED 7 s7 merged; .*unexpected error, tree preserved: process census could not read/);
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED 7 [0-9a-f]{40} merged; .*cleanup could not be completed: process census could not read/);
   });
 
   it('preserves a listed tree whose .env is a dangling symlink', () => {
@@ -1453,7 +1313,7 @@ describe('runMergeCleanup', () => {
     symlinkSync('missing-target', join(fx.manager, '.env'));
     const log: string[] = [];
     const report = runMergeCleanup(
-      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 2856, mergeSha: 's2856', orchestratorHandle: 'h' },
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 2856, mergeSha: fx.head, orchestratorHandle: 'h' },
       deps(fx, {
         removeTree: () => {
           log.push('remove');
@@ -1468,19 +1328,56 @@ describe('runMergeCleanup', () => {
     expect(log.filter((entry) => entry === 'remove' || entry.startsWith('remove:'))).toEqual([]);
     expect(log.filter((entry) => entry.startsWith('send:'))).toHaveLength(1);
     expect(report.message).toMatch(/launch copy kept: \.env \(unverified\)/);
-    expect(report.message).toMatch(/^CLEANUP_BLOCKED 2856 s2856 merged;/);
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED 2856 [0-9a-f]{40} merged;/);
     expect(report.message).not.toMatch(/^MERGED/);
   });
 
-  it('preserves a tree whose differing launch copy remains instead of removing it', () => {
+  it('removes a clean bound tree whose ignored launch copies differ', () => {
     const fx = fixture();
     writeFileSync(join(fx.manager, '.env'), 'LOCAL_ONLY=1\n');
     const report = runMergeCleanup(
-      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 8, mergeSha: 's8', orchestratorHandle: 'h' },
+      { primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 8, mergeSha: fx.head, orchestratorHandle: 'h' },
       deps(fx),
     );
+    expect(existsSync(fx.manager)).toBe(false);
+    expect(report.message).toBe(`MERGED 8 ${fx.head}`);
+  });
+
+  it.each(['dirty', 'unpushed', 'ambiguous', 'absent', 'live-pane'])('refuses %s listed target without copy or ref deletion', (kind) => {
+    const fx = fixture();
+    let listed = fx.manager;
+    let overrides: Partial<MergeCleanupDeps> = {};
+    if (kind === 'dirty') writeFileSync(join(fx.manager, 'a.txt'), 'dirty');
+    if (kind === 'unpushed') { sh(fx.manager, 'commit', '--allow-empty', '-qm', 'unpushed'); }
+    if (kind === 'ambiguous') { listed = join(fx.primary, '..', 'unbound'); mkdirSync(listed); writeFileSync(join(listed, '.env'), 'LOCAL=1'); }
+    if (kind === 'absent') listed = join(fx.primary, '..', 'absent');
+    if (kind === 'live-pane') overrides = { orcaState: () => ({ known: true, agents: 0, terminals: 1 }) };
+    const report = runMergeCleanup({ primaryRoot: fx.primary, ownWorktree: fx.own, listed: [listed], prNumber: 9, mergeSha: fx.head, orchestratorHandle: 'h' }, deps(fx, overrides));
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED/);
     expect(existsSync(join(fx.manager, '.env'))).toBe(true);
-    expect(report.message).toMatch(/launch copy kept: \.env \(differs_from_primary\)/);
+    expect(fx.git(['show-ref', '--verify', 'refs/heads/finished-worker']).ok).toBe(true);
+  });
+  it('retains a ref moved after detach and reports incomplete', () => {
+    const fx = fixture();
+    const moved = sh(fx.primary, 'commit-tree', sh(fx.primary, 'rev-parse', 'HEAD^{tree}').trim(), '-m', 'moved').trim();
+    const report = runMergeCleanup({ primaryRoot: fx.primary, ownWorktree: fx.own, listed: [fx.manager], prNumber: 9, mergeSha: fx.head, orchestratorHandle: 'h' }, deps(fx, {
+      removeTree: (path) => {
+        const removed = fx.git(['worktree', 'remove', path]);
+        if (removed.ok) sh(fx.primary, 'update-ref', 'refs/heads/finished-worker', moved);
+        return { ok: removed.ok, detail: removed.stderr };
+      },
+    }));
+    expect(report.message).toMatch(/^CLEANUP_BLOCKED/);
+    expect(sh(fx.primary, 'rev-parse', 'refs/heads/finished-worker').trim()).toBe(moved);
+  });
+  it('standalone launch-copy invocation refuses without mutation', () => {
+    const fx = fixture();
+    for (const path of [fx.primary, fx.manager, fx.unrelated, fx.own]) {
+      if (!existsSync(join(path, '.env'))) writeFileSync(join(path, '.env'), 'LOCAL=1');
+      const report = runProcessSync({ command: process.execPath, args: ['--experimental-strip-types', join(dirname(WRAPPER_PATH), 'worktree-lifecycle', 'merge-cleanup.ts'), '--launch-copies-only', '--repo-root', fx.primary, '--primary-root', fx.primary, '--worktree', path], inheritParentEnv: true, timeoutMs: 60_000 });
+      expect(report.ok).toBe(false);
+      expect(existsSync(join(path, '.env'))).toBe(true);
+    }
   });
 
   it('does not claim delivery when the send fails', () => {
@@ -1491,7 +1388,7 @@ describe('runMergeCleanup', () => {
         ownWorktree: fx.own,
         listed: [fx.manager],
         prNumber: 1,
-        mergeSha: 's',
+        mergeSha: fx.head,
         orchestratorHandle: 'h',
       },
       deps(fx, { send: () => ({ ok: false, detail: 'pane gone' }) }),

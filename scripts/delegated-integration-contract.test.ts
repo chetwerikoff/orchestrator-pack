@@ -198,6 +198,37 @@ describe('Issue #926 delegated integration tracked procedure', () => {
     expect(waiver).toContain('Orchestrator-issued Task mode may enter it only when\nthe standing order permits');
   });
 
+  it('#2974 locks the ordinary Task missing-status authority and expected-head procedure', () => {
+    const ordinary = skill.split('## Step 2 — Resolve the PR and target')[1]!.split('## Step 6')[0]!;
+    expect(ordinary).toContain('Order A settled-review ruling: PR <N> head <40-hex-SHA>; pack-review status absent');
+    expect(ordinary).toContain('Missing flags retain ordinary behavior');
+    expect(ordinary).toContain('absent (not\nFAILURE or PENDING)');
+    expect(ordinary).toContain('source=coordinator-task');
+    expect(ordinary).toContain('no unresolved material finding');
+    expect(ordinary).toContain('A different pulls \x60base.sha\x60 from the selected-main tip alone is not drift.');
+    expect(ordinary).toContain('gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch --match-head-commit "$SAVED_HEAD"');
+    expect(ordinary).toContain('never fall back to an unbound merge');
+    expect(ordinary).toContain('No unbound retry.');
+    expect(repairRunbook).toContain('Order A: settled review ruling; pack-review status absent; source=coordinator-task');
+    expect(skill).toContain('fresh agent on \x60zai-coding-plan/glm-5.3-flash\x60 with effort high');
+  });
+
+  it('#2974 binds ordinary cleanup to the authorized Task head or merged PR head, never the observed tip', () => {
+    const dryRun = skill.split('### 9a — Ordinary lifecycle attempt')[1]!.split('### 9b')[0]!;
+    const apply = skill.split('### 9c — Ordinary apply path')[1]!.split('### Final selected-target')[0]!;
+    const finalReadback = skill.split('### Final selected-target worktree and branch read-back')[1]!.split('## Step 10')[0]!;
+    const expectedHead = '--expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}"';
+    expect(dryRun.match(/--expected-head\s+"[^"]+"/g)).toEqual([expectedHead]);
+    expect(apply.match(/--expected-head\s+"[^"]+"/g)).toEqual([expectedHead]);
+    expect(apply).toContain('the same lifecycle command with `--apply`');
+    expect(dryRun).toContain('Never derive H0 from `WT_INITIAL_HEAD`');
+    expect(dryRun).toContain('preserve the tree and ref');
+    expect(finalReadback).toContain('final read-back never authorizes them or retries CAS');
+    expect(dryRun).toContain('no launch-copy removal, tree removal');
+    expect(dryRun).toContain('or CAS delete.');
+    expect(apply).toContain("apply 9a's H0/H1 refusal/report before any");
+  });
+
   it('requires independent local adoption discovery and report-only operational outcomes', () => {
     expect(runbook).toContain('Local-adoption prose is a');
     expect(runbook).toContain('hint only');

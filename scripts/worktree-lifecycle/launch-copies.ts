@@ -1,42 +1,13 @@
-import { lstatSync, readFileSync, rmSync } from 'node:fs';
+import { lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-/**
- * Launch copies (Issue #2782 F2): ignored files copied from the primary checkout at launch.
- * Shared by the selected-worktree teardown gate and the listed-tree cleanup helper.
- */
-
-/** Ignored files copied from the primary checkout at launch. */
+/** The only disposable ignored launch-copy paths (Issues #2782, #2974). */
 export const LAUNCH_COPY_PATHS: readonly string[] = [
   '.env',
   '.claude/skills/discuss-with-gpt/local.config.json',
 ];
 
-// Exact setup output: LeoPoker orca.yaml:48-58 and AppliedIn orca.yaml:14-21.
-// No marker exists; only these whole-content shapes are authorized by Issue #2801.
-const GENERATED_ENV_SHAPES = [
-  /^APP_ENV=development\nCOMPOSE_PROJECT_NAME=leopoker_[a-z0-9_]+_[a-f0-9]{8}\nPOSTGRES_USER=leopoker\nPOSTGRES_PASSWORD=leopoker\nPOSTGRES_DB=leopoker\nPOSTGRES_HOST=localhost\nPOSTGRES_PORT=([1-9][0-9]{4})\nDATABASE_URL=postgresql\+psycopg:\/\/leopoker:leopoker@localhost:\1\/leopoker\nHERO_CONFIG__PLAYER_NAME=\n$/,
-  /^APPLIEDIN_WEB_PORT=(9[0-8][0-9]{2})\n$/,
-] as const;
-
-function isGeneratedEnvironment(path: string): boolean {
-  try {
-    const content = readFileSync(path, 'utf8');
-    return GENERATED_ENV_SHAPES.some((shape) => {
-      const match = shape.exec(content);
-      return match !== null && match[0] === content && Number(match[1]) <= 65535;
-    });
-  } catch {
-    return false;
-  }
-}
-
-export type LaunchCopyPreserveReason =
-  | 'differs_from_primary'
-  | 'primary_copy_missing'
-  | 'unverified'
-  | 'not_ignored'
-  | 'remove_failed';
+export type LaunchCopyPreserveReason = 'unverified' | 'not_ignored' | 'remove_failed';
 
 export interface LaunchCopyResult {
   readonly removed: readonly string[];
@@ -53,79 +24,74 @@ export type GitRunner = (args: readonly string[]) => GitResult;
 
 type PathInspection = 'absent' | 'regular-file' | 'nonregular' | 'error';
 
-/** Proven ENOENT is absence. Any other lstat result is present or uncertain. */
-function inspectPath(path: string): PathInspection {
+/** Never follow a symlink in the relative path, including an intermediate directory. */
+function inspectPath(worktree: string, relative: string): PathInspection {
+  const segments = relative.split('/');
+  let path = worktree;
   try {
-    const stat = lstatSync(path);
-    if (stat.isFile() && !stat.isSymbolicLink()) return 'regular-file';
-    return 'nonregular';
+    for (const [index, segment] of segments.entries()) {
+      path = join(path, segment);
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) return 'nonregular';
+      if (index === segments.length - 1) return stat.isFile() ? 'regular-file' : 'nonregular';
+      if (!stat.isDirectory()) return 'nonregular';
+    }
+    return 'error';
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'error';
   }
 }
 
-/**
- * Remove launch copies in `worktree` that are byte-identical to the same file in `primaryRoot`.
- * Missing primary counterparts are preserved except exact known setup-generated .env shapes.
- * Differing, unreadable, tracked, non-ignored, or nonregular copies are always preserved.
- * A failed tracked listing is unverified and is never treated as untracked.
- */
-export function removeIdenticalLaunchCopies(
-  worktree: string,
-  primaryRoot: string,
-  git: GitRunner,
-): LaunchCopyResult {
-  const removed: string[] = [];
+/** Non-mutating inspection; the caller owns exact-target, clean-state and quiescence proof. */
+export function inspectLaunchCopies(worktree: string, git: GitRunner): {
+  readonly removable: readonly string[];
+  readonly preserved: LaunchCopyResult['preserved'];
+} {
+  const removable: string[] = [];
   const preserved: { path: string; reason: LaunchCopyPreserveReason }[] = [];
   for (const relative of LAUNCH_COPY_PATHS) {
-    const copy = join(worktree, relative);
-    const copyInspection = inspectPath(copy);
-    if (copyInspection === 'absent') continue;
-    if (copyInspection !== 'regular-file') {
+    const inspection = inspectPath(worktree, relative);
+    if (inspection === 'absent') continue;
+    if (inspection !== 'regular-file') {
       preserved.push({ path: relative, reason: 'unverified' });
       continue;
     }
-    // Verify ignored/untracked status before either removal path.
-    // Only a successful empty cached listing proves the path is untracked.
     const ignored = git(['-C', worktree, 'check-ignore', '-q', '--', relative]);
     const tracked = git(['-C', worktree, 'ls-files', '--cached', '-z', '--', relative]);
-    if (!ignored.ok) {
+    if (!tracked.ok) {
+      preserved.push({ path: relative, reason: 'unverified' });
+    } else if (!ignored.ok || tracked.stdout.length !== 0) {
       preserved.push({ path: relative, reason: 'not_ignored' });
-      continue;
+    } else {
+      removable.push(relative);
     }
-    if (!tracked.ok || tracked.stdout.length !== 0) {
-      preserved.push({ path: relative, reason: tracked.ok ? 'not_ignored' : 'unverified' });
-      continue;
-    }
-    const original = join(primaryRoot, relative);
-    const primaryInspection = inspectPath(original);
-    const generated = relative === '.env' && primaryInspection === 'absent' && isGeneratedEnvironment(copy);
-    if (primaryInspection === 'absent' && !generated) {
-      preserved.push({ path: relative, reason: 'primary_copy_missing' });
-      continue;
-    }
-    if (!generated && primaryInspection !== 'regular-file') {
+  }
+  return { removable, preserved };
+}
+
+/**
+ * Remove only the two regular, proven untracked and ignored copies in an already-authorized,
+ * quiesced, clean selected tree. Primary counterparts are not inspected and bytes are never read.
+ * An unknown/nonregular/tracked path or removal failure remains a refusal.
+ */
+export function removeLaunchCopies(worktree: string, git: GitRunner): LaunchCopyResult {
+  const { removable, preserved: refused } = inspectLaunchCopies(worktree, git);
+  const removed: string[] = [];
+  const preserved = [...refused];
+  if (preserved.length > 0) return { removed, preserved };
+  for (const relative of removable) {
+    // Recheck path shape immediately before unlinking, including its parent directories.
+    if (inspectPath(worktree, relative) !== 'regular-file') {
       preserved.push({ path: relative, reason: 'unverified' });
-      continue;
-    }
-    let same: boolean;
-    try {
-      same = generated || readFileSync(copy).equals(readFileSync(original));
-    } catch {
-      preserved.push({ path: relative, reason: 'unverified' });
-      continue;
-    }
-    if (!same) {
-      preserved.push({ path: relative, reason: 'differs_from_primary' });
-      continue;
+      break;
     }
     try {
-      rmSync(copy, { force: true });
+      rmSync(join(worktree, relative));
+      removed.push(relative);
     } catch {
       preserved.push({ path: relative, reason: 'remove_failed' });
-      continue;
+      break;
     }
-    removed.push(relative);
   }
   return { removed, preserved };
 }
