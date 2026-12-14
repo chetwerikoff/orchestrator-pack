@@ -10784,7 +10784,7 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
               evidence: { dispatchId: successor, assignmentId: committed.assignmentId, assignmentGeneration: 2,
                 predicate: 'assignment_lifecycle_active',
                 lifecycleStatus: heartbeat === 'stale' ? 'live_unready' : 'target_unresolved' },
-              nextAction: { kind: 'reconcile_dispatch', command: "orca orchestration worker-show --dispatch 'dispatch-new' --json" } };
+              nextAction: { kind: 'reconcile_dispatch', command: "orca orchestration worker-show --dispatch 'dispatch-new' --full --json" } };
             expect(again, JSON.stringify(again)).toMatchObject(diagnostic);
             const effectsBefore = [...events];
             native = makeNative();

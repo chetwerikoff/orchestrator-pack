@@ -1398,7 +1398,7 @@ async function runLaunch(
       assignmentId: assignment.assignmentId, assignmentGeneration: assignment.generation,
       predicate, ...(lifecycleStatus ? { lifecycleStatus } : {}) },
     nextAction: { kind: 'reconcile_dispatch',
-      command: `orca orchestration worker-show --dispatch ${quote(assignment.bindingKey)} --json`,
+      command: `orca orchestration worker-show --dispatch ${quote(assignment.bindingKey)} --full --json`,
       note: 'Read the committed Dispatch and current assignment generation without effects; do not create, send, stop or replace the recorded placement. An exact active observation is required for ready.' },
   });
   const rememberIntent = async (observation: Parameters<typeof updateWorkerLaunchIntent>[2]): Promise<EdgeResult<true>> => {
