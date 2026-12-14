@@ -427,6 +427,10 @@ from exact Git/Orca/repository/PR identity, not a name or heuristic. If already 
 require an established exact target binding and prove its absence in final inventories;
 do not invent a deleted target. Save the actual live worktree head as `WT_INITIAL_HEAD` and branch/detached state,
 the actual associated local branch/OID where present, and the PR's source remote/ref.
+These observations are evidence only, never authorization for H0. Retain `TASK_INITIAL_HEAD`
+only from independent Task authorization (the original saved head before any authorized update),
+not from the selected worktree or its branch OID. If no separately authorized Task head exists,
+ordinary cleanup uses only the verified merged PR head H1.
 An ambiguous target or a manager-owned worktree presented as `WT` remains a real
 identity blocker with the next action to resolve the exact target.
 
@@ -603,7 +607,7 @@ gh pr view P --repo $TARGET_REPOSITORY \
 Use expected-head protection when the available merge API supports it. Require fresh
 GitHub read-back of the intended PR as `merged=true` (or `state=MERGED` with actual
 `mergedAt`) and its real merge commit SHA before claiming a merge. Record `MERGE_SHA`,
-the pre-merge target facts, and the live merged PR head. The PR's original head SHA
+the pre-merge target facts, and the live merged PR head as `MERGED_PR_HEAD` (H1). The PR's original head SHA
 must not be substituted for an unobserved merge SHA.
 
 ## Step 6 — Adopt the merged selected default branch
@@ -697,6 +701,19 @@ The two proven disposable ignored launch copies and every exact listed tree foll
 
 ### 9a — Ordinary lifecycle attempt
 
+For ordinary cleanup, the authorized set is the independently saved `TASK_INITIAL_HEAD` (H0),
+if present for this exact PR, and the verified `MERGED_PR_HEAD` (H1) from Step 5 (or the
+verified per-member train read-back). For a train member use its own original authorized head
+from the Task stanza; never reuse another member's values. If no separately authorized Task head
+exists for this PR, leave `TASK_INITIAL_HEAD` unset and only H1 qualifies. Never derive H0 from `WT_INITIAL_HEAD` or the actual
+associated branch OID. Compare both observed values (where present) with that set. An observed
+worktree tip or associated OID outside H0/H1 is a refusal: preserve the tree and ref, do not
+remove launch copies, detach the tree or CAS-delete the ref, and report `CLEANUP_BLOCKED` /
+`operationally_incomplete` with the exact path/ref, observed and authorized OIDs, owner and
+next safe action (the branch owner preserves/reconciles the unpushed work; the orchestrator
+obtains fresh authorized cleanup admission). This is the ordinary path, not Step 9b's separate
+explicit direct-user override.
+
 Run the normal dry-run for selected-target census and diagnostics:
 
 ```bash
@@ -705,7 +722,7 @@ node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
   --repo-root REPO \
   --worktree "$WT" \
   --pr "$P" \
-  --expected-head "$WT_INITIAL_HEAD" \
+  --expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}" \
   --expected-branch "$SAVED_BRANCH" \
   --json
 ```
@@ -773,16 +790,23 @@ Never override a real GitHub/OS permission failure or ambiguous destructive targ
 
 ### 9c — Ordinary apply path
 
-When the dry-run is eligible, run the same lifecycle command with `--apply`.
-Its internal quiescence, discard-manifest, removal, branch-CAS and dual read-back
+When the dry-run is eligible, re-read the selected tip and associated ref/OID and revalidate
+against the same independently authorized H0/H1 set from 9a. If either is outside the set,
+preserve the tree and ref and report the same exact residual; do not apply. Otherwise run
+the same lifecycle command with `--apply`, retaining `--expected-head "${TASK_INITIAL_HEAD:-$MERGED_PR_HEAD}"`.
+Never substitute an observed tip/OID. Its internal quiescence, discard-manifest, removal, branch-CAS and dual read-back
 remain the preferred path. Only direct-user authority permits Step 9b after refusal; otherwise report the
 residual and the owning orchestrator's next safe action.
 
 ### Final selected-target worktree and branch read-back
 
-Capture the actual selected worktree initial head as `WT_INITIAL_HEAD`, its associated
-local ref and expected OID before detachment. Ordinary cleanup uses the existing
+Retain the actual selected worktree initial head `WT_INITIAL_HEAD`, its associated
+local ref and captured expected OID from before detachment as evidence only. Ordinary and
+listed cleanup use the same independently authorized H0/H1 set from 9a and the existing
 `branchDecision()` proof of authorized H0/H1, merged PR and exclusive branch ownership.
+An outside-set observed worktree tip or associated branch OID preserves the tree and ref:
+report the exact `CLEANUP_BLOCKED` / `operationally_incomplete` residual with owner and next
+action as in 9a; final read-back cannot authorize it or retry removal/CAS using a new OID.
 Detach from every worktree before compare-and-delete; revalidate proof and captured OID.
 The final observed state controls completion.
 Do not delete a branch still attached to a worktree. If an actual associated
@@ -934,9 +958,10 @@ node --experimental-strip-types scripts/worktree-lifecycle/merge-cleanup.ts \
   --worktree "$LISTED_1" --worktree "$LISTED_2"
 ```
 
-`TASK_INITIAL_HEAD` is the original Task-authorized head; omit `--expected-head` if no
+`TASK_INITIAL_HEAD` is the original Task-authorized head for this PR; omit `--expected-head` if no
 such saved authorization exists (only merged H1 then qualifies). Never derive it from the
-listed tree itself. `ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
+listed tree itself. As in 9a/9c, an outside-set observed tip or associated OID preserves that
+tree and ref with the exact residual, owner and next safe action; other eligible listed trees continue. `ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
 command removes the listed trees, reuses the existing branchDecision proof, CAS-deletes
 only detached captured refs, and reads back Git, Orca, directories, holders, panes and refs
 before delivering one line with
