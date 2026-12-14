@@ -2194,7 +2194,29 @@ async function runLaunch(
   }
   if (!providerMode && !input.existingTerminal && terminal) {
     const attachment = await deps.readTerminalAttachment(prepared.value, terminal.identity);
-    if (attachment.status !== 'attached') return continued(input, 'supervised_start', {
+    // After native start and assignment publication, visibility is diagnostic for
+    // numbered non-merge launches. Only exact active current-Dispatch evidence
+    // can supersede a missing attachment; contradictory identity or explicit
+    // terminal failure remains a refusal.
+    const assignment = supervised.assignment;
+    const visibilityOnly = attachment.status === 'unverified' && [
+      'terminal_show_missing', 'terminal_show_orphaned', 'terminal_show_orphaned_unknown',
+      'terminal_list_unavailable', 'terminal_list_missing', 'terminal_list_orphaned',
+      'terminal_readback_unavailable',
+    ].includes(attachment.reason);
+    const observed = visibilityOnly && input.workClass !== 'merge' && input.issueNumber
+      && deps.assignmentStoreFile && assignment.issueNumber === input.issueNumber
+      && assignment.projectId === projectId && assignment.repository === resources.repository
+      && assignment.taskId === taskId && assignment.bindingKey === dispatchId
+      && assignment.role === (input.workClass === 'manager' ? 'orchestrator' : 'worker')
+      && assignment.kind === 'local' && assignment.provider === deps.adapter.id
+      ? observeCurrentWorkerAssignmentLifecycle({
+        file: deps.assignmentStoreFile, expected: assignment, adapter: deps.adapter,
+      }) : null;
+    const exactActive = observed?.status === 'active'
+      && sameIdentity(observed.worker.identity, terminal.identity)
+      && observed.worker.workspacePath === prepared.value.path;
+    if (attachment.status !== 'attached' && !exactActive) return continued(input, 'supervised_start', {
       cause: 'terminal_attachment_lost_after_start', actor: 'orchestrator',
       evidence: { taskId, dispatchId, terminalId: terminal.identity.id, terminalGeneration: terminal.identity.generation,
         attachment: attachment.reason },

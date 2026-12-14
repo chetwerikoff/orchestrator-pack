@@ -9416,7 +9416,65 @@ describe('Issue #2863 new terminal native attachment before Dispatch and before 
       expect(worktree).toHaveBeenCalledTimes(1);
     });
 
-  it('a post-cleanup attachment loss reports the started Dispatch instead of ready', async () => {
+  it.each(['active', 'live_unready', 'wrong-generation', 'wrong-workspace', 'gone'] as const)(
+    'Class A AC2 live after attachment loss: %s', async (kind) => {
+      const root = mkdtempSync(join(tmpdir(), 'opk-2972-ac2-'));
+      try {
+        const file = resolveWorkerAssignmentStorePath('orchestrator-pack', { ...process.env, OPK_BASE_DIR: root });
+        const launch = launchInput();
+        const spawn = vi.fn();
+        const start = vi.fn();
+        const cleanup = vi.fn();
+        const observedWorker = kind === 'wrong-generation'
+          ? { ...worker, identity: { ...worker.identity, generation: 'replaced' } }
+          : kind === 'wrong-workspace' ? { ...worker, workspacePath: '/tmp/foreign-worktree' } : worker;
+        const nativeRead = vi.fn(() => ({ status: 'ok', value: kind === 'live_unready'
+          ? { kind: 'live_unready', identity: worker.identity }
+          : kind === 'gone' ? { kind: 'gone', evidence: 'producer_exact_absence' }
+            : { kind: 'active', worker: observedWorker } }));
+        const adapter = runtimeAdapter({ onSpawn: spawn });
+        Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: nativeRead });
+        const answers: TerminalAttachment[] = [
+          { status: 'attached' }, { status: 'unverified', reason: 'terminal_show_orphaned' },
+        ];
+        const result = await runSupervisedTaskLaunchAssistant(launch, {
+          ...deps({ adapter, readTerminalAttachment: async () => answers.shift()! }),
+          assignmentStoreFile: file,
+          readCurrentAssignment: (issue) => observeSelectedIssueAssignment(
+            file, issue, 'orchestrator-pack', 'chetwerikoff/orchestrator-pack'),
+          captureLaunchShells: async () => [{ handle: 'creation-shell', incarnationId: 'shell-1' }],
+          cleanupLaunchShells: async () => { cleanup(); },
+          runSupervisedStart: async (request) => {
+            start(request.orcaArgs);
+            const published = await publishCurrentWorkerAssignment({
+              file, projectId: 'orchestrator-pack', repository: 'chetwerikoff/orchestrator-pack',
+              issueNumber: 1479, taskId: 'task-1', bindingKey: 'dispatch-1',
+              role: 'worker', kind: 'local', provider: 'orca',
+            });
+            if (!published.ok) throw new Error('assignment publication failed');
+            return { ...readyStart('task-1'), assignment: published.assignment };
+          },
+        });
+        expect(spawn).toHaveBeenCalledTimes(1);
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(cleanup).toHaveBeenCalledTimes(1);
+        expect(nativeRead).toHaveBeenCalledTimes(1);
+        expect(nativeRead).toHaveBeenCalledWith({ provider: 'orca', bindingKey: 'dispatch-1' }, { timeoutMs: 5_000 });
+        expect(result.resources).toMatchObject({
+          taskId: 'task-1', dispatchId: 'dispatch-1', worktreeId: 'repo::exact-worktree',
+          worktreePath: worker.workspacePath, terminal: worker.identity,
+        });
+        expect(observeSelectedIssueAssignment(file, 1479, 'orchestrator-pack', 'chetwerikoff/orchestrator-pack'))
+          .toMatchObject({ taskId: 'task-1', bindingKey: 'dispatch-1', role: 'worker' });
+        if (kind === 'active') {
+          expect(result).toMatchObject({ outcome: 'ready', supervisedStart: { assignmentBound: true } });
+        } else {
+          expect(result).toMatchObject({ outcome: 'continue', observedCause: 'terminal_attachment_lost_after_start' });
+        }
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+
+  it('a post-cleanup attachment loss without current native proof reports the started Dispatch instead of ready', async () => {
     const start = vi.fn();
     const answers: TerminalAttachment[] = [{ status: 'attached' }, { status: 'unverified', reason: 'terminal_show_orphaned' }];
     const result = await runSupervisedTaskLaunchAssistant(launchInput(), {
