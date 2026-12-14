@@ -313,6 +313,7 @@ export async function admitCurrentWorkerAssignmentReplacement(input: {
   readonly timeoutMs?: number;
   readonly observationWindowMs?: number;
   readonly requestedTerminalId?: string;
+  readonly expectedWorktreeId?: string;
   readonly env?: NodeJS.ProcessEnv;
   /** Only a read-only producer witness; queried under the exact assignment fence. */
   readonly proveTerminalGone?: (expected: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
@@ -394,11 +395,15 @@ export async function admitCurrentWorkerAssignmentReplacement(input: {
       const lifecycle = observeCurrentWorkerAssignmentLifecycle({
         file: input.file, expected: input.expected, adapter: input.adapter, timeoutMs: input.timeoutMs,
       });
-      if (lifecycle.status === 'target_unresolved' || lifecycle.status === 'gone') {
+      const unreleasedTerminal = lifecycle.status === 'terminal' && lifecycle.released === false;
+      if (lifecycle.status === 'target_unresolved' || lifecycle.status === 'gone' || unreleasedTerminal) {
         const evidence = await input.proveTerminalGone(input.expected);
         if (evidence?.workerAbsent === true
           && evidence.taskId === input.expected.taskId
           && evidence.dispatchId === input.expected.bindingKey
+          && (input.expectedWorktreeId === undefined || evidence.worktreeId === input.expectedWorktreeId)
+          && (!unreleasedTerminal || (typeof evidence.worktreeId === 'string' && Boolean(evidence.worktreeId.trim())
+            && typeof evidence.priorTerminalId === 'string' && Boolean(evidence.priorTerminalId.trim())))
           && ['failed', 'abandoned', 'cancelled', 'done', 'completed'].includes(evidence.dispatchState)
           && (evidence.priorTerminalId === undefined
             || (typeof evidence.priorTerminalId === 'string' && Boolean(evidence.priorTerminalId.trim())))) {
