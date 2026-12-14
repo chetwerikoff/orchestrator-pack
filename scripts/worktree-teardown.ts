@@ -23,7 +23,8 @@ import {
   WORKTREE_TEARDOWN_RUNTIME_PROFILE as RUNTIME,
   type RuntimeCommand,
 } from './worktree-teardown-runtime-profile.ts';
-import { removeIdenticalLaunchCopies, type LaunchCopyResult } from './worktree-lifecycle/launch-copies.ts';
+import { inspectLaunchCopies, removeLaunchCopies, type GitRunner, type LaunchCopyResult } from './worktree-lifecycle/launch-copies.ts';
+import { parseGitWorktreePorcelain } from './worktree-lifecycle/core.ts';
 import { collectProcessSnapshots, unrelatedWorktreeIdentities, missingWorktreePaths, type ProcIo } from './worktree-lifecycle/operations.ts';
 
 export type PostMergeTeardownOutcome =
@@ -176,7 +177,7 @@ interface ProcessEffects {
   readonly unreadableFd: number;
 }
 
-interface BranchDecision {
+export interface BranchDecision {
   readonly decision: 'deleted' | 'not-present' | 'not-applicable' | 'refused';
   readonly expectedOid?: string;
   readonly observedOid?: string;
@@ -518,6 +519,7 @@ function readTargetIdentity(
   });
   if (detached) {
     if (branchResult.ok) throw new TypeError('target is branch-bound but detached mode was authorized');
+    if (branchResult.outcome !== 'exit' || branchResult.exitCode !== 1) throw new TypeError('detached target branch state is unverified');
     return {
       path: target,
       repositoryRoot,
@@ -614,6 +616,12 @@ function proveMergedPr(
   });
   if (!adopted.ok || adopted.exitCode !== 0) {
     throw new TypeError(`PR merge result is not adopted by current origin/${defaultBranch}`);
+  }
+  const primaryAdopted = runner({
+    command: 'git', args: ['-C', repositoryRoot, 'merge-base', '--is-ancestor', normalizedMerge, 'HEAD'],
+  });
+  if (!primaryAdopted.ok || primaryAdopted.exitCode !== 0) {
+    throw new TypeError('PR merge result is not adopted by the selected primary HEAD');
   }
   return info;
 }
@@ -717,7 +725,8 @@ function dirtyStatus(runner: CommandRunner, target: string): boolean {
   const result = runner({
     command: 'git', args: ['-C', target, 'status', '--porcelain', '--untracked-files=all'],
   });
-  return result.ok && result.stdout.length > 0;
+  if (!result.ok) throw new TypeError('selected target tracked state is unverified');
+  return result.stdout.length > 0;
 }
 
 function proveTarget(
@@ -749,6 +758,14 @@ function proveTarget(
     input.finalPrHead,
   );
   const inventory = inventorySnapshot(runner, input.repositoryRoot, input.target);
+  const gitRows = parseGitWorktreePorcelain(inventory.gitWorktreesRaw);
+  const selected = gitRows.filter(row => row.path === input.target);
+  if (gitRows[0]?.path !== input.repositoryRoot || selected.length !== 1
+    || selected[0]!.prunable || selected[0]!.headSha !== identity.head
+    || (selected[0]!.branchName ?? null) !== identity.branch
+    || selected[0]!.detached !== (identity.mode === 'detached-confirmed')) {
+    throw new TypeError('selected Git worktree binding is missing or ambiguous; owner must reconcile exact identity');
+  }
   validateRuntimeIdentity(input.classification, inventory, identity, input.pr, heads);
   const ownership = proveBranchOwnership(
     runner,
@@ -1042,39 +1059,106 @@ function quiesceTerminals(
   };
 }
 
-function branchDecision(
-  runner: CommandRunner,
-  proof: ProofSnapshot,
-  authorizedHeads: ReadonlySet<string>,
-  pr: number,
-): BranchDecision {
-  const branch = proof.identity.branch;
-  if (!branch) return { decision: 'not-applicable', reason: 'target is detached' };
-  const ref = `refs/heads/${branch}`;
+/** Captured before detachment, never reconstructed from a later current ref. */
+export interface BranchCleanupBinding {
+  readonly repositoryRoot: string;
+  readonly branch: string | null;
+  readonly expectedOid: string | null;
+  readonly authorizedHeads: ReadonlySet<string>;
+  readonly pr: number;
+  readonly finalPrHead: string;
+}
+
+function readBranchOid(runner: CommandRunner, repositoryRoot: string, branch: string): string | null {
   const current = runner({
-    command: 'git', args: ['-C', proof.identity.repositoryRoot, 'rev-parse', '--verify', ref],
+    command: 'git', args: ['-C', repositoryRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`],
   });
-  if (!current.ok) return { decision: 'not-present', reason: 'local branch ref is already absent' };
-  const oid = normalizeSha(current.stdout.trim(), 'branch ref');
-  if (!authorizedHeads.has(oid)) {
-    return { decision: 'refused', observedOid: oid, reason: 'branch moved outside the authorized H0/H1 set' };
+  if (current.ok) return normalizeSha(current.stdout.trim(), 'branch ref');
+  if (current.outcome === 'exit' && current.exitCode === 1) return null;
+  throw new TypeError('local branch ref lookup failed; owner must verify the exact ref');
+}
+
+function captureBranchOid(
+  runner: CommandRunner,
+  identity: TargetIdentity,
+  authorizedHeads: ReadonlySet<string>,
+): string | null {
+  if (!identity.branch) return null;
+  const oid = readBranchOid(runner, identity.repositoryRoot, identity.branch);
+  if (!oid || !authorizedHeads.has(oid) || oid !== identity.head) {
+    throw new TypeError(`branch ${identity.branch} OID ${oid ?? '<absent>'} disagrees with the target or is outside the authorized H0/H1 set; owner must reconcile the ref`);
   }
-  const prInfo = proveMergedPr(
-    runner,
-    proof.identity.repositoryRoot,
-    pr,
-    normalizeSha(proof.pr.headRefOid, 'final PR head'),
-  );
-  if (!proveBranchOwnership(runner, proof.identity.repositoryRoot, pr, prInfo, branch)) {
-    return { decision: 'refused', observedOid: oid, reason: 'branch ownership is no longer exclusive' };
+  return oid;
+}
+
+/** The listed path uses the same exact Git, merged-PR, adoption and branch-ownership proof. */
+export function proveListedCleanupTarget(
+  runner: CommandRunner,
+  input: {
+    readonly repositoryRoot: string;
+    readonly target: string;
+    readonly pr: number;
+    readonly mergeSha: string;
+    readonly initialHead?: string;
+    readonly branch: string | null;
+    readonly detached: boolean;
+  },
+): { readonly head: string; readonly binding: BranchCleanupBinding } {
+  const live = readPr(runner, input.repositoryRoot, input.pr);
+  const finalPrHead = live.headRefOid;
+  const prInfo = proveMergedPr(runner, input.repositoryRoot, input.pr, finalPrHead);
+  if (normalizeSha(input.mergeSha, 'bound merge SHA') !== prInfo.mergeCommit?.oid?.toLowerCase()) {
+    throw new TypeError('live merged PR commit differs from the bound merge SHA');
   }
-  const deleted = runner({
-    command: 'git',
-    args: ['-C', proof.identity.repositoryRoot, 'update-ref', '-d', ref, oid],
+  const authorizedHeads = new Set([
+    finalPrHead,
+    ...(input.initialHead ? [normalizeSha(input.initialHead, 'Task-authorized H0')] : []),
+  ]);
+  const identity = readTargetIdentity(runner, input.repositoryRoot, input.target, input.branch, input.detached, authorizedHeads);
+  if (identity.primaryCheckout !== input.repositoryRoot) throw new TypeError('selected primary checkout identity mismatch');
+  if (!proveBranchOwnership(runner, input.repositoryRoot, input.pr, prInfo, identity.branch)) {
+    throw new TypeError('target branch ownership is not exclusive; owner must resolve the binding');
+  }
+  const expectedOid = captureBranchOid(runner, identity, authorizedHeads);
+  return { head: identity.head, binding: {
+    repositoryRoot: input.repositoryRoot, branch: identity.branch, expectedOid, authorizedHeads,
+    pr: input.pr, finalPrHead,
+  } };
+}
+
+export function branchDecision(runner: CommandRunner, binding: BranchCleanupBinding): BranchDecision {
+  const { repositoryRoot, branch, expectedOid, authorizedHeads, pr, finalPrHead } = binding;
+  if (!branch) return { decision: 'not-applicable', reason: 'target is detached' };
+  const refused = (reason: string, observedOid?: string): BranchDecision => ({
+    decision: 'refused', ...(expectedOid ? { expectedOid } : {}), ...(observedOid ? { observedOid } : {}),
+    reason: `local branch ${branch}: ${reason}; next: branch owner reconciles the exact ref`,
   });
-  return deleted.ok
-    ? { decision: 'deleted', expectedOid: oid, observedOid: oid, reason: 'expected-OID compare-and-delete succeeded' }
-    : { decision: 'refused', expectedOid: oid, observedOid: oid, reason: 'expected-OID compare-and-delete refused' };
+  if (!expectedOid || !authorizedHeads.has(expectedOid)) return refused('captured OID is absent or outside authorized H0/H1');
+  try {
+    const prInfo = proveMergedPr(runner, repositoryRoot, pr, finalPrHead);
+    if (!proveBranchOwnership(runner, repositoryRoot, pr, prInfo, branch)) {
+      return refused('branch ownership is no longer exclusive');
+    }
+    const raw = runChecked(runner, {
+      command: 'git', args: ['-C', repositoryRoot, 'worktree', 'list', '--porcelain'],
+    }, 'branch detachment inventory');
+    const rows = parseGitWorktreePorcelain(raw);
+    if (rows.length === 0 || !rows.some((row) => row.path === repositoryRoot)) {
+      return refused('repository worktree inventory is unverified');
+    }
+    if (rows.some((row) => row.branchName === branch)) return refused('branch remains attached to a worktree');
+    const current = readBranchOid(runner, repositoryRoot, branch);
+    if (!current) return { decision: 'not-present', expectedOid, reason: 'captured local branch ref is already absent' };
+    if (current !== expectedOid) return refused('branch moved since pre-detach capture', current);
+    const ref = `refs/heads/${branch}`;
+    const deleted = runner({ command: 'git', args: ['-C', repositoryRoot, 'update-ref', '-d', ref, expectedOid] });
+    const after = readBranchOid(runner, repositoryRoot, branch);
+    return deleted.ok && !after
+      ? { decision: 'deleted', expectedOid, observedOid: current, reason: 'expected-OID compare-and-delete and absence confirmed' }
+      : refused('expected-OID compare-and-delete refused or ref absence unverified', after ?? current);
+  } catch (error) {
+    return refused(error instanceof Error ? error.message : String(error));
+  }
 }
 
 function removeTarget(
@@ -1113,6 +1197,14 @@ function removeTarget(
   };
 }
 
+function pathAbsent(path: string): boolean {
+  try { lstatSync(path); return false; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
 function readback(
   runner: CommandRunner,
   repositoryRoot: string,
@@ -1120,8 +1212,11 @@ function readback(
   unrelatedBefore: ReadonlyMap<string, string>,
 ): NonNullable<PostMergeTeardownReport['readback']> {
   const snapshot = inventorySnapshot(runner, repositoryRoot, target);
-  const gitAbsent = gitWorktreeRows(snapshot.gitWorktreesRaw).every((row) => row.path !== target);
-  const orcaAbsent = snapshot.targetRuntimeRows.length === 0;
+  const gitRows = parseGitWorktreePorcelain(snapshot.gitWorktreesRaw);
+  if (gitRows[0]?.path !== repositoryRoot) throw new TypeError('read-back Git repository inventory unverified');
+  const gitAbsent = gitRows.every((row) => row.path !== target);
+  const orcaAbsent = snapshot.targetRuntimeRows.length === 0
+    && snapshot.targetAgentRows.length === 0 && snapshot.targetTerminals.length === 0;
   return {
     gitAbsent,
     orcaAbsent,
@@ -1208,10 +1303,22 @@ export async function runPostMergeTeardown(
     classification: args.classification!,
   };
 
-  if (!existsSync(target)) {
+  const caller = existingRealpath(process.cwd()) ?? normalizePath(process.cwd());
+  if (target === repositoryRoot || caller === target || caller.startsWith(`${target}/`)) {
+    return { ...report, repositoryRoot, worktree: target, error: 'primary or own active checkout is not a cleanup target; owner must resolve another exact target' };
+  }
+  const git: GitRunner = (gitArgs) => {
+    const run = runner({ command: 'git', args: gitArgs });
+    return { ok: run.ok, stdout: run.stdout, stderr: run.stderr };
+  };
+  if (pathAbsent(target)) {
     try {
       const rb = readback(runner, repositoryRoot, target, inventorySnapshot(runner, repositoryRoot, target).unrelatedIdentities);
-      if (rb.gitAbsent && rb.orcaAbsent) {
+      const branch = expectedBranch ? readBranchOid(runner, repositoryRoot, expectedBranch) : null;
+      if (branch) return { ...report, repositoryRoot, worktree: target, readback: rb,
+        error: `absent tree has surviving bound ref ${expectedBranch} at ${branch}; next: owner proves its pre-detach OID before cleanup` };
+      if (rb.gitAbsent && rb.orcaAbsent && selectedProcesses(processDependencies.processCensus(target), target).length === 0) {
+        proveMergedPr(runner, repositoryRoot, args.pr!, finalPrHead);
         return { ...report, repositoryRoot, worktree: target, outcome: 'already_absent', readback: rb };
       }
     } catch {
@@ -1221,8 +1328,10 @@ export async function runPostMergeTeardown(
   }
 
   let first: ProofSnapshot;
+  let capturedOid: string | null;
   try {
     first = proveTarget(runner, binding);
+    capturedOid = captureBranchOid(runner, first.identity, authorizedHeads);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const unsupported = message.includes('capture-prove worktree rm');
@@ -1251,8 +1360,12 @@ export async function runPostMergeTeardown(
     dirty: first.dirty,
     activeOrInterrupted: first.activeOrInterrupted,
   } as const;
+  if (first.dirty) return { ...report, repositoryRoot, worktree: target, preflight,
+    error: 'selected target has uncommitted or untracked work; next: owner preserves/reconciles work before cleanup' };
   if (!args.apply) {
     try {
+      const copies = inspectLaunchCopies(target, git);
+      if (copies.preserved.length > 0) throw new TypeError(`launch copy unverified: ${copies.preserved.map((item) => `${item.path} (${item.reason})`).join(', ')}`);
       const dryManifest = captureManifest(runner, now, {
         repositoryRoot,
         target,
@@ -1326,46 +1439,16 @@ export async function runPostMergeTeardown(
     };
   }
 
-  // Launch copies (.env, discuss-with-gpt local config): identical to the primary checkout's copy they
-  // go with the tree; differing or unverified ones are never force-deleted, so removal is deferred.
-  let launchCopies: LaunchCopyResult;
-  try {
-    launchCopies = removeIdenticalLaunchCopies(target, repositoryRoot, (gitArgs) => {
-      const run = runner({ command: 'git', args: gitArgs });
-      return { ok: run.ok, stdout: run.stdout, stderr: run.stderr };
-    });
-  } catch (error) {
-    return {
-      ...report,
-      repositoryRoot,
-      worktree: target,
-      outcome: 'quiesced_cleanup_deferred',
-      preflight,
-      terminals,
-      processes,
-      effects,
-      error: `launch-copy check failed, tree preserved: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-  if (launchCopies.removed.length > 0) effects.push(`identical launch copies removed: ${launchCopies.removed.join(', ')}`);
-  if (launchCopies.preserved.length > 0) {
-    return {
-      ...report,
-      repositoryRoot,
-      worktree: target,
-      outcome: 'quiesced_cleanup_deferred',
-      preflight,
-      terminals,
-      processes,
-      effects,
-      launchCopies,
-      error: `launch copy preserved, tree not removed: ${launchCopies.preserved.map((item) => `${item.path} (${item.reason})`).join(', ')}`,
-    };
-  }
-
   let fresh: ProofSnapshot;
   try {
     fresh = proveTarget(runner, binding);
+    if (fresh.dirty || fresh.activeOrInterrupted || fresh.inventory.targetTerminals.length > 0
+      || selectedProcesses(processDependencies.processCensus(target), target).length > 0) {
+      throw new TypeError('selected target is dirty or not quiesced; next: owner reconciles the work or live holder');
+    }
+    if (captureBranchOid(runner, fresh.identity, authorizedHeads) !== capturedOid) {
+      throw new TypeError('selected branch changed since capture; next: owner reconciles the exact ref');
+    }
   } catch (error) {
     return {
       ...report,
@@ -1405,6 +1488,9 @@ export async function runPostMergeTeardown(
     if (!sameManifest(firstManifest, secondManifest)) {
       throw new TypeError('final discard manifest changed between consecutive post-quiescence captures');
     }
+    if (secondManifest.entries.some((entry) => entry.category !== 'ignored')) {
+      throw new TypeError('selected target has uncommitted or untracked work; next: owner preserves/reconciles work before cleanup');
+    }
     manifest = secondManifest;
   } catch (error) {
     return {
@@ -1425,6 +1511,9 @@ export async function runPostMergeTeardown(
     if (
       finalProof.identity.head !== manifest.targetHead
       || finalProof.identity.branch !== manifest.branch
+      || finalProof.dirty || finalProof.activeOrInterrupted || finalProof.inventory.targetTerminals.length > 0
+      || selectedProcesses(processDependencies.processCensus(target), target).length > 0
+      || captureBranchOid(runner, finalProof.identity, authorizedHeads) !== capturedOid
     ) {
       throw new TypeError('target identity changed after final discard manifest capture');
     }
@@ -1444,12 +1533,44 @@ export async function runPostMergeTeardown(
     };
   }
 
+  // Only after exact identity, authorized head/ref, clean tracked state, quiescence and stable manifest proof.
+  let launchCopies: LaunchCopyResult;
+  try {
+    launchCopies = removeLaunchCopies(target, git);
+    if (launchCopies.preserved.length > 0) return { ...report, repositoryRoot, worktree: target,
+      outcome: 'quiesced_cleanup_deferred', preflight, terminals, processes, manifest, effects, launchCopies,
+      error: `launch copy preserved, tree not removed: ${launchCopies.preserved.map((item) => `${item.path} (${item.reason})`).join(', ')}; next: owner reconciles the path` };
+    if (launchCopies.removed.length > 0) effects.push(`launch copies removed: ${launchCopies.removed.join(', ')}`);
+    const afterCopies = proveTarget(runner, binding);
+    if (afterCopies.dirty || afterCopies.activeOrInterrupted || afterCopies.inventory.targetTerminals.length > 0
+      || selectedProcesses(processDependencies.processCensus(target), target).length > 0
+      || captureBranchOid(runner, afterCopies.identity, authorizedHeads) !== capturedOid) {
+      throw new TypeError('selected target changed after launch-copy removal; owner reconciles the exact residual');
+    }
+    const afterManifest = captureManifest(runner, now, { repositoryRoot, target, pr: args.pr!, identity: afterCopies.identity });
+    const expectedEntries = manifest.entries.filter((entry) => !(entry.category === 'ignored' && launchCopies.removed.includes(entry.path)));
+    if (afterManifest.targetHead !== manifest.targetHead || afterManifest.branch !== manifest.branch
+      || stable(afterManifest.entries) !== stable(expectedEntries)) {
+      throw new TypeError('discard manifest changed after launch-copy removal; owner reconciles the exact residual');
+    }
+    fresh = afterCopies;
+  } catch (error) {
+    return { ...report, repositoryRoot, worktree: target, outcome: 'quiesced_cleanup_deferred',
+      preflight, terminals, processes, manifest, effects, error: error instanceof Error ? error.message : String(error) };
+  }
   const removal = removeTarget(runner, fresh, args.classification!);
   effects.push(`${removal.method} worktree removal attempted`);
-  const branchDeletion = branchDecision(runner, fresh, authorizedHeads, args.pr!);
-  if (branchDeletion.decision === 'deleted') effects.push('local branch deleted by expected-OID CAS');
   const rb = readback(runner, repositoryRoot, target, first.inventory.unrelatedIdentities);
-  const complete = rb.gitAbsent && rb.orcaAbsent && rb.unrelatedInventoryStable;
+  const directoryAbsent = pathAbsent(target);
+  const holdersAbsent = selectedProcesses(processDependencies.processCensus(target), target).length === 0;
+  const treeAbsent = rb.gitAbsent && rb.orcaAbsent && directoryAbsent && holdersAbsent;
+  const branchDeletion: BranchDecision = treeAbsent
+    ? branchDecision(runner, { repositoryRoot, branch: fresh.identity.branch, expectedOid: capturedOid,
+      authorizedHeads, pr: args.pr!, finalPrHead })
+    : { decision: 'refused', ...(capturedOid ? { expectedOid: capturedOid } : {}),
+      reason: `selected target or holder remains; preserve ${fresh.identity.branch ?? 'detached target'}; next: owner reconciles the residual` };
+  if (branchDeletion.decision === 'deleted') effects.push('local branch deleted by expected-OID CAS');
+  const complete = treeAbsent && rb.unrelatedInventoryStable && branchDeletion.decision !== 'refused';
   return {
     ...report,
     repositoryRoot,
@@ -1459,11 +1580,12 @@ export async function runPostMergeTeardown(
     terminals,
     processes,
     manifest,
+    launchCopies,
     removal,
     branchDeletion,
     readback: rb,
     effects,
-    ...(!complete ? { error: `dual post-effect read-back: ${!rb.gitAbsent || !rb.orcaAbsent ? 'selected target still present; ' : ''}missing pre-existing unrelated worktrees: ${rb.missingUnrelatedPaths.join(', ') || 'none'}` } : {}),
+    ...(!complete ? { error: `post-effect read-back: ${!treeAbsent ? 'selected tree, directory, pane or holder still present; ' : ''}${branchDeletion.decision === 'refused' ? `${branchDeletion.reason}; ` : ''}missing pre-existing unrelated worktrees: ${rb.missingUnrelatedPaths.join(', ') || 'none'}` } : {}),
   };
 }
 

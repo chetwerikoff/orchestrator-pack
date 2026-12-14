@@ -413,7 +413,7 @@ orca terminal list --json
 
 For an ordinary orchestrator-issued Task, bind the selected repository and base ref to the
 Task and verify them against the live PR. Save the Task's authorized full PR head as
-`SAVED_HEAD` before any effect. The fresh live PR head must equal it. On a mismatch,
+`SAVED_HEAD` before any effect (also retain the original authorized `TASK_INITIAL_HEAD`). The fresh live PR head must equal it. On a mismatch,
 report the saved and observed SHA and return to the coordinator for fresh admission before
 any status or merge mutation. Change `SAVED_HEAD` only after the existing expressly
 permitted default-branch head update and full revalidation, never by adopting an
@@ -425,7 +425,7 @@ Resolve the absolute merged-PR non-primary worktree path `WT` in the same reposi
 separately from the primary checkout and the merging manager's own active worktree. Bind it
 from exact Git/Orca/repository/PR identity, not a name or heuristic. If already absent,
 require an established exact target binding and prove its absence in final inventories;
-do not invent a deleted target. Save the actual live head and branch/detached state,
+do not invent a deleted target. Save the actual live worktree head as `WT_INITIAL_HEAD` and branch/detached state,
 the actual associated local branch/OID where present, and the PR's source remote/ref.
 An ambiguous target or a manager-owned worktree presented as `WT` remains a real
 identity blocker with the next action to resolve the exact target.
@@ -694,7 +694,7 @@ completion condition. No actor claims that teardown occurred without observing i
 
 ### 9-pre — Launch copies and listed trees
 
-Identical ignored launch copies and every exact listed tree follow
+The two proven disposable ignored launch copies and every exact listed tree follow
 [Launch copies and listed-tree cleanup](#launch-copies-and-listed-tree-cleanup) below.
 
 ### 9a — Ordinary lifecycle attempt
@@ -707,7 +707,7 @@ node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
   --repo-root REPO \
   --worktree "$WT" \
   --pr "$P" \
-  --expected-head "$SAVED_HEAD" \
+  --expected-head "$WT_INITIAL_HEAD" \
   --expected-branch "$SAVED_BRANCH" \
   --json
 ```
@@ -715,7 +715,9 @@ node --experimental-strip-types scripts/worktree-lifecycle/cli.ts \
 Use `--detached` for a saved detached target. Retain its exact-target classification,
 disagreeing fields, processes, terminals and errors. `cleanup_eligible` or
 `already_absent` permits the ordinary path; `already_absent` alone does not
-prove associated branch cleanup.
+prove associated branch cleanup. A lifecycle `cleanup_complete` is also insufficient if
+its embedded `standardTeardown` reports a refused branch, missing directory/pane/process
+read-back or another selected-target residual: follow the final exact-ref read-back below.
 
 `cleanup_deferred`, `quiesced_cleanup_deferred`,
 `unsupported_runtime_preflight`, and `task_degraded` are diagnostics, not
@@ -788,8 +790,11 @@ report a surviving target with the owning orchestrator's next safe action.
 
 ### Final selected-target worktree and branch read-back
 
-Either safe ordering of selected worktree removal and local-branch
-compare-and-delete is valid; the final observed state controls completion.
+Capture the actual selected worktree initial head as `WT_INITIAL_HEAD`, its associated
+local ref and expected OID before detachment. Ordinary cleanup uses the existing
+`branchDecision()` proof of authorized H0/H1, merged PR and exclusive branch ownership.
+Detach from every worktree before compare-and-delete; revalidate proof and captured OID.
+The final observed state controls completion.
 Do not delete a branch still attached to a worktree. If an actual associated
 local branch remains after safe detachment, delete it only using its captured
 expected-old-OID compare-and-delete:
@@ -808,7 +813,8 @@ remote branch safely is a reported residual, not a claim of deletion.
 
 Finally, read back Git worktrees, Orca worktrees, selected terminals/processes,
 associated local and remote branch refs, and the selected primary checkout.
-Require the exact `WT` absent and each actually associated branch cleaned
+Require the exact `WT` and each selected listed tree absent from Git and Orca, its
+directory, exact panes and process holders absent, and each actually associated branch cleaned
 (where present), with no primary/sibling damage. A global fleet
 `task_degraded` warning can be reported separately but is not itself a
 fourth completion fact. An actual surviving selected worktree/ref, ambiguous
@@ -902,24 +908,27 @@ or read-back succeeded without corresponding remote/runtime evidence.
 
 ## Launch copies and listed-tree cleanup
 
-**Launch copies.** Ignored `.env` and `.claude/skills/discuss-with-gpt/local.config.json`
-inside a worktree to be removed are launch copies when they are byte-identical to the same
-file in `PRIMARY_ROOT`. Remove identical copies together with their selected tree, before the
-lifecycle ignored-data gate runs. This applies to the selected `WT` first: before Step 9a
-run `merge-cleanup.ts --launch-copies-only --repo-root REPO --primary-root "$PRIMARY_ROOT"
---worktree "$WT"`, and do not start 9b/9c removal while it exits non-zero. The post-merge
-teardown applies the same decision again after quiescence and defers removal (never
-force-deletes) when a differing or unverified copy remains. A copy that differs, has no readable primary counterpart, is
-tracked, or cannot be verified is preserved and reported by path and reason. Never print or
-copy file contents. `removeIdenticalLaunchCopies()` in
-`scripts/worktree-lifecycle/merge-cleanup.ts` is the one implementation; it never touches a
-tree that still has a live holder.
+**Launch copies.** Only regular `.env` and `.claude/skills/discuss-with-gpt/local.config.json`
+files proven ignored and untracked in the exact authorized selected non-primary tree are
+disposable, regardless of whether primary counterparts are missing or different. Never read,
+copy or print private bytes as proof. Dry-run may inspect these two paths without deleting
+them. Standalone `--launch-copies-only` is non-mutating/refuses; do not invoke it before 9a.
+The ordinary and listed paths remove copies only after exact repository and target binding,
+non-primary/non-own identity, holder/terminal/process quiescence, and verified clean tracked
+and untracked state. Unknown, tracked, nonregular or symlink paths and real removal failures
+remain refusals with exact residual and owner/action; no new force route.
 
 **Exact listed trees (delegated merge).** The merge specification names every Issue worktree
 and checkout that must go: manager, smoke, verify, continuation and `/tmp/opencode` trees.
 Derive this set from every worktree bound to the Issue's Orca Tasks (task list, dispatch
 bindings and terminal `worktreePath`), intersected with this repository's `git worktree list`.
-Never select by tree name or Issue-number heuristics; names need not contain the Issue number.
+Include the finished FF_LOCAL worker using its actual Task/Issue/PR and Git/Orca binding;
+never select by tree name or Issue-number heuristics; names need not contain the Issue number.
+Use the existing exact-target quiescence path for finished worker panes before listed cleanup;
+never stop a live/unrelated worker or the active merge agent. Capture the actual ref and OID
+before detach; use the Task-authorized H0 and live merged PR H1, not an arbitrary current tip.
+If an already absent tree has a previously proven binding, verify its exact refs and all
+inventories before excluding it from the effect list. Otherwise report the unproven residual.
 Clean up exactly those paths and nothing else. Each path must be a worktree of this
 repository in `git worktree list`, must not be `PRIMARY_ROOT` or your own worktree, and must
 have no live holder (readable cwd or fd, plus descendants; a denied `/proc` read is counted
@@ -935,14 +944,19 @@ process/identity protections and never uses Step 9b. After the PR worktree `WT` 
 ```bash
 node --experimental-strip-types scripts/worktree-lifecycle/merge-cleanup.ts \
   --repo-root REPO --primary-root "$PRIMARY_ROOT" --own-worktree "$OWN_WORKTREE" \
-  --pr "$P" --merge-sha "$MERGE_SHA" --orchestrator-handle "$ORCH_HANDLE" \
+  --pr "$P" --merge-sha "$MERGE_SHA" --expected-head "$TASK_INITIAL_HEAD" --orchestrator-handle "$ORCH_HANDLE" \
   --worktree "$LISTED_1" --worktree "$LISTED_2"
 ```
 
-`ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
-command removes the listed trees, reads Git back, and only then delivers one line with
+`TASK_INITIAL_HEAD` is the original Task-authorized head; omit `--expected-head` if no
+such saved authorization exists (only merged H1 then qualifies). Never derive it from the
+listed tree itself. `ORCH_HANDLE` is the orchestrator terminal handle named in the merge specification. The
+command removes the listed trees, reuses the existing branchDecision proof, CAS-deletes
+only detached captured refs, and reads back Git, Orca, directories, holders, panes and refs
+before delivering one line with
 `orca terminal send --terminal "$ORCH_HANDLE" --enter --text ...`: `MERGED <n> <sha>` when
-every listed tree is observed absent, otherwise `CLEANUP_BLOCKED <n> <sha> merged; <path>:
+every listed tree and associated ref is observed absent (including previously proven
+exact absent bindings), otherwise `CLEANUP_BLOCKED <n> <sha> merged; <path>:
 <reason> | ...`. Its JSON report carries `delivery.ok`; claim delivery only when it is true.
 A non-zero exit means a blocker or a failed delivery: report that exact result and, on a failed
 delivery, type the same line into the orchestrator pane yourself.
