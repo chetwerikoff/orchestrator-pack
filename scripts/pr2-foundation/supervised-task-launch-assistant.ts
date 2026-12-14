@@ -2439,6 +2439,7 @@ export async function finalizeOpenCodeExecutorProfile(
   resumeSession?: string,
   dataRoot?: string,
   launchIds?: OpenCodeLaunchIds,
+  retryObservation = false,
 ): Promise<EdgeResult<ExecutorProfile>> {
   if (profile.family !== 'opencode' || profile.route === 'provider_new_top_level') return { status: 'ok', value: profile };
   if (!worktreePath.trim()) return contextualRefusal(profile, 'executor_route_unavailable');
@@ -2449,11 +2450,25 @@ export async function finalizeOpenCodeExecutorProfile(
   const executable = profile.executable ?? 'opencode';
   const stateRoot = join(tmpdir(), `opk-opencode-state-${launchIds?.stateId ?? randomUUID()}`);
   const isolatedEnv = { XDG_STATE_HOME: stateRoot };
-  const config = await execute([executable, 'debug', 'config'], 15_000, isolatedEnv, worktreePath);
+  // Retry only an exact read of the already selected executable, worktree and
+  // overlay. Never retry past observed config mutation or missing no-write proof.
+  const contextualProbe = async (
+    args: readonly string[], probeEnv: Readonly<NodeJS.ProcessEnv>,
+    usable: (result: ChildResult) => boolean = (result) => result.ok,
+  ): Promise<ChildResult> => {
+    const first = await execute(args, 15_000, probeEnv, worktreePath);
+    if (retryObservation && before === configState(worktreePath) && !usable(first)) {
+      return execute(args, 15_000, probeEnv, worktreePath);
+    }
+    return first;
+  };
+  const config = await contextualProbe([executable, 'debug', 'config'], isolatedEnv,
+    (result) => result.ok && Boolean(explicitDefaultAgent(result.stdout)));
   if (!config.ok || before !== configState(worktreePath)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
   const baselineName = explicitDefaultAgent(config.stdout);
   if (!baselineName) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
-  const baseline = await execute([executable, 'debug', 'agent', baselineName], 15_000, isolatedEnv, worktreePath);
+  const baseline = await contextualProbe([executable, 'debug', 'agent', baselineName], isolatedEnv,
+    (result) => result.ok && Boolean(resolvedAgent(result.stdout)));
   if (!baseline.ok || before !== configState(worktreePath)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
   const baselineValue = resolvedAgent(baseline.stdout);
   if (!baselineValue) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
@@ -2511,21 +2526,29 @@ export async function finalizeOpenCodeExecutorProfile(
       ]
       : narrowedPermission,
   };
-  const resolved = await execute([executable, 'debug', 'agent', agentName], 15_000, { ...isolatedEnv, OPENCODE_CONFIG_CONTENT: overlay.inlineConfigJson! }, worktreePath);
-  const resolvedValue = resolvedAgent(resolved.stdout);
-  const model = resolvedValue && record(resolvedValue.model) ? resolvedValue.model : null;
-  if (!resolved.ok || before !== configState(worktreePath) || !resolvedValue || !model
-    || model.modelID !== modelMatch[1].split('/').at(-1) || resolvedValue.variant !== effortMatch[1]
-    || !openCodeFleetBrowserDenyRulesAreTerminal(resolvedValue.permission)
-    || openCodeAgentSemantics(resolvedValue) !== openCodeAgentSemantics(expected)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
+  const overlayEnv = { ...isolatedEnv, OPENCODE_CONFIG_CONTENT: overlay.inlineConfigJson! };
+  const resolvedUsable = (result: ChildResult): boolean => {
+    const value = resolvedAgent(result.stdout);
+    const model = value && record(value.model) ? value.model : null;
+    return Boolean(result.ok && value && model
+      && model.modelID === modelMatch[1]!.split('/').at(-1) && value.variant === effortMatch[1]
+      && openCodeFleetBrowserDenyRulesAreTerminal(value.permission)
+      && openCodeAgentSemantics(value) === openCodeAgentSemantics(expected));
+  };
+  const resolved = await contextualProbe([executable, 'debug', 'agent', agentName], overlayEnv, resolvedUsable);
+  if (before !== configState(worktreePath) || !resolvedUsable(resolved)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
   for (const childAgent of ['general', 'explore']) {
-    const child = await execute([executable, 'debug', 'agent', childAgent], 15_000, { ...isolatedEnv, OPENCODE_CONFIG_CONTENT: overlay.inlineConfigJson! }, worktreePath);
-    const childValue = resolvedAgent(child.stdout);
-    if (!child.ok || before !== configState(worktreePath) || !childValue
-      || !openCodeFleetBrowserDenyRulesAreTerminal(childValue.permission)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
+    const childUsable = (result: ChildResult): boolean => {
+      const value = resolvedAgent(result.stdout);
+      return Boolean(result.ok && value && openCodeFleetBrowserDenyRulesAreTerminal(value.permission));
+    };
+    const child = await contextualProbe([executable, 'debug', 'agent', childAgent], overlayEnv, childUsable);
+    if (before !== configState(worktreePath) || !childUsable(child)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
   }
-  const paths = await execute([executable, 'debug', 'paths'], 15_000, isolatedEnv, worktreePath);
-  if (!paths.ok || !paths.stdout.includes(stateRoot)) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
+  const paths = await contextualProbe([executable, 'debug', 'paths'], isolatedEnv,
+    (result) => result.ok && result.stdout.includes(stateRoot));
+  if (!paths.ok || !paths.stdout.includes(stateRoot)
+    || (retryObservation && before !== configState(worktreePath))) return contextualRefusal(profile, 'executor_effort_channel_unavailable');
   return { status: 'ok', value: { ...profile, launchCommand: overlay.command, agentName: overlay.agentName, inlineConfigJson: overlay.inlineConfigJson }, evidence: { executorFamily: 'opencode', route: profile.route, exactContext: true } };
 }
 
@@ -2534,6 +2557,7 @@ export async function resolveLiveExecutorProfile(
   inheritedEnv: Readonly<NodeJS.ProcessEnv>,
   startMode: WorkerStartMode | undefined,
   execute: ChildExecutor,
+  retryObservation = false,
 ): Promise<EdgeResult<ExecutorProfile>> {
   const selectedEnv = workClass === 'merge' ? withMergeExecutorProfileDefaults(inheritedEnv) : inheritedEnv;
   const semanticEdge = profileResolutionEdge(workClass, selectedEnv);
@@ -2542,11 +2566,23 @@ export async function resolveLiveExecutorProfile(
   if (!supportedStartMode(startMode)) return routeRefusalEdge(profile, 'executor_route_mismatch');
 
   const descriptor = EXECUTOR_FAMILY_DESCRIPTORS[profile.family];
+  // At most one re-observation per selected read-only probe; never retry
+  // structural profile refusals, inherited environment admission, or mutations.
+  const admission = (edgeCapabilities: typeof CURSOR_TASK_ROUTE_CAPABILITIES) =>
+    evaluateExecutorRouteAdmission({ profile, ...(startMode ? { startMode } : {}), edgeCapabilities });
+  const retryableVerdict = (verdict: ReturnType<typeof evaluateExecutorRouteAdmission>) =>
+    !verdict.ok && (verdict.refusal === 'executor_effort_channel_unavailable'
+      || verdict.refusal === 'executor_route_unavailable');
   let capabilities = CURSOR_TASK_ROUTE_CAPABILITIES;
   if (profile.family === 'claude') {
     // There is no Claude model catalog. The model IDs and effort levels are
     // closed by the policy, and the installed CLI must expose both channels.
-    const nativeHelp = await execute(pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[0]!));
+    const argv = pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[0]!);
+    let nativeHelp = await execute(argv);
+    if (retryObservation && (!nativeHelp.ok || retryableVerdict(admission(
+      claudeHelpEdgeCapabilities(`${nativeHelp.stdout}\n${nativeHelp.stderr ?? ''}`))))) {
+      nativeHelp = await execute(argv);
+    }
     if (!nativeHelp.ok) return routeRefusalEdge(profile, 'executor_route_unavailable');
     capabilities = claudeHelpEdgeCapabilities(`${nativeHelp.stdout}\n${nativeHelp.stderr ?? ''}`);
   } else if (profile.family !== 'opencode') {
@@ -2569,21 +2605,27 @@ export async function resolveLiveExecutorProfile(
       nextAction: { kind: 'repair_executor_profile',
         note: 'Rerun the same launch command once; if it repeats, select a model and effort listed by the profile-pinned opencode models --verbose, or repair that executable if the catalog command fails' },
     });
-    let listed = await execute(pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[1]!));
-    if (!listed.ok) return refuse('executor_profile_applicability_unproven');
-    let catalog = openCodeVariantCatalog(listed.stdout);
-    if (Object.keys(catalog).length === 0) return refuse('executor_profile_catalog_malformed');
-    if (!Object.hasOwn(catalog, profile.model)) {
-      // Some successful installed-CLI reads omit a provider transiently. One
-      // read-only re-observation precedes all launch effects; never retry start.
-      listed = await execute(pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[1]!));
-      if (!listed.ok) return refuse('executor_profile_applicability_unproven');
-      catalog = openCodeVariantCatalog(listed.stdout);
-      if (Object.keys(catalog).length === 0) return refuse('executor_profile_catalog_malformed');
+    const catalogArgv = pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[1]!);
+    let listed = await execute(catalogArgv);
+    let catalog: Readonly<Record<string, readonly string[]>> = listed.ok ? openCodeVariantCatalog(listed.stdout) : {};
+    // Preserve the existing one-read retry for a transient provider omission.
+    // Numbered launches also reobserve failed reads or omitted effort once.
+    if ((listed.ok && Object.keys(catalog).length > 0 && !Object.hasOwn(catalog, profile.model))
+      || (retryObservation && (!listed.ok || (Object.hasOwn(catalog, profile.model)
+        && !catalog[profile.model]!.includes(profile.effort))))) {
+      listed = await execute(catalogArgv);
+      catalog = listed.ok ? openCodeVariantCatalog(listed.stdout) : {};
     }
+    if (!listed.ok) return refuse('executor_profile_applicability_unproven');
+    if (Object.keys(catalog).length === 0) return refuse('executor_profile_catalog_malformed');
     if (!Object.hasOwn(catalog, profile.model)) return refuse('executor_profile_model_unavailable');
     if (!catalog[profile.model]!.includes(profile.effort)) return refuse('executor_effort_channel_unavailable');
-    const help = await execute(pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[0]!));
+    const helpArgv = pinnedProbeCommand(profile, descriptor.capabilityProbeCommands[0]!);
+    let help = await execute(helpArgv);
+    if (retryObservation && (!help.ok || retryableVerdict(admission(
+      openCodeEdgeCapabilities([`${help.stdout}\n${help.stderr ?? ''}`, listed.stdout], profile))))) {
+      help = await execute(helpArgv);
+    }
     if (!help.ok) return refuse('executor_route_unavailable');
     capabilities = openCodeEdgeCapabilities([`${help.stdout}\n${help.stderr ?? ''}`, listed.stdout], profile);
   }
@@ -3779,6 +3821,7 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
       env,
       startMode,
       (args, timeoutMs, envOverride) => child(args, cwd, env, timeoutMs, envOverride),
+      Boolean(input.issueNumber && input.workClass !== 'merge'),
     ),
     observeManagerRun: async (runId) => {
       const args = runId
@@ -3943,7 +3986,8 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
     ),
     finalizeProfile: (profile, worktreePath, resumeSession, dataRoot, launchIds) => finalizeOpenCodeExecutorProfile(profile, worktreePath,
       (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs),
-      proveOpenCodeNoWrite, resumeSession, dataRoot !== undefined ? dataRoot : env.XDG_DATA_HOME, launchIds),
+      proveOpenCodeNoWrite, resumeSession, dataRoot !== undefined ? dataRoot : env.XDG_DATA_HOME, launchIds,
+      Boolean(input.issueNumber && input.workClass !== 'merge')),
   };
 }
 

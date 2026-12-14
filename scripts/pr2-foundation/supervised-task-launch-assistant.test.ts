@@ -1211,6 +1211,74 @@ function opencodeProbeResult(args: readonly string[], variant = true): { ok: boo
   return { ok: false, stdout: '', stderr: '' };
 }
 
+describe('Class A AC3 transient route and effort retry', () => {
+  it.each(['route', 'effort', 'contextual', 'persistent-route', 'persistent-effort'] as const)(
+    'reobserves the same pinned OpenCode selection before the next effect: %s', async (mode) => {
+      const effects: string[] = [];
+      const calls: string[][] = [];
+      let attempted = 0;
+      const observe: Parameters<typeof resolveLiveExecutorProfile>[3] = async (args) => {
+        calls.push([...args]);
+        if ((mode === 'route' || mode === 'persistent-route') && args.includes('--help')) {
+          if (++attempted === 1 || mode === 'persistent-route') return { ok: false, stdout: '', stderr: 'temporary probe failure' };
+        }
+        if ((mode === 'effort' || mode === 'persistent-effort') && args[1] === 'models') {
+          if (++attempted === 1 || mode === 'persistent-effort') return {
+            ok: true, stdout: 'fixture-opencode-model\n{"variants":{"other-effort":{}}}', stderr: '',
+          };
+        }
+        return opencodeProbeResult(args);
+      };
+      const contextualCalls: string[][] = [];
+      const contextual: Parameters<typeof finalizeOpenCodeExecutorProfile>[2] = async (args, _timeout, env) => {
+        contextualCalls.push([...args]);
+        if (args[2] === 'config') {
+          if (mode === 'contextual' && ++attempted === 1) return { ok: false, stdout: '', stderr: 'temporary context probe failure' };
+          return { ok: true, stdout: '{"default_agent":"build"}', stderr: '' };
+        }
+        if (args[2] === 'paths') return { ok: true, stdout: env?.XDG_STATE_HOME ?? '', stderr: '' };
+        const baseline = { name: 'build', mode: 'primary', prompt: 'original baseline', permission: [] };
+        if (!env?.OPENCODE_CONFIG_CONTENT) return { ok: true, stdout: JSON.stringify(baseline), stderr: '' };
+        const overlay = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
+        const agent = overlay.agent[args[3]!];
+        return { ok: true, stdout: JSON.stringify({ ...baseline, ...agent,
+          model: { providerID: 'opencode', modelID: agent.model ?? 'fixture-opencode-model' },
+        }), stderr: '' };
+      };
+      const result = await runSupervisedTaskLaunchAssistant({
+        ...launchInput('t2'), env: opencodeProfileEnv('t2'),
+      }, {
+        ...deps({
+          onWorktree: () => { effects.push('worktree'); },
+          adapter: runtimeAdapter({ onSpawn: () => { effects.push('terminal'); } }),
+          onSupervised: () => { effects.push('start'); },
+        }),
+        resolveProfile: (role, env, startMode) => resolveLiveExecutorProfile(role, env, startMode, observe, true),
+        finalizeProfile: (profile, path, session, dataRoot, ids) => finalizeOpenCodeExecutorProfile(
+          profile, path, contextual, () => true, session, dataRoot, ids, true),
+      });
+      expect(attempted).toBe(2);
+      if (mode.startsWith('persistent')) {
+        expect(result).toMatchObject({ outcome: 'continue',
+          observedCause: mode === 'persistent-route' ? 'executor_route_unavailable' : 'executor_effort_channel_unavailable' });
+        expect(effects).toEqual([]);
+        expect(contextualCalls).toEqual([]);
+      } else {
+        expect(result.outcome, JSON.stringify(result)).toBe('ready');
+        expect(effects).toEqual(['worktree', 'terminal', 'start']);
+      }
+      expect(calls.filter((args) => args[0] !== process.execPath).every((args) => args[0] === FIXTURE_OPENCODE_BIN)).toBe(true);
+      if (mode === 'contextual') expect(contextualCalls.slice(0, 2)).toEqual([
+        [FIXTURE_OPENCODE_BIN, 'debug', 'config'], [FIXTURE_OPENCODE_BIN, 'debug', 'config'],
+      ]);
+      else {
+        const repeated = calls.filter((args) => mode.includes('route') ? args.includes('--help') : args[1] === 'models');
+        expect(repeated).toHaveLength(2);
+        expect(repeated[0]).toEqual(repeated[1]);
+      }
+    });
+});
+
 describe('Issue #2810 recoverable launch refusals', () => {
   it.each([
     ['transient omission', 'transient', 'ready', undefined, 2],
