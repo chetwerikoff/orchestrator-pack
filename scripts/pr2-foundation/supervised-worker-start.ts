@@ -8,7 +8,8 @@ import {
   sameDelegatedIntegrationMarker,
   parseWorkerAssignmentRole,
   publishCurrentWorkerAssignment,
-  resolveWorkerAssignmentStorePath,
+  resolveWorkerAssignmentStorePath, workerLaunchIntentStillCurrent,
+  type WorkerLaunchIntent,
   type DelegatedIntegrationMarker,
   type WorkerAssignment,
   type WorkerAssignmentExpectation,
@@ -546,6 +547,7 @@ export async function runSupervisedWorkerStart(input: {
   readonly projectId?: string;
   readonly role?: WorkerAssignmentRole | string;
   readonly delegatedIntegration?: DelegatedIntegrationMarker;
+  readonly launchIntent?: WorkerLaunchIntent;
   readonly orcaArgs: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
@@ -611,7 +613,14 @@ export async function runSupervisedWorkerStart(input: {
     if (!inspected.ok) {
       return { ok: false, reason: 'assignment_store_untrusted', cause: inspected.cause };
     }
+    const intent = input.issueNumber === undefined ? undefined : inspected.store.launchIntents?.[String(input.issueNumber)];
+    if (intent && !input.launchIntent) return { ok: false, reason: 'assignment_store_busy' };
   }
+  const claimCurrent = () => !input.launchIntent || (input.launchIntent.taskId === requestedTaskId
+    && input.launchIntent.issueNumber === input.issueNumber && input.launchIntent.repository === repository
+    && input.launchIntent.projectId === input.projectId && input.launchIntent.role === role
+    && workerLaunchIntentStillCurrent(file, input.launchIntent));
+  if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
   const expectedCurrent = input.issueNumber === undefined
     ? null
     : currentWorkerAssignment(file, input.issueNumber);
@@ -759,6 +768,7 @@ export async function runSupervisedWorkerStart(input: {
     });
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr || result.error };
   });
+  if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
   const execution = await execute(args);
   let envelope: OrcaWorkerStartEnvelope;
   try {
@@ -815,6 +825,7 @@ export async function runSupervisedWorkerStart(input: {
     expectedCurrent: expectedCurrentForPublish(expectedCurrent),
     role,
     ...(delegatedIntegration ? { delegatedIntegration } : {}),
+    ...(input.launchIntent ? { launchIntent: input.launchIntent } : {}),
   };
   const published = input.issueNumber === undefined
     ? await publishCurrentWorkerAssignment(publishBase)

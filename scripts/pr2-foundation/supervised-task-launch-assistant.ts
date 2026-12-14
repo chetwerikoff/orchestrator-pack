@@ -15,7 +15,9 @@ import type { RuntimeAdapter, RuntimeWorker, RuntimeWorkerIdentity } from '../ru
 import { overlayExecutorProfileEnv } from '../executor-profile-store.ts';
 import {
   currentWorkerAssignmentByDeliverable, listCurrentWorkerAssignmentRecords, parseDelegatedIntegrationMarker, resolveWorkerAssignmentStorePath,
-  retireCurrentWorkerAssignment,
+  retireCurrentWorkerAssignment, acquireWorkerLaunchIntent, updateWorkerLaunchIntent,
+  workerLaunchIntentStillCurrent, completeWorkerLaunchIntent, discardPristineWorkerLaunchIntent,
+  type WorkerLaunchIntent, type WorkerLaunchKey,
   sameDelegatedIntegrationMarker, type DelegatedIntegrationMarker, type WorkerAssignment, type WorkerAssignmentRecord,
 } from '../lib/worker-assignment-store.ts';
 import {
@@ -229,6 +231,7 @@ export interface WorktreePreparationRequest {
   readonly authorFirstPlacement?: boolean;
   /** Explicit author start: the verified unique open Issue-closing PR to continue. */
   readonly authorPr?: FreshPrHead;
+  readonly launchIntent?: WorkerLaunchIntent;
 }
 
 export type DispatchObservation = { readonly kind: 'absent' }
@@ -362,7 +365,9 @@ export interface LaunchDependencies {
   readonly proveManagerTaskMembership: (runId: string, taskId: string) => Promise<EdgeResult<{ readonly taskId: string }>>;
   readonly readManagerBriefTemplate: (name: ManagerBriefTemplateName) => Promise<EdgeResult<string>> | EdgeResult<string>;
   readonly readIssueTitle: (repository: string, issueNumber: number) => Promise<EdgeResult<string>>;
-  readonly createManagerTask: (runId: string, brief: string) => Promise<EdgeResult<{ readonly taskId: string; readonly status: string }>>;
+  readonly createManagerTask: (runId: string, brief: string, options?: ManagerTaskCreateOptions) => Promise<EdgeResult<{ readonly taskId: string; readonly status: string }>>;
+  /** The production numbered-launch boundary supplies this exact Run census. */
+  readonly observeKeyedTasks?: (runId: string, taskTitle: string) => Promise<EdgeResult<readonly KeyedLaunchTask[]>>;
   /** Existing selected-base/PR-head observation, before Task creation and again before spawn. */
   readonly observeFreshManagerBase?: () => Promise<EdgeResult<FreshPrHead | null>>;
   /** Explicit author start: live unique open Issue-closing PR (null when none), before any effect. */
@@ -1112,6 +1117,14 @@ export async function runSupervisedTaskLaunchAssistant(
   } };
 }
 
+export function numberedLaunchIdentity(projectId: string, repository: string, issueNumber: number,
+  workClass: Exclude<LaunchWorkClass, 'merge'>): WorkerLaunchKey & { readonly taskTitle: string } {
+  const role = workClass === 'manager' ? 'orchestrator' : 'worker';
+  return { projectId, repository: repository.trim().toLowerCase(), issueNumber, role,
+    taskTitle: `opk:${projectId}#${issueNumber}:${role}`,
+    worktreeName: `opk-${projectId}-${issueNumber}-${role}` };
+}
+
 async function runLaunch(
   input: LaunchInput,
   deps: LaunchDependencies,
@@ -1131,6 +1144,18 @@ async function runLaunch(
       nextAction: { kind: 'reconcile_dispatch', note: 'select the exact project card and matching OPK_PROJECT_ID before any native launch' },
     }, resources, startedAtMs, timings, deps.now);
   }
+  const identity = input.workClass !== 'merge' && input.issueNumber && deps.observeKeyedTasks
+    ? numberedLaunchIdentity(projectId, resources.repository, input.issueNumber, input.workClass) : undefined;
+  const claimFile = identity ? deps.assignmentStoreFile : undefined;
+  if (identity && (!claimFile || (input.worktreeName !== undefined && input.worktreeName !== identity.worktreeName)
+    || (input.worktreeSelector && input.worktreeName))) {
+    return continued(input, 'worktree_prepare', {
+      cause: !claimFile ? 'assignment_store_untrusted' : 'launch_worktree_name_mismatch', actor: 'orchestrator',
+      evidence: { requiredName: identity.worktreeName },
+      nextAction: { kind: 'reconcile_worktree_setup', note: `Restore the selected store and use --worktree-name ${identity.worktreeName} (or omit it); an explicit proven --worktree is a separate route.` },
+    }, resources, startedAtMs, timings, deps.now);
+  }
+  if (identity && !input.worktreeSelector) input = { ...input, worktreeName: identity.worktreeName };
   const delegatedIntegration = input.workClass === 'merge'
     ? parseDelegatedIntegrationMarker(input.delegatedIntegration)
     : null;
@@ -1234,6 +1259,50 @@ async function runLaunch(
   }
 
   let taskId = input.taskId?.trim() ?? '';
+  let launchIntent: WorkerLaunchIntent | undefined;
+  let recoveredIntent = false;
+  const intentRefusal = (cause: string): Extract<EdgeResult<never>, { status: 'continue' }> => ({
+    status: 'continue', cause, actor: 'orchestrator', evidence: { taskId, worktreeName: identity?.worktreeName },
+    nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the same selected Issue/role, Task and observed workspace through the existing assignment store and native reads; retry only this identity, never allocate a replacement.' },
+  });
+  const rememberIntent = async (observation: Parameters<typeof updateWorkerLaunchIntent>[2]): Promise<EdgeResult<true>> => {
+    if (!launchIntent || !claimFile) return { status: 'ok', value: true };
+    const updated = await updateWorkerLaunchIntent(claimFile, launchIntent, observation);
+    if (!updated.ok) return intentRefusal(updated.reason);
+    launchIntent = updated.intent;
+    return { status: 'ok', value: true };
+  };
+  const claimCurrent = () => !launchIntent || Boolean(claimFile && workerLaunchIntentStillCurrent(claimFile, launchIntent));
+  if (identity && claimFile) {
+    const claimed = await acquireWorkerLaunchIntent(claimFile, identity);
+    if (!claimed.ok) return continued(input, 'dispatch_admission_early', intentRefusal(claimed.reason), resources, startedAtMs, timings, deps.now);
+    launchIntent = claimed.intent;
+    recoveredIntent = claimed.recovered;
+    const holder = deps.readCurrentAssignment(identity.issueNumber);
+    if (holder && 'status' in holder) {
+      if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
+      return continued(input, 'dispatch_admission_early', holder, resources, startedAtMs, timings, deps.now);
+    }
+    if (holder && (holder.role !== identity.role || (taskId && holder.taskId !== taskId))) {
+      const observed = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: holder, adapter: deps.adapter });
+      if (observed.status !== 'terminal' && observed.status !== 'gone') {
+        if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
+        return continued(input, 'dispatch_admission_early', {
+          ...intentRefusal('fresh_manager_issue_assignment_present'),
+          evidence: { taskId: holder.taskId, dispatchId: holder.bindingKey },
+        }, resources, startedAtMs, timings, deps.now);
+      }
+      // The existing fresh-manager admission owns lawful settled retirement.
+      // An explicit other-role holder must not reach allocating worktree setup.
+      if (holder.role !== identity.role && !(input.workClass === 'manager' && !taskId)) {
+        if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
+        return continued(input, 'dispatch_admission_early', intentRefusal('launch_intent_conflict'), resources, startedAtMs, timings, deps.now);
+      }
+    }
+    if (launchIntent.taskId && taskId && launchIntent.taskId !== taskId) {
+      return continued(input, 'manager_task', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
+    }
+  }
   let freshManagerBase: FreshPrHead | null | undefined;
   const holderRefusal = (current: WorkerAssignmentRecord): Extract<EdgeResult<never>, { status: 'continue' }> => ({
     status: 'continue', cause: 'fresh_manager_issue_assignment_present', actor: 'orchestrator',
@@ -1313,16 +1382,62 @@ async function runLaunch(
       if (preparedBrief.status !== 'ok') {
         return continued(input, 'manager_task', preparedBrief, resources, startedAtMs, timings, deps.now);
       }
-      const admission = await observeFreshManagerAdmission();
-      if (admission.status !== 'ok') return continued(input, 'manager_task', admission, resources, startedAtMs, timings, deps.now);
-      freshManagerBase = admission.value;
-      const created = await checkpoint('manager_task', timings, deps.now, () => deps.createManagerTask(runId, preparedBrief.value));
-      if (created.status !== 'ok') return continued(input, 'manager_task', created, resources, startedAtMs, timings, deps.now);
+      let recoveredTask: KeyedLaunchTask | undefined;
+      if (identity && launchIntent) {
+        if (!claimCurrent()) return continued(input, 'manager_task', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+        const retry = launchIntent.request?.mutation === 'task-create' ? launchIntent.request.id : undefined;
+        if (retry) {
+          const replayed = await deps.createManagerTask(runId, preparedBrief.value, { taskTitle: identity.taskTitle, retryRequest: retry });
+          if (replayed.status !== 'ok') return continued(input, 'manager_task', replayed, resources, startedAtMs, timings, deps.now);
+          const saved = await rememberIntent({ taskId: replayed.value.taskId, request: undefined, pendingMutation: undefined });
+          if (saved.status !== 'ok') return continued(input, 'manager_task', saved, resources, startedAtMs, timings, deps.now);
+        }
+        const census = await deps.observeKeyedTasks!(runId, identity.taskTitle);
+        if (census.status !== 'ok') return continued(input, 'manager_task', census, resources, startedAtMs, timings, deps.now);
+        if (census.value.length > 1) return continued(input, 'manager_task', {
+          ...intentRefusal('launch_task_ambiguous'),
+          evidence: { taskIds: census.value.map((task) => task.taskId) },
+          nextAction: { kind: 'reconcile_manager_task', note: 'The coordinator must stop the extra matching Tasks, then rerun the same key; allocate nothing.' },
+        }, resources, startedAtMs, timings, deps.now);
+        recoveredTask = census.value[0];
+        if (launchIntent.taskId && recoveredTask?.taskId !== launchIntent.taskId) {
+          return continued(input, 'manager_task', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
+        }
+        if (!recoveredTask && launchIntent.pendingMutation) {
+          return continued(input, 'manager_task', intentRefusal('launch_mutation_unresolved'), resources, startedAtMs, timings, deps.now);
+        }
+      }
+      const incumbent = input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
+      if (!(recoveredTask && incumbent && !('status' in incumbent)
+        && incumbent.taskId === recoveredTask.taskId && incumbent.role === identity?.role)) {
+        const admission = await observeFreshManagerAdmission();
+        if (admission.status !== 'ok') return continued(input, 'manager_task', admission, resources, startedAtMs, timings, deps.now);
+        freshManagerBase = admission.value;
+      }
+      if (!recoveredTask) {
+        const pending = await rememberIntent({ pendingMutation: 'task-create' });
+        if (pending.status !== 'ok') return continued(input, 'manager_task', pending, resources, startedAtMs, timings, deps.now);
+      }
+      const created = recoveredTask ? { status: 'ok' as const, value: recoveredTask }
+        : await checkpoint('manager_task', timings, deps.now, () => deps.createManagerTask(runId, preparedBrief.value,
+          identity ? { taskTitle: identity.taskTitle } : undefined));
+      if (created.status !== 'ok') {
+        if (launchIntent && created.nextAction.requestId) {
+          const saved = await rememberIntent({ request: { mutation: 'task-create', id: created.nextAction.requestId } });
+          if (saved.status !== 'ok') return continued(input, 'manager_task', saved, resources, startedAtMs, timings, deps.now);
+        }
+        return continued(input, 'manager_task', created, resources, startedAtMs, timings, deps.now);
+      }
       taskId = created.value.taskId.trim();
       if (!taskId || !created.value.status.trim()) return continued(input, 'manager_task', {
         cause: 'manager_task_create_receipt_invalid', actor: 'provider', evidence: {},
         nextAction: { kind: 'reconcile_manager_task', note: 'reconcile this task-create mutation; do not create a second brief Task' },
       }, resources, startedAtMs, timings, deps.now);
+      if (launchIntent) {
+        const saved = await rememberIntent({ taskId, ...(launchIntent.pendingMutation === 'task-create'
+          ? { request: undefined, pendingMutation: undefined } : {}) });
+        if (saved.status !== 'ok') return continued(input, 'manager_task', saved, resources, startedAtMs, timings, deps.now);
+      }
       resources = { ...resources, taskId };
     }
   } else if (input.workClass === 'merge' && input.prNumber !== undefined && !taskId) {
@@ -1375,6 +1490,10 @@ async function runLaunch(
     }, resources, startedAtMs, timings, deps.now);
   }
   resources = { ...resources, taskId };
+  if (launchIntent) {
+    const saved = await rememberIntent({ taskId });
+    if (saved.status !== 'ok') return continued(input, 'manager_task', saved, resources, startedAtMs, timings, deps.now);
+  }
   const issueLessMergeTask = input.workClass === 'merge' && !input.issueNumber
     && input.prNumber === undefined && Boolean(input.projectId);
   const assignmentForDispatch = (observed: DispatchObservation): WorkerAssignmentRecord | IssueAssignmentObservation => {
@@ -1397,6 +1516,31 @@ async function runLaunch(
   if (early.status !== 'ok') return continued(input, 'dispatch_admission_early', early, resources, startedAtMs, timings, deps.now);
   const earlyCurrent = assignmentForDispatch(early.value);
   if (earlyCurrent && 'status' in earlyCurrent) return continued(input, 'dispatch_admission_early', earlyCurrent, resources, startedAtMs, timings, deps.now);
+  if (launchIntent && claimFile && identity && earlyCurrent && early.value.kind === 'present'
+    && earlyCurrent.projectId === identity.projectId && earlyCurrent.repository === identity.repository
+    && earlyCurrent.role === identity.role && earlyCurrent.taskId === taskId
+    && earlyCurrent.bindingKey === early.value.dispatchId && earlyCurrent.kind === 'local'
+    && earlyCurrent.provider === deps.adapter.id) {
+    const observed = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: earlyCurrent, adapter: deps.adapter });
+    if (observed.status === 'active') {
+      const path = observed.worker.workspacePath;
+      const selected = isAbsolute(path) && deps.resolveRestoreWorktree
+        ? await deps.resolveRestoreWorktree(input.worktreeSelector ?? `path:${path}`) : null;
+      if (selected?.status !== 'ok' || resolve(selected.value.path) !== resolve(path)
+        || (launchIntent.worktreePath && resolve(launchIntent.worktreePath) !== resolve(path))) {
+        return continued(input, 'dispatch_admission_early', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
+      }
+      if (!await completeWorkerLaunchIntent(claimFile, launchIntent, earlyCurrent)) {
+        return continued(input, 'dispatch_admission_early', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+      }
+      const finishedAtMs = deps.now();
+      return { schema: LAUNCH_ASSISTANT_SCHEMA, outcome: 'ready', workClass: input.workClass,
+        resources: { ...resources, taskId, worktreeId: selected.value.id, worktreePath: selected.value.path,
+          worktreeSelector: `id:${selected.value.id}`, terminal: observed.worker.identity, dispatchId: earlyCurrent.bindingKey },
+        supervisedStart: { ok: true, reason: 'ready_and_assignment_bound', assignmentBound: true },
+        startedAtMs, finishedAtMs, elapsedMs: Math.max(0, finishedAtMs - startedAtMs), timings };
+    }
+  }
   if (freshManagerBase !== undefined && earlyCurrent) return continued(input, 'dispatch_admission_early',
     holderRefusal(earlyCurrent), resources, startedAtMs, timings, deps.now);
   const earlyCandidate = sameTaskTerminalDispatch(early.value, earlyCurrent, taskId, deps.adapter.id)
@@ -1531,6 +1675,17 @@ async function runLaunch(
   let reusedIdentity: RuntimeWorkerIdentity | undefined;
   let reusedCommand: string | undefined;
   let reusedOpenCodeIds: OpenCodeLaunchIds | undefined;
+  if (launchIntent && recoveredIntent && (launchIntent.pendingMutation === 'worker-start'
+    || (!input.worktreeSelector && (launchIntent.worktreePath || launchIntent.pendingMutation === 'worktree-create')))) {
+    return continued(input, 'worktree_prepare', {
+      ...intentRefusal('launch_placement_unresolved'),
+      evidence: { taskId, worktreePath: launchIntent.worktreePath, request: launchIntent.request },
+    }, resources, startedAtMs, timings, deps.now);
+  }
+  if (launchIntent && !input.worktreeSelector) {
+    const pending = await rememberIntent({ pendingMutation: 'worktree-create' });
+    if (pending.status !== 'ok') return continued(input, 'worktree_prepare', pending, resources, startedAtMs, timings, deps.now);
+  }
   const prepareRequest: WorktreePreparationRequest = {
     repository: resources.repository,
     ...(input.issueNumber ? { issueNumber: input.issueNumber } : {}),
@@ -1547,6 +1702,7 @@ async function runLaunch(
       ? { reuseAssignment: earlyCurrent } : {}),
     ...(authorFirstPlacement ? { authorFirstPlacement: true } : {}),
     ...(authorPr ? { authorPr } : {}),
+    ...(launchIntent ? { launchIntent } : {}),
   };
   const prepareStep = (): Promise<EdgeResult<PreparedWorktree>> => {
     if (input.existingTerminal) {
@@ -1607,10 +1763,24 @@ async function runLaunch(
         value: { selector: input.worktreeSelector!, path: observed.value.workspacePath,
           setupWitness: 'proven_reuse' as const } });
     }
+    if (!claimCurrent()) return Promise.resolve(intentRefusal('assignment_stale'));
     return deps.prepareWorktree(prepareRequest);
   };
   const prepared = await checkpoint('worktree_prepare', timings, deps.now, async (): Promise<EdgeResult<PreparedWorktree>> => {
     const placed = await prepareStep();
+    if (launchIntent) {
+      const observedPath = placed.status === 'ok' ? placed.value.path : text(placed.evidence?.worktreePath);
+      const requestId = placed.status === 'continue' ? text(placed.evidence?.requestId) : '';
+      if (observedPath && isAbsolute(observedPath)) {
+        const saved = await rememberIntent({ worktreePath: observedPath,
+          ...(placed.status === 'ok' ? { pendingMutation: undefined, request: undefined } : {}) });
+        if (saved.status !== 'ok') return saved;
+      }
+      if (requestId) {
+        const saved = await rememberIntent({ request: { mutation: 'worktree-create', id: requestId } });
+        if (saved.status !== 'ok') return saved;
+      }
+    }
     if (placed.status !== 'ok' || input.workClass !== 'manager') return placed;
     // A prior non-Claude manager's guard must remain in force until every
     // final Dispatch/assignment/quiescence admission succeeds. Retire it only
@@ -1828,6 +1998,7 @@ async function runLaunch(
     }
   }
 
+  if (!claimCurrent()) return continued(input, 'dispatch_admission_final', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
   let creationTerminals: readonly CreationTerminal[] = [];
   if (!providerMode && !input.existingTerminal && prepared.value.setupWitness === 'same_invocation_complete'
     && deps.captureLaunchShells) {
@@ -2025,12 +2196,16 @@ async function runLaunch(
   // Covers late non-native final guards, hook restoration and every native read:
   // no post-deadline authorization to invoke supervised start.
   if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
+  const pendingStart = await rememberIntent({ pendingMutation: 'worker-start' });
+  if (pendingStart.status !== 'ok' || !claimCurrent()) return continued(input, 'supervised_start',
+    pendingStart.status !== 'ok' ? pendingStart : intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
   const startAt = deps.now();
   const supervised = await deps.runSupervisedStart({
     repository: resources.repository,
     ...(input.projectId ? { projectId: input.projectId } : {}),
     ...(input.issueNumber ? { issueNumber: input.issueNumber } : {}),
     ...(delegatedIntegration ? { delegatedIntegration } : {}),
+    ...(launchIntent ? { launchIntent } : {}),
     ...(input.env ? { env: { ...input.env } } : {}),
     cwd: input.cwd,
     ...(providerMode ? {} : { adapter: deps.adapter }),
@@ -2074,6 +2249,10 @@ async function runLaunch(
     const startReason = !validExistingAssignment ? 'existing_terminal_issue_assignment_unverified'
       : !validDelegatedAssignment ? 'merge_delegated_assignment_unverified' : supervised.reason;
     const requestId = supervised.recovery?.requestId;
+    if (launchIntent && requestId && claimCurrent()) {
+      const saved = await rememberIntent({ request: { mutation: 'worker-start', id: requestId } });
+      if (saved.status !== 'ok') return continued(input, 'supervised_start', saved, resources, startedAtMs, timings, deps.now);
+    }
     const receiptDispatchId = text(supervised.receipt?.dispatchId);
     const safeDispatchId = receiptDispatchId || supervised.recovery?.dispatchId;
     if ((supervised.reason === 'assignment_stale' || supervised.reason === 'assignment_store_busy')
@@ -2686,19 +2865,50 @@ function mutationRequestId(value: Record<string, unknown> | null): string {
   return orchestrationRequestId.value || requestId.value;
 }
 
+export interface ManagerTaskCreateOptions {
+  readonly taskTitle: string;
+  readonly retryRequest?: string;
+}
+
+export interface KeyedLaunchTask { readonly taskId: string; readonly status: string }
+
+export async function observeKeyedLaunchTasksWithOrca(
+  runId: string, taskTitle: string, execute: ChildExecutor,
+): Promise<EdgeResult<readonly KeyedLaunchTask[]>> {
+  const response = await execute(['orca', 'orchestration', 'task-list', '--run', runId, '--full', '--json']);
+  const result = response.ok ? resultRecord(envelope(response)) : null;
+  const exposedRun = result && record(result.run) ? text(result.run.id) : text(result?.runId);
+  const rows = result?.tasks;
+  if (!result || (exposedRun && exposedRun !== runId) || result.truncated === true
+    || !Array.isArray(rows) || (result.totalCount !== undefined && result.totalCount !== rows.length)
+    || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || typeof row.title !== 'string')
+    || new Set(rows.map((row) => text(row.id))).size !== rows.length) {
+    return { status: 'continue', cause: 'launch_task_census_unavailable', actor: 'provider',
+      nextAction: { kind: 'reconcile_manager_task', note: 'Obtain a complete native Task list for the exact selected Run before allocating any Task.' } };
+  }
+  return { status: 'ok', value: rows.filter((row) => row.title === taskTitle
+    && !['done', 'completed', 'succeeded', 'cancelled', 'abandoned'].includes(text(row.status).toLowerCase()))
+    .map((row) => ({ taskId: text(row.id), status: text(row.status) })) };
+}
+
 export async function createManagerTaskWithOrca(
   runId: string,
   brief: string,
   execute: ChildExecutor,
+  options?: ManagerTaskCreateOptions,
 ): Promise<EdgeResult<{ readonly taskId: string; readonly status: string }>> {
   const value = envelope(await execute([
-    'orca', 'orchestration', 'task-create', '--spec', brief, '--run', runId, '--full', '--json',
+    'orca', 'orchestration', 'task-create', '--spec', brief, '--run', runId,
+    ...(options ? ['--task-title', options.taskTitle] : []),
+    ...(options?.retryRequest ? ['--retry-request', options.retryRequest] : []),
+    '--full', '--json',
   ]));
   const result = resultRecord(value);
   const task = result && record(result.task) ? result.task : null;
   const taskId = text(task?.id);
   const status = text(task?.status);
-  if (taskId && status) return { status: 'ok', value: { taskId, status } };
+  if (taskId && status && (!options || task?.title === undefined || task.title === options.taskTitle))
+    return { status: 'ok', value: { taskId, status } };
   const requestId = mutationRequestId(value);
   return requestId ? {
     status: 'continue', cause: 'manager_task_create_outcome_unknown', actor: 'provider', evidence: { requestId },
@@ -3614,6 +3824,16 @@ export async function prepareWorktreeWithOrca(
     return worktreeContinue('worktree_registry_root_unproven',
       { selectedRepository: repository, registeredRoot: repositoryRoot }, registryRepair);
   }
+  if (request.launchIntent && request.worktreeName) {
+    const derived = request.worktreeName;
+    const occupied = registrations.filter((entry) => {
+      const name = basename(entry.path);
+      return name === derived || (name.startsWith(derived + '-') && /^\d+$/u.test(name.slice(derived.length + 1)));
+    });
+    if (occupied.length) return worktreeContinue('launch_worktree_occupied',
+      { worktreePaths: occupied.map((entry) => entry.path) },
+      'Reconcile the exact existing worktree and native Task ownership. Finish merge cleanup or remove an abandoned workspace through the authorized flow; never allocate a suffixed replacement.');
+  }
   const stale = registrations.filter((entry) => entry.prunable);
   const selectedStale = request.worktreeName
     ? stale.filter((entry) => basename(entry.path) === request.worktreeName)
@@ -3660,16 +3880,20 @@ export async function prepareWorktreeWithOrca(
     };
   }
 
-  const created = resultRecord(envelope(await execute([
+  const creationEnvelope = envelope(await execute([
     'orca', 'worktree', 'create', '--repo', `id:${repositoryId}`, '--name', request.worktreeName!,
     ...(request.baseBranch ? ['--base-branch', request.baseBranch] : []),
     ...(request.issueNumber ? ['--issue', String(request.issueNumber)] : ['--no-parent']),
     '--setup', 'run', '--json',
-  ], 120_000)));
+  ], 120_000));
+  const created = resultRecord(creationEnvelope);
   const worktree = created && record(created.worktree) ? created.worktree : null;
   const id = text(worktree?.id);
   const path = text(worktree?.path);
-  if (!id || !path) return worktreeContinue('worktree_prepare_failed_or_unknown');
+  if (!id || !path) {
+    const requestId = mutationRequestId(creationEnvelope);
+    return worktreeContinue('worktree_prepare_failed_or_unknown', requestId ? { requestId } : {});
+  }
 
   const baseEvidence = { worktreeId: id, worktreePath: path };
   const freshReady = async (
@@ -3914,11 +4138,12 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
         },
       };
     },
-    createManagerTask: (runId, brief) => createManagerTaskWithOrca(
-      runId,
-      brief,
-      (args, timeoutMs) => child(args, cwd, env, timeoutMs),
+    createManagerTask: (runId, brief, options) => createManagerTaskWithOrca(
+      runId, brief, (args, timeoutMs) => child(args, cwd, env, timeoutMs), options,
     ),
+    observeKeyedTasks: (runId, taskTitle) => observeKeyedLaunchTasksWithOrca(
+      runId, taskTitle, (args, timeoutMs) => child(args, cwd, env, timeoutMs)),
+
     readCurrentAssignment: (issueNumber) =>
       observeSelectedIssueAssignment(resolveWorkerAssignmentStorePath(target.projectId, env), issueNumber, target.projectId, input.repository),
     assignmentStoreFile: resolveWorkerAssignmentStorePath(target.projectId, env),
@@ -4256,7 +4481,7 @@ export function parseLaunchAssistantCli(
   const hasTask = Boolean(taskId);
   const hasManagerBrief = managerBrief !== undefined;
   const hasWorktreeSelector = Boolean(worktreeSelector);
-  const hasWorktreeName = Boolean(worktreeName);
+  const hasWorktreeName = Boolean(worktreeName) || Boolean(issueNumber && workClass !== 'merge' && !hasWorktreeSelector);
   if (remotePrBranch && (!issueNumber || !hasWorktreeName || hasWorktreeSelector || workClass === 'merge')) {
     throw new Error('a PR remote --base-branch requires --issue-number and fresh --worktree-name');
   }

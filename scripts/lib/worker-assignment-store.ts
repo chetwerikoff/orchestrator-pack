@@ -121,6 +121,7 @@ export interface WorkerLaunchIntent extends WorkerLaunchKey {
   readonly owner: { readonly pid: number; readonly nonce: string; readonly acquiredAt: number };
   readonly taskId?: string;
   readonly worktreePath?: string;
+  readonly pendingMutation?: 'task-create' | 'worktree-create' | 'worker-start';
   readonly request?: { readonly mutation: 'task-create' | 'worktree-create' | 'worker-start'; readonly id: string };
 }
 export type WorkerLaunchIntentResult =
@@ -479,6 +480,7 @@ function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
     && exactString(owner.nonce, 160) && Number.isSafeInteger(owner.acquiredAt) && owner.acquiredAt > 0
     && (intent.taskId === undefined || exactString(intent.taskId, 160))
     && (intent.worktreePath === undefined || (exactString(intent.worktreePath, 4096) && path.isAbsolute(intent.worktreePath)))
+    && (intent.pendingMutation === undefined || ['task-create', 'worktree-create', 'worker-start'].includes(intent.pendingMutation))
     && (request === undefined || (request && ['task-create', 'worktree-create', 'worker-start'].includes(request.mutation)
       && exactString(request.id, 240))));
 }
@@ -840,7 +842,10 @@ export function workerLaunchIntentStillCurrent(file: string, expected: WorkerLau
 
 export async function updateWorkerLaunchIntent(
   file: string, expected: WorkerLaunchIntent,
-  observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath' | 'request'>,
+  observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath'> & {
+    readonly pendingMutation?: WorkerLaunchIntent['pendingMutation'];
+    readonly request?: WorkerLaunchIntent['request'];
+  },
 ): Promise<WorkerLaunchIntentResult> {
   try {
     return await withCrashRecoverableFileLock<WorkerLaunchIntentResult>(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
@@ -868,6 +873,22 @@ export async function updateWorkerLaunchIntent(
     return { ok: false, reason: error instanceof Error && error.message === 'journal_busy'
       ? 'assignment_store_busy' : 'launch_intent_write_failed' };
   }
+}
+
+/** Release a newly acquired claim only before any native allocation was
+ * attempted. An interrupted or previously observed effect must stay durable. */
+export async function discardPristineWorkerLaunchIntent(file: string, expected: WorkerLaunchIntent): Promise<boolean> {
+  try {
+    return await withCrashRecoverableFileLock(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
+      const migrated = migrateWorkerAssignmentStoreLocked(file);
+      if (!migrated.ok) return false;
+      const current = migrated.store.launchIntents?.[launchIssueKey(expected.issueNumber)];
+      if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)
+        || current.taskId || current.worktreePath || current.request || current.pendingMutation) return false;
+      return atomicReplaceReadBack(file, { ...withoutLaunchIntent(migrated.store, current.issueNumber),
+        revision: migrated.store.revision + 1 });
+    });
+  } catch { return false; }
 }
 
 /** Consume our intent on a read-only incumbent-ready rerun without minting
