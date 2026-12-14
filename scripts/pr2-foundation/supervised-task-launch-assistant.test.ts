@@ -10432,3 +10432,123 @@ describe('Class A AC4 same Task restart and rebind — launch and real publicati
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+
+describe('Class A AC1 partial launch reuses identity — named worktree placement and settled occupants', () => {
+  it.each(['lost-placement', 'lost-placement-request', 'prepared-before-terminal', 'clean-settled',
+    'dirty-settled', 'live-owned', 'unproven-owner', 'suffix-only'] as const)(
+    'selects the observed unsuffixed workspace or refuses without new allocation: %s', async mode => {
+      const root = mkdtempSync(join(tmpdir(), 'opk-2972-placement-'));
+      try {
+        const env = { ...profileEnv(), OPK_BASE_DIR: root };
+        const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
+        const file = resolveWorkerAssignmentStorePath(key.projectId, env);
+        const registered = join(root, 'registered');
+        const path = join(root, 'native-placement', key.worktreeName + (mode === 'suffix-only' ? '-2' : ''));
+        const id = 'repo::observed-worktree';
+        const taskId = 'task-1';
+        const head = 'a'.repeat(40);
+        const claim = await acquireWorkerLaunchIntent(file, key);
+        if (!claim.ok) throw new Error(claim.reason);
+        const recorded = await updateWorkerLaunchIntent(file, claim.intent, { taskId,
+          ...(mode.startsWith('lost-placement') ? { pendingMutation: 'worktree-create' as const } : {}),
+          ...(mode === 'lost-placement-request' ? { request: { mutation: 'worktree-create' as const, id: 'request-worktree' } } : {}),
+          ...(mode === 'prepared-before-terminal' ? { worktreePath: path } : {}),
+        });
+        if (!recorded.ok) throw new Error(recorded.reason);
+        const calls: string[][] = [];
+        const execute: Parameters<typeof prepareWorktreeWithOrca>[1] = async (argv, _timeout, _env, cwd) => {
+          calls.push([...argv]);
+          const ok = (result: Record<string, unknown>) => ({ ok: true, stdout: okEnvelope(result) });
+          const op = argv.slice(0, 3).join(' ');
+          if (op === 'orca repo list') return ok({ repos: [registeredOrcaRepo('repo', registered)] });
+          if (op === 'orca worktree show') {
+            expect(argv).toContain(mode === 'lost-placement-request' ? 'id:' + id : 'path:' + path);
+            return ok({ worktree: { id, path } });
+          }
+          if (op === 'orca worktree create') {
+            expect(mode).toBe('lost-placement-request');
+            expect(argv).toContain('--retry-request'); expect(argv).toContain('request-worktree');
+            expect(argv).toContain(key.worktreeName);
+            return ok({ worktree: { id, path }, setup: { state: 'not_configured' } });
+          }
+          if (op === 'orca orchestration worker-list') return ok({
+            workers: mode === 'live-owned' ? [{ taskId: 'foreign-task', dispatchId: 'foreign-dispatch', dispatchStatus: 'dispatched' }] : [],
+            page: { hasMore: mode === 'unproven-owner' },
+          });
+          if (op === 'orca orchestration worker-show') return ok({
+            dispatch: { id: 'foreign-dispatch', task_id: 'foreign-task', status: 'dispatched' },
+            terminal: { worktreePath: path },
+          });
+          if (argv[0] === 'git' && argv[1] === 'rev-parse') return { ok: true,
+            stdout: argv.includes('--show-toplevel') ? cwd + '\n' : head + '\n' };
+          if (argv[0] === 'git' && argv[1] === 'remote') return { ok: true, stdout: 'https://github.com/' + key.repository + '.git\n' };
+          if (argv[0] === 'git' && argv[1] === 'worktree') return { ok: true, stdout:
+            'worktree ' + registered + '\nHEAD ' + head + '\nbranch refs/heads/main\n\n'
+            + 'worktree ' + path + '\nHEAD ' + head + '\nbranch refs/heads/owned-1479\n\n' };
+          if (argv[0] === 'git' && argv[1] === 'status') return { ok: true, stdout: mode === 'dirty-settled' ? ' M retained.txt\n' : '' };
+          if (argv[0] === 'git' && argv[1] === 'symbolic-ref') return { ok: true, stdout: 'owned-1479\n' };
+          throw new Error('unexpected effect: ' + argv.join(' '));
+        };
+        const witnesses = {
+          observeOwners: async () => ({ status: 'ok' as const, value: true as const }),
+          observeQuiescence: async (selected: string) => {
+            expect(selected).toBe(path);
+            return { status: 'ok' as const, value: true as const };
+          },
+        };
+        const request = { repository: key.repository, issueNumber: key.issueNumber, taskId,
+          worktreeName: key.worktreeName, baseBranch: 'origin/main', defaultBranch: 'main',
+          managerRefresh: true, launchIntent: recorded.intent,
+          recoverPreparedWorktree: mode === 'prepared-before-terminal',
+          recoverWorktreeMutation: mode.startsWith('lost-placement') };
+        const result = await prepareWorktreeWithOrca(request, execute, witnesses);
+        if (['dirty-settled', 'live-owned', 'unproven-owner', 'suffix-only'].includes(mode)) {
+          expect(result).toMatchObject({ status: 'continue' });
+          expect(JSON.stringify(result)).toContain(path);
+          expect(JSON.stringify(result).toLowerCase()).toContain('merge cleanup');
+        } else {
+          expect(result, JSON.stringify(result)).toMatchObject({ status: 'ok', value: { id, path } });
+        }
+        expect(calls.filter(a => a.slice(0, 3).join(' ') === 'orca worktree create')).toHaveLength(mode === 'lost-placement-request' ? 1 : 0);
+        expect(calls.some(a => a.includes('prune') || a.includes('terminal') && a.includes('create'))).toBe(false);
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.owner.nonce).toBe(claim.intent.owner.nonce);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+
+  it('refuses a dirty settled occupant before allocating a fresh manager Task', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2972-preflight-'));
+    try {
+      const env = { ...profileEnv(), OPK_BASE_DIR: root };
+      const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
+      const file = resolveWorkerAssignmentStorePath(key.projectId, env);
+      const path = join(root, 'native-placement', key.worktreeName);
+      const registered = join(root, 'registered');
+      const head = 'a'.repeat(40);
+      const fixture = freshRepoFixture({ repos: [registeredOrcaRepo('repo', registered)], freshStatus: ' M retained.txt\n',
+        gitInventory: 'worktree ' + registered + '\nHEAD ' + head + '\nbranch refs/heads/main\n\n'
+          + 'worktree ' + path + '\nHEAD ' + head + '\nbranch refs/heads/owned-1479\n\n' });
+      const execute: Parameters<typeof prepareWorktreeWithOrca>[1] = async (argv, timeout, env, cwd) => {
+        if (argv.slice(0, 3).join(' ') === 'orca worktree show') return { ok: true, stdout: okEnvelope({ worktree: { id: 'repo::occupied', path } }) };
+        if (argv.slice(0, 3).join(' ') === 'git rev-parse --verify') return { ok: true, stdout: head + '\n' };
+        return fixture.execute(argv, timeout, env, cwd);
+      };
+      const allocate = vi.fn();
+      const result = await runSupervisedTaskLaunchAssistant({ ...launchInput('manager'), taskId: undefined, worktreeSelector: undefined,
+        managerBrief: 'fresh manager', baseBranch: 'origin/main', env }, {
+        ...deps({ onManagerCreate: allocate, onWorktree: allocate, onSupervised: allocate }),
+        assignmentStoreFile: file,
+        readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
+        observeKeyedTasks: async () => ({ status: 'ok', value: [] }),
+        inspectNamedWorktree: request => prepareWorktreeWithOrca(request, execute, {
+          observeOwners: async () => ({ status: 'ok', value: true }),
+          observeQuiescence: async () => ({ status: 'ok', value: true }),
+        }),
+      });
+      expect(result).toMatchObject({ outcome: 'continue', stage: 'worktree_prepare', observedCause: 'launch_worktree_not_clean' });
+      expect(JSON.stringify(result)).toContain(path);
+      expect(allocate).not.toHaveBeenCalled();
+      expect(fixture.calls.some(call => call.argv.includes('create') || call.argv.includes('prune'))).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
