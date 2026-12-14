@@ -32,7 +32,10 @@ import {
   resolveBindingProjectNamespace,
 } from '../../docs/review-start-claim-run-binding.mjs';
 import { SUPPORTED_NODE_MAJOR } from '../toolchain/node-runtime-contract.mjs';
-import { getPackReviewRun } from './pack-review-run-store.ts';
+import { getPackReviewRun, hasPersistedPackReviewVerdict, hasValidPackReviewDeliveryOutcome,
+  packReviewFinalCapDeltaProvesNoInvocation, type PackReviewRunRecord } from './pack-review-run-store.ts';
+import { readPackReviewAuthority } from '../pack-review-state.ts';
+import { classifyPackReviewPayload, packReviewJournaledPayload } from './pack-review-delivery.ts';
 import {
   beginInfraPauseSegment,
   closeInfraPauseSegment,
@@ -66,6 +69,7 @@ export interface ReviewStartClaimRecord extends UnknownRecord {
   projectNamespace: string;
   firstAttemptAtMonotonicMs: number;
   readinessStartMonotonicMs: number;
+  visibilityOnlyBoundRunId?: string;
 }
 
 /** Supplied only by the owning runner immediately after this invocation persisted its terminal run. */
@@ -793,6 +797,14 @@ function resolveExisting(input: {
   holderContext?: UnknownRecord;
   takeover?: ExplicitDeadReviewerTakeover;
 }): ClaimResult {
+  // An elected post-exit owner is settling the bound original run, not
+  // starting another one. A covering run is not permission to retire its
+  // claim before delivery/notification confirmation.
+  if (input.existing.holder.surface === POST_EXIT_RECOVERY_SURFACE) {
+    return { acquired: false, reason: 'post_exit_recovery_incumbent_observation_required',
+      holder: input.existing.holder, claim: input.existing, path: input.path,
+      namespace: input.namespace, key: input.existing.key };
+  }
   if (verifiedDeadReviewerClaimTakeover(input)) {
     const terminalPath = moveToTerminal(
       input.namespace, input.path, input.existing, 'dead_foreign_reviewer_reclaimed',
@@ -954,6 +966,50 @@ function requireClaim(input: ClaimResult): { ok: true; claim: ReviewStartClaimRe
   return { ok: true, claim: input.claim, path: input.path, namespace: input.namespace };
 }
 
+export const POST_EXIT_RECOVERY_SURFACE = 'pack-review-post-exit-recovery';
+
+/**
+ * The caller has proved the bound run's runner is dead. Transfer its exact
+ * claim under the start/complete mutex only when the holder is dead or the
+ * binding was visibility-only (not delivery ownership). Rotate the generation
+ * before any async source or delivery work.
+ */
+export function acquirePostExitRecoveryClaim(input: {
+  projectId: string;
+  prNumber: number;
+  headSha: string;
+  runId: string;
+  expected: ReviewStartClaimRecord;
+}): ClaimResult {
+  const namespace = resolveReviewStartClaimNamespace({ projectId: input.projectId });
+  const path = claimPath(namespace, input.prNumber, input.headSha);
+  const refused = (): ClaimResult => ({
+    acquired: false, reason: 'post_exit_recovery_incumbent_observation_required', namespace, path,
+  });
+  const elected = withMutex(claimLockDir(namespace, input.prNumber, input.headSha), () => {
+    const read = readClaimRecord(path);
+    const current = read.record;
+    if (!read.ok || !current || current.state !== 'active'
+        || !sameGeneration(current, input.expected)
+        || current.projectNamespace !== input.projectId
+        || current.prNumber !== input.prNumber || current.headSha !== input.headSha
+        || current.boundRunId !== input.runId || current.manualResolutionRequired
+        || current.holder.host.toLowerCase() !== hostname().toLowerCase()) return refused();
+    const visibilityOnly = current.holder.surface !== POST_EXIT_RECOVERY_SURFACE
+      && current.visibilityOnlyBoundRunId === input.runId;
+    if (!visibilityOnly && holderLiveness(current).outcome !== 'provably_not_alive') return refused();
+    const record: ReviewStartClaimRecord = {
+      ...current,
+      holder: newHolder(POST_EXIT_RECOVERY_SURFACE, { generation: randomUUID() }),
+      acquiredAtUtc: nowIso(),
+    };
+    delete record.visibilityOnlyBoundRunId;
+    atomicWriteJson(path, record);
+    return { acquired: true, recovered: true, claim: record, namespace, path, key: record.key };
+  });
+  return 'acquired' in elected ? elected : refused();
+}
+
 export function testReviewStartClaimOwnership(input: ClaimResult): boolean {
   const required = requireClaim(input);
   if (!required.ok) return false;
@@ -983,10 +1039,23 @@ export function bindReviewStartClaimToVisibleRun(input: ClaimResult, reviewRuns:
   const covering = visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace);
   const runId = asString(covering?.runId);
   if (!runId) return { ok: false, reason: 'no_visible_run' };
-  const current = asString(required.claim.boundRunId);
-  if (current && current !== runId) return { ok: false, reason: 'bound_to_other_run', boundRunId: current };
-  const updated = updateReviewStartClaimRecordFields(input, { boundRunId: runId });
-  return updated.ok ? { ok: true, boundRunId: runId, claimResult: input } : updated;
+  const lock = claimLockDir(required.namespace, required.claim.prNumber, required.claim.headSha);
+  return withMutex(lock, () => {
+    const read = readClaimRecord(required.path);
+    if (!read.ok || !read.record) return { ok: false, reason: 'ambiguous_claim', detail: read.reason };
+    if (read.record.state !== 'active' || !sameGeneration(read.record, required.claim)) {
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    const current = asString(read.record.boundRunId);
+    if (current && current !== runId) return { ok: false, reason: 'bound_to_other_run', boundRunId: current };
+    // Visibility is not an assertion that this process runs or delivers the
+    // review. Never downgrade an existing explicit (or legacy unknown) binding.
+    const record: ReviewStartClaimRecord = current ? read.record
+      : { ...read.record, boundRunId: runId, visibilityOnlyBoundRunId: runId };
+    if (!current) atomicWriteJson(required.path, record);
+    input.claim = record;
+    return { ok: true, boundRunId: runId, claimResult: input };
+  }) as UnknownRecord;
 }
 
 /**
@@ -1026,11 +1095,13 @@ export function bindReviewStartClaimToInitiatingRun(
       || persisted.headSha.toLowerCase() !== read.record.headSha) {
       return { ok: false, reason: 'initiating_run_mismatch' };
     }
-    if (bound === runId) {
+    if (bound === runId && read.record.visibilityOnlyBoundRunId === undefined) {
       input.claim = read.record;
       return { ok: true, boundRunId: runId, claimResult: input };
     }
     const updated: ReviewStartClaimRecord = { ...read.record, boundRunId: runId };
+    // Explicit run ownership supersedes any earlier visibility-only binding.
+    delete updated.visibilityOnlyBoundRunId;
     atomicWriteJson(required.path, updated);
     input.claim = updated;
     return { ok: true, boundRunId: runId, claimResult: input };
@@ -1127,10 +1198,48 @@ export function completeReviewStartClaim(
   }) as UnknownRecord;
 }
 
-export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[] = [], failure = ''): UnknownRecord {
+/** The runner supplies this only after recredentialing the full source census
+ * and observing the exact-head status through the existing delivery path. */
+export interface VerifiedPostExitSettlement {
+  runId: string;
+  projectId: string;
+  storeRoot: string;
+  requiredStatusState: 'pending' | 'success' | 'failure';
+}
+
+export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[] = [], failure = '',
+  settlement?: VerifiedPostExitSettlement): UnknownRecord {
   const required = requireClaim(input);
   if (!required.ok) return required.result;
-  if (!visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {
+  if (settlement) {
+    const settled = releaseForTerminalizedRun({
+      ...settlement, prNumber: required.claim.prNumber, headSha: required.claim.headSha,
+      namespace: required.namespace, expectedClaim: required.claim,
+    });
+    if (settled.ok === true) return settled;
+    if (settled.reason === 'lost_ownership' || settled.reason === 'no_active_claim') return settled;
+  }
+  const boundRunId = asString(required.claim.boundRunId);
+  const boundGptRun = Boolean(boundRunId && reviewRuns.some(value => {
+    const run = asRecord(value);
+    const round = asRecord(run.reviewRound);
+    if (asString(run.id ?? run.runId) !== boundRunId || round.reviewer !== 'gpt') return false;
+    // Only a genuinely failed, exact bound delta can be retried on proof of
+    // no invocation. In particular, a stale list projection is not a
+    // persisted terminal, and partial legacy rows do not prove no invocation.
+    if (run.automaticBudgetDisposition !== 'non_consuming_explicit'
+        || run.stale === true || run.latestRunStatus !== 'failed'
+        || run.id !== boundRunId || run.runId !== boundRunId
+        || run.projectId !== required.claim.projectNamespace || run.prNumber !== required.claim.prNumber
+        || run.targetSha !== required.claim.headSha || run.headSha !== required.claim.headSha
+        || !Array.isArray(round.sourceSlots) || round.sourceSlots.length === 0
+        || round.sourceSlots.length !== round.cardinality) return true;
+    try {
+      return !packReviewFinalCapDeltaProvesNoInvocation(run as unknown as PackReviewRunRecord);
+    } catch { return true; }
+  }));
+  if (!settlement && !boundGptRun
+      && !visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {
     return completeReviewStartClaim(input, 'released_for_retry', reviewRuns, { failure });
   }
   return completeReviewStartClaim(input, 'escalated_ambiguous', [], { failure, reason: 'post_exit_state_ambiguous' });
@@ -1287,6 +1396,9 @@ export function reaperSweep(input: { projectId?: string; namespace?: string; rev
     const key = asString(actionRow.key);
     const record = records.find((candidate) => candidate.key === key);
     if (!record) continue;
+    // A recovery claim is completed by exact delivery proof, not visibility.
+    // A subsequent scoped reconcile can elect a new owner if this one dies.
+    if (record.holder.surface === POST_EXIT_RECOVERY_SURFACE) continue;
     const path = claimPath(namespace, record.prNumber, record.headSha);
     const decision = asRecord(actionRow.decision);
     if (decision.action === 'terminalize') {
@@ -1497,8 +1609,85 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
     // An unbound claim may belong to a newly acquired concurrent start. Only
     // the initiating run's explicit binding authorizes terminal recovery release.
     if (!bound) return { ok: false, reason: 'superseded_claim', boundRunId: '', holder: read.record.holder };
+    if (payload.expectedClaim && !sameGeneration(read.record, payload.expectedClaim as ReviewStartClaimRecord)) {
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    if (read.record.holder.surface === POST_EXIT_RECOVERY_SURFACE
+        && (!payload.expectedClaim || payload.requiredStatusState === undefined)) {
+      // A legacy visibility-only terminal release is not completion authority
+      // for a recovery owner awaiting exact status and notification proof.
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    if (payload.requiredStatusState !== undefined) {
+      // Exact settled-run proof is re-read under the claim lock. An attempted
+      // send, an unbound owner or a visible but partial round is not completion.
+      try {
+        const storeRoot = asString(payload.storeRoot);
+        const run = getPackReviewRun(runId, { projectId, storeRoot });
+        const authority = readPackReviewAuthority(prNumber, { storeRoot });
+        const round = run?.reviewRound;
+        const notification = run?.deliveryOutcomes.workerNotification;
+        const binding = asRecord(asRecord(run).workerNotificationBinding);
+        const status = run?.deliveryOutcomes.requiredStatus;
+        const requiredStatus = payload.requiredStatusState;
+        // A final advisory-only verdict is commented/success, not raw clean.
+        // Use the same persisted classification as delivery and require the
+        // exact authority terminal to have closed the required logical stage.
+        const journaled = run && packReviewJournaledPayload(run);
+        const advisorySuccess = journaled?.verdict === 'findings'
+          && classifyPackReviewPayload(journaled).terminalStatus === 'commented'
+          && authority?.terminal?.reviewVerdict === 'findings'
+          && authority.terminal.reviewStatus === 'commented'
+          && authority.cycle?.reviewStageComplete === true;
+        // An unbound, fully delivered intermediate R1 is not final review
+        // success. Its pending status permits the next required round; there
+        // is no owner notification target to invent. Bound runs still require
+        // the original confirmed notification, even for pending status.
+        const unboundIntermediate = requiredStatus === 'pending'
+          && run?.reviewVerdict === 'clean' && !asString(run.linkedSessionId)
+          && asRecord(run).workerNotificationBinding === undefined
+          && run.logicalRoundOrdinal === 1 && run.logicalRoundCap === 2
+          && authority?.cycle?.frozenTier === 'T3' && authority.cycle.frozenCap === 2
+          && authority.cycle.cycleId === run.reviewCycleId
+          && authority.cycle.state === 'open' && authority.cycle.reviewStageComplete !== true
+          && authority.cycle.consumedRoundOrdinals?.length === 1
+          && authority.cycle.consumedRoundOrdinals[0] === 1
+          && authority.terminal?.logicalRoundOrdinal === 1;
+        if (!storeRoot || !run || run.id !== runId || run.runId !== runId
+            || run.projectId !== projectId || run.prNumber !== prNumber
+            || run.targetSha !== headSha || run.headSha !== headSha
+            || run.automaticBudgetDisposition === 'non_consuming_explicit'
+            || !hasPersistedPackReviewVerdict(run) || round?.reviewer !== 'gpt'
+            || round.settledSourceCount !== round.cardinality || round.cardinality < 1
+            || round.sourceSlots.length !== round.cardinality
+            || !round.sourceSlots.every(slot => {
+              const receipt = asRecord(asRecord(slot.terminalResult).source_comment_receipt);
+              return (slot.terminalClass === 'complete_clean' || slot.terminalClass === 'complete_findings')
+                && asRecord(slot.terminalResult).source_comment_authority === 'credentialed_github'
+                && receipt.runId === run.id && receipt.headSha === headSha
+                && receipt.prNumber === prNumber && receipt.slotId === slot.slotId
+                && receipt.invocationId === slot.invocationId;
+            })
+            || authority?.currentHeadSha !== headSha || authority.terminal?.runId !== runId
+            || authority.publication?.terminalRunId !== runId
+            || authority.publication.headSha !== headSha || authority.publication.status !== 'succeeded'
+            || run.deliveryOutcomes.githubComment?.state !== 'succeeded'
+            || status?.state !== 'succeeded'
+            || (requiredStatus !== 'success' && requiredStatus !== 'failure' && requiredStatus !== 'pending')
+            || (requiredStatus === 'success' && ((run.reviewVerdict !== 'clean' && !advisorySuccess)
+              || authority.cycle?.state !== 'closed'))
+            || (requiredStatus === 'failure' && run.reviewVerdict !== 'findings')
+            || (!unboundIntermediate && (binding.schemaVersion !== 1 || binding.headSha !== headSha
+              || !asString(binding.runtime) || !asString(binding.id) || !asString(binding.generation)
+              || !asString(binding.workspacePath)
+              || !hasValidPackReviewDeliveryOutcome(notification, `worker-notification:${runId}:${headSha}`)
+              || !['succeeded', 'delivered'].includes(notification.state)))) {
+          return { ok: false, reason: 'post_exit_settlement_unverified' };
+        }
+      } catch { return { ok: false, reason: 'post_exit_settlement_unverified' }; }
+    }
     const terminalPath = moveToTerminal(namespace, path, read.record, 'released_after_run_terminalized', { runId });
-    return { ok: true, terminalPath, key: read.record.key };
+    return { ok: true, terminalPath, key: read.record.key, outcome: 'released_after_run_terminalized' };
   }) as UnknownRecord;
 }
 

@@ -42,6 +42,10 @@ export const REPOSITORY_DENYLIST = [
   'credentials/**',
 ] as const;
 
+// Every declaration lives under docs/declarations/, so the Issue root ceiling
+// always includes it even when the Issue author omitted the line.
+export const IMPLICIT_ISSUE_ROOT = 'docs/declarations/';
+
 export const REPOSITORY_ALLOWED_ROOTS = [
   '.claude/skills/**',
   '.cursor/rules/**',
@@ -323,6 +327,18 @@ export function policySubset(
   return narrow.entries.every((candidate) =>
     broad.entries.some((parent) => pathPatternWithin(candidate, parent)),
   );
+}
+
+/** Issue roots plus the implicit declaration root, unless already covered by spelling. */
+export function withImplicitIssueRoot(roots: readonly string[]): string[] {
+  const canonical = canonicalizeEntries(roots, 'allowed_roots');
+  if (
+    canonical.ok &&
+    canonicalTexts(canonical.entries).includes(IMPLICIT_ISSUE_ROOT)
+  ) {
+    return [...roots];
+  }
+  return [...roots, IMPLICIT_ISSUE_ROOT];
 }
 
 function arraysAreCanonical(
@@ -1306,7 +1322,9 @@ export function producePrScopeDeclaration(argv: string[]): PrScopeDeclaration | 
   const issueConstraints = parseIssueBody(
     issueBodyForProducer(repoRoot, issueNumber!, issueBodyFile),
   );
-  const roots = issueConstraints.allowed_roots ?? [...REPOSITORY_ALLOWED_ROOTS];
+  const roots = withImplicitIssueRoot(
+    issueConstraints.allowed_roots ?? REPOSITORY_ALLOWED_ROOTS,
+  );
   const declaredEntries = canonicalizeEntries(
     [...declaredPaths, ...declaredPrefixes],
     'declared_paths',

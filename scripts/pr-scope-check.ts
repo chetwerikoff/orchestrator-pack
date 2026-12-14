@@ -24,6 +24,7 @@ import {
   policySubset,
   selectDeclarationArtifact,
   selectLiveIssueScope,
+  withImplicitIssueRoot,
   type PrScopeDeclaration,
 } from './pr-scope-declaration.ts';
 import { listIssueSnapshots } from '../plugins/task-declaration/lib/snapshot.ts';
@@ -756,7 +757,10 @@ function checkImplementationPrScope(
   if (
     !policySubset(issueConstraints.denylist, declaration.denylist) ||
     (issueConstraints.allowed_roots !== undefined &&
-      !policySubset(declaration.allowed_roots, issueConstraints.allowed_roots))
+      !policySubset(
+        declaration.allowed_roots,
+        withImplicitIssueRoot(issueConstraints.allowed_roots),
+      ))
   ) {
     return {
       ok: false,
