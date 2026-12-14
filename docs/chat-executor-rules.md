@@ -263,7 +263,8 @@ After every new commit or history rewrite:
   [worker lifecycle](orchestration-runbook.md#worker-lifecycle-concise-reference).
   Final-cap findings fixes get at most one non-consuming F..T batch in the active
   cycle; after that, a later non-equivalent head requires the existing order-C
-  architect check. A verified changed behavior-criteria body requires current-head
+  architect check. Exception: in the active T3 GPT round-2 CHANGES_REQUESTED cycle, exactly one prior reviewer-invoked, persisted and delivered findings delta H2 permits the existing fixer to commit any green strict descendant H3 (no fixer-authorship/provenance gate), then one additional non-consuming H2..H3 verification with the original slots. Fixer submission is not clean; a clean verification settles, findings exhaust the cycle budget and lead to order C at the next non-equivalent head. Proven uninvoked failures do not spend this budget; no logical round 3.
+  A verified changed behavior-criteria body requires current-head
   non-success status write/read-back on first observation and an ordinary
   digest-bound continuation cycle, even when returning to historical criteria.
   An unverified mismatch cannot inherit historical green.
