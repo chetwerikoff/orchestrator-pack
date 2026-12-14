@@ -2371,7 +2371,7 @@ export function createPackReviewRun(input: CreatePackReviewRunInput): {
         && isFinalCapFixVerificationFrontier(authority, original, first)
         && delta.fromSha === first.targetSha && delta.toSha !== first.targetSha
         && delta.selectedBaseRef === first.finalCapDelta?.selectedBaseRef
-        && isDeepStrictEqual(delta.priorFindings, [...first.finalCapDelta.priorFindings, ...first.findings]);
+        && isDeepStrictEqual(delta.priorFindings, [...first.finalCapDelta!.priorFindings, ...first.findings]);
       if (exact || (first && !admitsVerification)) {
         // After H3 allocation, even an unfinished record owns the existing
         // election; another competing head cannot allocate a replacement.
