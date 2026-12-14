@@ -34,6 +34,7 @@ import {
 import { SUPPORTED_NODE_MAJOR } from '../toolchain/node-runtime-contract.mjs';
 import { getPackReviewRun, hasPersistedPackReviewVerdict, hasValidPackReviewDeliveryOutcome } from './pack-review-run-store.ts';
 import { readPackReviewAuthority } from '../pack-review-state.ts';
+import { classifyPackReviewPayload, packReviewJournaledPayload } from './pack-review-delivery.ts';
 import {
   beginInfraPauseSegment,
   closeInfraPauseSegment,
@@ -1615,6 +1616,15 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
         const binding = asRecord(asRecord(run).workerNotificationBinding);
         const status = run?.deliveryOutcomes.requiredStatus;
         const requiredStatus = payload.requiredStatusState;
+        // A final advisory-only verdict is commented/success, not raw clean.
+        // Use the same persisted classification as delivery and require the
+        // exact authority terminal to have closed the required logical stage.
+        const journaled = run && packReviewJournaledPayload(run);
+        const advisorySuccess = journaled?.verdict === 'findings'
+          && classifyPackReviewPayload(journaled).terminalStatus === 'commented'
+          && authority?.terminal?.reviewVerdict === 'findings'
+          && authority.terminal.reviewStatus === 'commented'
+          && authority.cycle?.reviewStageComplete === true;
         // An unbound, fully delivered intermediate R1 is not final review
         // success. Its pending status permits the next required round; there
         // is no owner notification target to invent. Bound runs still require
@@ -1650,7 +1660,8 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
             || run.deliveryOutcomes.githubComment?.state !== 'succeeded'
             || status?.state !== 'succeeded'
             || (requiredStatus !== 'success' && requiredStatus !== 'failure' && requiredStatus !== 'pending')
-            || (requiredStatus === 'success' && (run.reviewVerdict !== 'clean' || authority.cycle?.state !== 'closed'))
+            || (requiredStatus === 'success' && ((run.reviewVerdict !== 'clean' && !advisorySuccess)
+              || authority.cycle?.state !== 'closed'))
             || (requiredStatus === 'failure' && run.reviewVerdict !== 'findings')
             || (!unboundIntermediate && (binding.schemaVersion !== 1 || binding.headSha !== headSha
               || !asString(binding.runtime) || !asString(binding.id) || !asString(binding.generation)
