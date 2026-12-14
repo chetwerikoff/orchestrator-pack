@@ -1800,6 +1800,28 @@ describe('Orca assignment resolution', () => {
     });
   });
 
+  it('keeps an exact exited orphaned external not_requested terminal inactive, not gone (#2982)', () => {
+    const shown = {
+      dispatch: { status: 'failed' },
+      worker: { agent_terminal_handle: 'term-old', worktree_id: 'repo::tree', startOptions: { terminal: 'term-old', agent: null } },
+      terminal: { handle: 'term-old', orphaned: true, connected: false, writable: false },
+      terminalResource: { terminalHandle: 'term-old', worktreeId: 'repo::tree',
+        originDispatchId: 'dispatch-1', ownerDispatchId: 'dispatch-1', ownershipState: 'external',
+        retainedReason: 'external_terminal', releaseState: 'not_requested' },
+      observation: { exactWorker: true, status: 'exited' },
+    };
+    const runJson = vi.fn((): OrcaJsonResponse => ({ ok: true, result: shown }));
+    const adapter = new OrcaTaskRuntimeAdapter({ runJson: runJson as never });
+    const input = { provider: 'orca', bindingKey: 'dispatch-1' };
+    expect(adapter.resolveAssignmentWorker(input)).toEqual({
+      status: 'failed', operation: 'resolve_assignment_worker', reason: 'assignment_target_inactive',
+    });
+    expect(adapter.observeAssignmentLifecycle(input)).toEqual({
+      status: 'ok', value: { kind: 'terminal', released: false },
+    });
+    expect(runJson.mock.calls).toHaveLength(2);
+  });
+
   it('classifies an exact exited target as gone after its terminal is released', () => {
     const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
       if (args[0] === 'terminal' && args[1] === 'show') {
@@ -1835,6 +1857,9 @@ describe('Orca assignment resolution', () => {
     expect(adapter.resolveAssignmentWorker({ provider: 'orca', bindingKey: 'dispatch-1' })).toEqual({
       status: 'ok',
       value: { kind: 'gone', workerId: 'term-owned' },
+    });
+    expect(adapter.observeAssignmentLifecycle({ provider: 'orca', bindingKey: 'dispatch-1' })).toEqual({
+      status: 'ok', value: { kind: 'terminal', released: true, workerId: 'term-owned' },
     });
   });
 

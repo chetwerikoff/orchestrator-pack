@@ -785,6 +785,7 @@ export async function runSupervisedWorkerStart(input: {
       file,
       expected: expectedCurrent,
       adapter: selectedAdapter,
+      expectedWorktreeId: retry?.worktreeId,
       ...(mode === 'exact_terminal_worktree' || providerRetry
         ? { proveTerminalGone: (expected: WorkerAssignmentRecord) => readTerminalGoneDispatch(expected, inspect) }
         : {}),

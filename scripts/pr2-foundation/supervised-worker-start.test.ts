@@ -1605,7 +1605,8 @@ describe('Issue #2754 AC6 fresh-instance external stop boundary', () => {
 
 
 describe('Issue #2972 exact-terminal retry producer', () => {
-  it.each(['ready', 'native-refused', 'wrong-predecessor', 'wrong-placement'] as const)(
+  it.each(['ready', 'native-refused', 'wrong-predecessor', 'wrong-placement', 'exited', 'exited-live',
+    'exited-foreign-owner', 'exited-missing-tree', 'exited-ambiguous'] as const)(
     'uses only the exact admitted replacement terminal and owned predecessor: %s', async mode => {
       const env = { ...process.env, OPK_BASE_DIR: root() };
       const projectId = 'orchestrator-pack';
@@ -1626,20 +1627,26 @@ describe('Issue #2972 exact-terminal retry producer', () => {
           retryAssignmentGeneration: prior.assignment.generation } });
       if (!recorded.ok) throw new Error(recorded.reason);
       const placement = inspectPlacement({ terminalWorktree: mode === 'wrong-placement' ? 'repo::foreign' : canonicalWorktree });
+      const exited = mode.startsWith('exited');
+      const dispatch = { id: dispatchId, taskId, status: 'failed' };
+      const shown = { dispatch,
+        worker: { agent_terminal_handle: 'term-old', worktree_id: mode === 'exited-missing-tree' ? undefined : canonicalWorktree,
+          startOptions: { terminal: 'term-old', agent: null } },
+        terminalResource: { ownershipState: 'external', retainedReason: 'external_terminal', terminalHandle: 'term-old',
+          worktreeId: mode === 'exited-missing-tree' ? undefined : canonicalWorktree,
+          originDispatchId: dispatchId, ownerDispatchId: mode === 'exited-foreign-owner' ? 'dispatch-foreign' : dispatchId,
+          ...(exited ? { releaseState: 'not_requested' } : {}) },
+        observation: { exactWorker: exited && mode !== 'exited-ambiguous', status: mode === 'exited-live' ? 'live' : exited ? 'exited' : 'missing' },
+        terminal: exited ? { handle: 'term-old', orphaned: true, connected: false, writable: false } : null };
       const inspect = async (argv: readonly string[]) => {
-        const dispatch = { id: dispatchId, taskId, status: 'failed' };
         if (argv[1] === 'dispatch-show') return { ok: true, stdout: envelope({ dispatch }) };
-        if (argv[1] === 'worker-show') return { ok: true, stdout: envelope({ dispatch,
-          worker: { agent_terminal_handle: 'term-old', worktree_id: canonicalWorktree,
-            startOptions: { terminal: 'term-old', agent: null } },
-          terminalResource: { ownershipState: 'external', retainedReason: 'external_terminal', terminalHandle: 'term-old', worktreeId: canonicalWorktree,
-            originDispatchId: dispatchId, ownerDispatchId: dispatchId },
-          observation: { exactWorker: false, status: 'missing' }, terminal: null }) };
+        if (argv[1] === 'worker-show') return { ok: true, stdout: envelope(shown) };
         return placement(argv);
       };
+      const native = new OrcaTaskRuntimeAdapter({ runJson: vi.fn((): OrcaJsonResponse => ({ ok: true, result: shown })) as never, env });
       const calls: string[][] = [];
       const result = await runSupervisedWorkerStart({ mode: 'exact_terminal_worktree', role: 'worker',
-        issueNumber: 1416, repository, projectId, env, adapter: adapter({ kind: 'gone' }),
+        issueNumber: 1416, repository, projectId, env, adapter: exited ? native : adapter({ kind: 'gone' }),
         launchIntent: recorded.intent, retryPredecessor: { dispatchId, worktreeId: canonicalWorktree },
         orcaArgs: ['--task', taskId, '--retry-of', dispatchId, '--terminal', canonicalTerminal],
         inspect, execute: async argv => {
@@ -1649,7 +1656,7 @@ describe('Issue #2972 exact-terminal retry producer', () => {
             ? { ok: false, stdout: JSON.stringify({ ok: false, error: { code: 'task_not_startable', message: 'Native retry rejected the Task' } }) }
             : { ok: true, stdout: envelope({ taskId, dispatchId: 'dispatch_new', state: 'ready', effects: producerEffects() }) };
         } });
-      if (mode === 'ready') {
+      if (mode === 'ready' || mode === 'exited') {
         expect(result).toMatchObject({ ok: true, assignment: { taskId, bindingKey: 'dispatch_new', generation: 2 } });
         expect(currentWorkerAssignment(file, 1416)?.bindingKey).toBe('dispatch_new');
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']).toBeUndefined();
@@ -1659,7 +1666,7 @@ describe('Issue #2972 exact-terminal retry producer', () => {
         expect(currentWorkerAssignment(file, 1416)).toEqual(prior.assignment);
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']?.owner.nonce).toBe(claim.intent.owner.nonce);
       }
-      expect(calls).toEqual(mode === 'ready' || mode === 'native-refused'
+      expect(calls).toEqual(mode === 'ready' || mode === 'native-refused' || mode === 'exited'
         ? [['--task', taskId, '--retry-of', dispatchId, '--terminal', canonicalTerminal, '--full', '--json']] : []);
     });
 });

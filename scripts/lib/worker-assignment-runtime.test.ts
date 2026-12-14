@@ -9,6 +9,7 @@ import type { RuntimeAdapter } from '../runtime/contracts.ts';
 import { DeterministicRuntimeAdapter } from '../runtime/test-adapter.ts';
 import { OrcaTaskRuntimeAdapter } from '../orca-runtime/task-adapter.ts';
 import type { OrcaJsonResponse } from '../orca-runtime/native.ts';
+import { readTerminalGoneDispatch } from '../pr2-foundation/supervised-worker-start.ts';
 import {
   publishCurrentWorkerAssignment,
   resolveWorkerAssignmentStorePath,
@@ -704,7 +705,7 @@ describe('Issue #2655 exact reboot evidence with adapter-unresolved assignment',
     expect(result).toEqual({ status: 'target_unresolved' });
   });
 
-  it('never substitutes a terminal witness for a live adapter worker or unknown lifecycle', async () => {
+  it('never substitutes a terminal witness for a live adapter worker or incomplete unreleased-terminal evidence', async () => {
     const file = assignmentFile();
     const expected = await publish(file, { bindingKey: 'ctx_3761867313e2' });
     const active = orcaRuntimeWith({ status: 'ok', value: { kind: 'gone' } });
@@ -731,7 +732,7 @@ describe('Issue #2655 exact reboot evidence with adapter-unresolved assignment',
     expect(await admitCurrentWorkerAssignmentReplacement({
       file, expected, adapter: unresolved.adapter, proveTerminalGone: witness,
     })).toEqual({ status: 'target_unresolved' });
-    expect(witness).not.toHaveBeenCalled();
+    expect(witness).toHaveBeenCalledWith(expected);
   });
 
   it('refuses a liveness observation from a different terminal incarnation', async () => {
@@ -745,4 +746,54 @@ describe('Issue #2655 exact reboot evidence with adapter-unresolved assignment',
     expect(await admitCurrentWorkerAssignmentReplacement({ file, expected, adapter: runtime.adapter }))
       .toEqual({ status: 'target_unresolved', reason: 'resolved_target_liveness_identity_mismatch' });
   });
+});
+
+describe('Issue #2982 exact inactive predecessor admission', () => {
+  it.each(['exact', 'same-terminal', 'stale-generation', 'wrong-task', 'wrong-dispatch', 'wrong-worktree',
+    'foreign-owner', 'foreign-origin', 'ambiguous', 'missing-worktree', 'missing-prior-terminal'] as const)(
+    'requires fenced native absence evidence: %s', async mode => {
+      const file = assignmentFile();
+      const expected = await publish(file, { taskId: 'task-2982', bindingKey: 'dispatch-old' });
+      const id = 'repo::tree-2982';
+      const priorTerminalId = 'term-old';
+      const dispatch = { id: expected.bindingKey, taskId: expected.taskId, status: 'failed' };
+      const shown = {
+        dispatch,
+        worker: { agent_terminal_handle: priorTerminalId, worktree_id: id,
+          startOptions: { terminal: priorTerminalId, agent: null } },
+        terminal: { handle: priorTerminalId, orphaned: true, connected: false, writable: false },
+        terminalResource: { terminalHandle: priorTerminalId, worktreeId: id, ownershipState: 'external',
+          retainedReason: 'external_terminal', releaseState: 'not_requested',
+          ownerDispatchId: mode === 'foreign-owner' ? 'dispatch-foreign' : expected.bindingKey,
+          originDispatchId: mode === 'foreign-origin' ? 'dispatch-foreign' : expected.bindingKey },
+        observation: { exactWorker: true, status: 'exited' },
+      };
+      const runJson = vi.fn((): OrcaJsonResponse => ({ ok: true, result: shown }));
+      const adapter = new OrcaTaskRuntimeAdapter({ runJson: runJson as never, env: { OPK_BASE_DIR: roots.at(-1) } });
+      const inspect = async (argv: readonly string[]) => ({
+        ok: true, stdout: JSON.stringify({ ok: true, result: argv[1] === 'dispatch-show'
+          ? { dispatch } : { ...shown, ...(mode === 'ambiguous' ? { observation: { exactWorker: false, status: 'exited' } } : {}) } }),
+      });
+      const witness = vi.fn(async () => {
+        const native = await readTerminalGoneDispatch(expected, inspect);
+        if (!native) return null;
+        return { ...native,
+          ...(mode === 'wrong-task' ? { taskId: 'task-foreign' } : {}),
+          ...(mode === 'wrong-dispatch' ? { dispatchId: 'dispatch-foreign' } : {}),
+          ...(mode === 'wrong-worktree' ? { worktreeId: 'repo::other' } : {}),
+          ...(mode === 'missing-worktree' ? { worktreeId: undefined } : {}),
+          ...(mode === 'missing-prior-terminal' ? { priorTerminalId: undefined } : {}),
+        };
+      });
+      const result = await admitCurrentWorkerAssignmentReplacement({
+        file, expected: mode === 'stale-generation' ? { ...expected, generation: expected.generation + 1 } : expected,
+        adapter, requestedTerminalId: mode === 'same-terminal' ? priorTerminalId : 'term-new',
+        expectedWorktreeId: id, proveTerminalGone: witness,
+      });
+      if (mode === 'exact') expect(result).toEqual({ status: 'replaceable', expected });
+      else if (mode === 'same-terminal') expect(result).toEqual({ status: 'target_unresolved', reason: 'terminal_reuse_unauthorized' });
+      else expect(result.status).toBe(mode === 'stale-generation' ? 'assignment_stale' : 'target_unresolved');
+      if (mode === 'stale-generation') expect(witness).not.toHaveBeenCalled();
+      else expect(witness).toHaveBeenCalledWith(expected);
+    });
 });

@@ -393,7 +393,7 @@ export interface LaunchDependencies {
   /** Read-only Orca worktree-show; never infer identity from --worktree text alone. */
   readonly resolveRestoreWorktree?: (selector: string) => Promise<EdgeResult<RestoreWorktreeIdentity>>;
   /** Complete native terminal list, scoped to this worktree, and Linux CWD/descendant census. */
-  readonly observeRestoreQuiescence?: (path: string) => Promise<EdgeResult<true>>;
+  readonly observeRestoreQuiescence?: (path: string, admittedPlacement?: AdmittedRetryPlacement) => Promise<EdgeResult<true>>;
   /** Native exact-Dispatch/worker-absent witness, not an assignment/store guess. */
   readonly proveTerminalGone?: (assignment: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
   readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean, protectPredecessor: (path: string) => Promise<EdgeResult<true>>) => Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>>;
@@ -1033,12 +1033,81 @@ export async function claudePaneProfileObserved(
     : effortRows.length === 1 && effortLine.test(effortRows[0]!);
 }
 
+type AdmittedRetryPlacement = { readonly terminalId: string; readonly terminalGeneration: string };
+
+function admittedRetryPlacement(
+  intent: WorkerLaunchIntent | undefined,
+  assignment: WorkerAssignmentRecord,
+  selected: RestoreWorktreeIdentity,
+  stillCurrent: () => boolean,
+): AdmittedRetryPlacement | undefined {
+  const placement = intent?.startPlacement;
+  if (!intent || !placement || intent.pendingMutation !== undefined || intent.request !== undefined
+    || !stillCurrent() || intent.taskId !== assignment.taskId
+    || intent.projectId !== assignment.projectId || intent.repository !== assignment.repository
+    || intent.issueNumber !== assignment.issueNumber || intent.role !== assignment.role
+    || assignment.kind !== 'local' || assignment.provider !== 'orca'
+    || placement.retryOf !== assignment.bindingKey || placement.retryAssignmentId !== assignment.assignmentId
+    || placement.retryAssignmentGeneration !== assignment.generation
+    || placement.worktreeSelector !== `id:${selected.id}`
+    || !intent.worktreePath || resolve(intent.worktreePath) !== resolve(selected.path)
+    || !placement.terminalId.trim() || !placement.terminalGeneration.trim()) return undefined;
+  return { terminalId: placement.terminalId, terminalGeneration: placement.terminalGeneration };
+}
+
+/** Prove a selected PID's pane ownership from its environment or kernel parent chain. */
+function admittedPaneOwnsProcess(row: unknown, terminalId: string, procRoot: string): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  const { pid, starttime } = row as { pid?: unknown; starttime?: unknown };
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+
+  const handle = 'ORCA_TERMINAL_HANDLE=' + terminalId;
+  const seen = new Set<number>();
+  const readIdentity = (current: number) => {
+    const stat = readFileSync(join(procRoot, String(current), 'stat'), 'utf8');
+    const end = stat.lastIndexOf(')');
+    if (!stat.startsWith(current + ' (') || end < 0) throw new Error('invalid process stat');
+    const fields = stat.slice(end + 2).split(' ');
+    const parent = Number(fields[1]);
+    const started = fields[19];
+    if (!Number.isSafeInteger(parent) || parent < 0 || !started || !/^\d+$/u.test(started)) {
+      throw new Error('invalid process identity');
+    }
+    return { parent, started };
+  };
+
+  let current = pid;
+  try {
+    while (current > 1 && !seen.has(current)) {
+      seen.add(current);
+      const identity = readIdentity(current);
+      if (current === pid && starttime !== undefined && starttime !== identity.started) return false;
+      let matches = false;
+      try {
+        matches = readFileSync(join(procRoot, String(current), 'environ'), 'utf8').split('\0').includes(handle);
+      } catch {
+        // A selected row with unreadable environment is never exempt, even via ancestry.
+        if (current === pid) return false;
+      }
+      const confirmed = readIdentity(current);
+      if (confirmed.started !== identity.started || confirmed.parent !== identity.parent) return false;
+      if (matches) return true;
+      current = identity.parent;
+    }
+  } catch {
+    // A vanished or malformed kernel identity is not proof of ownership.
+  }
+  return false;
+}
+
 /** Reobserve selected-worktree terminals and Linux /proc processes, ignoring other fleets. */
 export async function observeQuiescentRestoreCensus(
   adapter: RuntimeAdapter,
   worktreePath: string,
   processCensus: (path: string) => readonly unknown[] = collectProcessEvidence,
   platform: string = process.platform,
+  admittedPlacement?: AdmittedRetryPlacement,
+  procRoot = '/proc',
 ): Promise<EdgeResult<true>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): EdgeResult<true> => ({
     status: 'continue', cause, actor: 'operator', evidence,
@@ -1053,6 +1122,7 @@ export async function observeQuiescentRestoreCensus(
   catch { return refusal('worktree_restore_path_unavailable'); }
   const listed = await adapter.listWorkersAsync({ workspace: selected });
   if (listed.status !== 'ok') return refusal('worktree_restore_terminals_incomplete', { reason: listed.reason });
+  let admittedSeen = false;
   for (const item of listed.value) {
     if (!isAbsolute(item.workspacePath)) continue;
     let canonical: string;
@@ -1062,6 +1132,11 @@ export async function observeQuiescentRestoreCensus(
     if (item.identity.runtime !== adapter.id || !item.identity.id.trim() || !item.identity.generation.trim()) {
       return refusal('worktree_restore_terminal_identity_invalid');
     }
+    if (!admittedSeen && item.identity.id === admittedPlacement?.terminalId
+      && item.identity.generation === admittedPlacement.terminalGeneration) {
+      admittedSeen = true;
+      continue;
+    }
     return refusal('worktree_restore_target_terminal_retained',
       { terminalId: item.identity.id, terminalGeneration: item.identity.generation });
   }
@@ -1070,7 +1145,10 @@ export async function observeQuiescentRestoreCensus(
   catch (error) { return refusal('worktree_restore_process_census_unavailable',
     { diagnostic: error instanceof Error ? error.message : String(error) }); }
   if (!Array.isArray(processes)) return refusal('worktree_restore_process_census_unavailable');
-  if (processes.length !== 0) return refusal('worktree_restore_target_process_retained', { processCount: processes.length });
+  const foreign = admittedSeen && admittedPlacement
+    ? processes.filter((row) => !admittedPaneOwnsProcess(row, admittedPlacement.terminalId, procRoot))
+    : processes;
+  if (foreign.length !== 0) return refusal('worktree_restore_target_process_retained', { processCount: foreign.length });
   return { status: 'ok', value: true };
 }
 
@@ -1855,7 +1933,8 @@ async function runLaunch(
           note: `Create a new Task in the same Run${input.runId ? ` ${input.runId}` : ''} for the same Issue ${input.issueNumber}; rerun the same launch with --task <new Task> and unchanged --worktree ${quote(input.worktreeSelector!)}. Preserve this checkout; the failed Task cannot start` },
       }, resources, startedAtMs, timings, deps.now);
     }
-    const census = await deps.observeRestoreQuiescence(selected.value.path);
+    const census = await deps.observeRestoreQuiescence(selected.value.path,
+      ownedRetryOf ? admittedRetryPlacement(launchIntent, earlyCurrent, selected.value, claimCurrent) : undefined);
     if (census.status !== 'ok') return continued(input, 'dispatch_admission_early', census,
       resources, startedAtMs, timings, deps.now);
     restoreBefore = { selected: selected.value };
@@ -2141,7 +2220,8 @@ async function runLaunch(
         nextAction: { kind: 'reconcile_dispatch', note: 'reinspect old/new Task, exact Dispatch and selected worktree without worker-start; retry only after serialized quiescence' },
       }, resources, startedAtMs, timings, deps.now);
     }
-    const finalCensus = await deps.observeRestoreQuiescence!(selected.value.path);
+    const finalCensus = await deps.observeRestoreQuiescence!(selected.value.path,
+      ownedRetryOf ? admittedRetryPlacement(launchIntent, earlyCurrent, selected.value, claimCurrent) : undefined);
     if (finalCensus.status !== 'ok') return continued(input, 'dispatch_admission_final', finalCensus,
       resources, startedAtMs, timings, deps.now);
   }
@@ -4461,7 +4541,7 @@ export async function observeRecoveredLaunchWithOrca(
 export async function prepareOwnedExactRetryWithOrca(
   assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined,
   selector: string | undefined, stillCurrent: () => boolean,
-  quiescence: (path: string) => Promise<EdgeResult<true>>, execute: ChildExecutor,
+  quiescence: (path: string, admittedPlacement?: AdmittedRetryPlacement) => Promise<EdgeResult<true>>, execute: ChildExecutor,
   protectPredecessor?: (path: string) => Promise<EdgeResult<true>>,
 ): Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): Extract<EdgeResult<never>, { status: 'continue' }> => ({
@@ -4546,7 +4626,8 @@ export async function prepareOwnedExactRetryWithOrca(
   if (!live && !absent && !(observation?.exactWorker === true && observation.status === 'exited' && terminal?.orphaned === true)) {
     return refusal('launch_retry_predecessor_not_gone');
   }
-  const quiet = await quiescence(path);
+  const quiet = await quiescence(path, route === 'exact_terminal_worktree' && terminalDispatch && !live
+    ? admittedRetryPlacement(intent, assignment, { id, path }, stillCurrent) : undefined);
   if (quiet.status !== 'ok') return quiet;
   if (!stillCurrent()) return refusal('assignment_stale');
   if (!terminalDispatch && !live) {
@@ -4768,11 +4849,11 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
           note: 'inspect orca worktree show for the exact selected --worktree and retry after reconciliation' },
       };
     },
-    observeRestoreQuiescence: (path) => observeQuiescentRestoreCensus(adapter, path),
+    observeRestoreQuiescence: (path, admittedPlacement) => observeQuiescentRestoreCensus(adapter, path, undefined, undefined, admittedPlacement),
     proveTerminalGone: (assignment) => readTerminalGoneDispatch(assignment,
       (args) => child(['orca', ...args], cwd, env)),
     prepareOwnedExactRetry: (assignment, intent, runId, selector, stillCurrent, protectPredecessor) => prepareOwnedExactRetryWithOrca(
-      assignment, intent, runId, selector, stillCurrent, path => observeQuiescentRestoreCensus(adapter, path),
+      assignment, intent, runId, selector, stillCurrent, (path, admittedPlacement) => observeQuiescentRestoreCensus(adapter, path, undefined, undefined, admittedPlacement),
       (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs), protectPredecessor),
     observeFreshManagerBase: () => observeFreshManagerBaseWithOrca({
       repository: input.repository, taskId: input.taskId ?? '', managerRefresh: true,
