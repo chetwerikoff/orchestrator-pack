@@ -54,11 +54,11 @@ export function ownedPredecessorRoute(worker: unknown, resource: unknown, dispat
     || resource.originDispatchId !== dispatchId || resource.ownerDispatchId !== dispatchId
     || resource.retainedReason === 'legacy_ambiguous') return null;
   const options = worker.startOptions;
-  if (nonEmpty(options.terminal) && ['external', 'released'].includes(nonEmpty(resource.ownershipState))) {
+  if (providerText(options.terminal) && ['external', 'released'].includes(providerText(resource.ownershipState))) {
     return 'exact_terminal_worktree';
   }
-  if (options.terminal === null && nonEmpty(options.agent)
-    && ['owned', 'released'].includes(nonEmpty(resource.ownershipState))) return 'provider_new_top_level';
+  if (options.terminal === null && providerText(options.agent)
+    && ['owned', 'released'].includes(providerText(resource.ownershipState))) return 'provider_new_top_level';
   return null;
 }
 
@@ -639,9 +639,11 @@ export async function runSupervisedWorkerStart(input: {
   const worktree = exactOption(args, '--worktree');
   const retry = input.retryPredecessor;
   const providerRetry = Boolean(retry && mode === 'provider_new_top_level');
-  if (retry && (!input.launchIntent || worktree || (providerRetry ? Boolean(terminal) : !terminal)
-    || delegatedIntegration || exactOption(args, '--retry-of') !== retry.dispatchId || !retry.worktreeId
-    || args.some(arg => ['--agent', '--model', '--effort', '--name', '--repo', '--setup', '--base-branch'].includes(arg)))) {
+  const retryArgs = retry ? ['--task', requestedTaskId, '--retry-of', retry.dispatchId,
+    ...(providerRetry ? [] : ['--terminal', terminal ?? ''])] : [];
+  if (retry && (!input.launchIntent || delegatedIntegration || !retry.worktreeId
+    || (!providerRetry && !terminal)
+    || args.filter(arg => arg !== '--full' && arg !== '--json').join('\0') !== retryArgs.join('\0'))) {
     return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
   }
   if (!retry && args.includes('--retry-of')) return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
@@ -736,7 +738,8 @@ export async function runSupervisedWorkerStart(input: {
       ? prior?.dispatchId !== retry.dispatchId || prior.assignmentId !== expectedCurrent.assignmentId
         || prior.generation !== expectedCurrent.generation || prior.worktreeId !== retry.worktreeId
       : placement?.retryOf !== retry.dispatchId || placement.retryAssignmentId !== expectedCurrent.assignmentId
-        || placement.retryAssignmentGeneration !== expectedCurrent.generation)
+        || placement.retryAssignmentGeneration !== expectedCurrent.generation
+        || placement.terminalId !== terminal || placement.worktreeSelector !== `id:${retry.worktreeId}`)
       || expectedCurrent.taskId !== requestedTaskId || expectedCurrent.bindingKey !== retry.dispatchId
       || expectedCurrent.projectId !== input.projectId || expectedCurrent.role !== role || expectedCurrent.kind !== 'local') {
       return { ok: false, reason: 'assignment_stale' };
