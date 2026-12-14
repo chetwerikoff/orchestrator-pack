@@ -141,7 +141,7 @@ import { getPackReviewerPreferencePath, writePackReviewerPreference } from './li
 import { configuredProfileKey, profileDirs } from './chatgpt-browser-turn/storage-common.ts';
 import { observationRecordPath } from './chatgpt-browser-turn/state-light-turn-observation.ts';
 import {
-  acquireReviewStartClaim, claimPath, completeAfterRunInvoke, resolveReviewStartClaimNamespace,
+  acquireReviewStartClaim, bindReviewStartClaimToInitiatingRun, claimPath, completeAfterRunInvoke, resolveReviewStartClaimNamespace,
 } from './lib/review-start-claim-store.ts';
 import {
   boundIssueSnapshotArtifactPaths,
@@ -8736,7 +8736,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }],
   });
 
-  async function fixture() {
+  async function fixture(mode: 'findings' | 'clean' = 'findings') {
     const root = mkdtempSync(join(tmpdir(), 'pack-review-2573-persisted-json-'));
     roots.push(root);
     const storeRoot = join(root, 'store');
@@ -8774,7 +8774,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       canonicalRepository: repository,
       reviewCycleId: authority.cycle!.cycleId,
       logicalRoundOrdinal: 1, logicalRoundCap: 1,
-      resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume',
+      resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume', linkedSessionId: 'synthetic-class-b-owner',
       reviewRound: round,
     }).run;
 
@@ -8798,7 +8798,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       comments.push({
         id: commentId,
         body: formatPackGptSourceCommentEnvelope(
-          identity, index === 0 ? rawPathlessFinding : 'NO_FINDINGS',
+          identity, index === 0 && mode === 'findings' ? rawPathlessFinding : 'NO_FINDINGS',
         ),
         url: 'https://github.com/' + repository + '/pull/' + prNumber + '#issuecomment-' + commentId,
         issueUrl: 'https://api.github.com/repos/' + repository + '/issues/' + prNumber,
@@ -8811,7 +8811,7 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
       return {
         ...slot, lifecycle: 'terminal' as const, invocationId,
         attemptOrdinal: 1, admissionStartedAtUtc: '2026-10-14T00:00:00Z',
-        terminalClass: index === 0 ? 'complete_findings' : 'complete_clean',
+        terminalClass: index === 0 && mode === 'findings' ? 'complete_findings' : 'complete_clean',
         terminalResult: {
           schema: 'turn-result/v1', state: 'ok', scope: 'none',
           cause: 'github_source_comment_credentialed',
@@ -8832,9 +8832,11 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     const storedPayload = restored.reviewRound!.sourceSlots[0]!.payload as {
       verdict: string; findings: Array<{ filePath?: string; body: string }>;
     };
-    expect(storedPayload.verdict).toBe('findings');
-    expect(storedPayload.findings[0]!.body).toContain('path: (none)');
-    expect(Object.prototype.hasOwnProperty.call(storedPayload.findings[0], 'filePath')).toBe(false);
+    if (mode === 'findings') {
+      expect(storedPayload.verdict).toBe('findings');
+      expect(storedPayload.findings[0]!.body).toContain('path: (none)');
+      expect(Object.prototype.hasOwnProperty.call(storedPayload.findings[0], 'filePath')).toBe(false);
+    } else expect(storedPayload.verdict).toBe('clean');
     const originalBody = comments[0]!.body;
     const originalReceipt = (restored.reviewRound!.sourceSlots[0]!.terminalResult as {
       source_comment_receipt: Record<string, unknown>;
@@ -8846,6 +8848,18 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
     }> = [];
     let currentStatus: string | undefined;
     const statuses: string[] = [];
+    const notify = vi.fn(async () => ({ state: 'delivered' as const, reason: 'fixture' }));
+    const bindClaim = () => {
+      const claim = acquireReviewStartClaim({ projectId: options.projectId, prNumber, headSha: HEAD,
+        surface: 'class-b-dead-runner', startReason: 'manual', reviewRuns: [] });
+      expect(claim.acquired).toBe(true);
+      expect(bindReviewStartClaimToInitiatingRun(claim, run.id, options)).toMatchObject({ ok: true });
+      updatePackReviewRun(run.id, { workerNotificationBinding: {
+        schemaVersion: 1, runtime: 'orca', id: 'synthetic-worker', generation: 'synthetic-generation',
+        workspacePath: process.cwd(), headSha: HEAD,
+      } } as unknown as Partial<PackReviewRunRecord>, options);
+      return claim;
+    };
     const reconcile = () => reconcileStalePackReviewRuns({
       ...options, sourceRepoRoot: process.cwd(), repoSlug: repository,
       prNumber, immediate: true, fixtureCurrentPrHeadSha: HEAD,
@@ -8869,15 +8883,52 @@ describe('Issue #2573 complete-slot persisted JSON reconciliation', () => {
         currentStatus = request.state;
         statuses.push(request.state);
       },
-      fixtureWorkerNotifier: async () => ({ state: 'delivered' as const, reason: 'fixture' }),
+      fixtureWorkerNotifier: notify,
+      fixturePrBody: `Closes #${prNumber}`,
       fixtureIssueTitle: '[T1] Synthetic pathless source',
       fixtureIssueBody: issueBody, fixtureIssueNumber: prNumber,
       fixtureChangedPaths: ['scripts/pack-review-runner.ts'],
       fixtureBoundIssueSnapshotBytes: issueBody,
       resolveRepositorySlug: async () => repository,
     });
-    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile };
+    return { runId: run.id, storeRoot, options, comments, originalBody, originalReceipt, reviews, statuses, reconcile, notify, bindClaim };
   }
+
+  it.each(['clean', 'findings'] as const)('class B post-exit clean or deliverable findings: %s', async mode => {
+    const f = await fixture(mode);
+    const claim = f.bindClaim();
+    const result = await f.reconcile();
+    expect(result.results, JSON.stringify(result)).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: true, statusReconciled: true,
+      claimRelease: { ok: true, outcome: 'released_after_run_terminalized' },
+      ownerNotification: expect.objectContaining({ state: 'delivered' }),
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.statuses.at(-1)).toBe(mode === 'clean' ? 'success' : 'failure');
+    expect(getPackReviewRun(f.runId, f.options)?.reviewVerdict).toBe(mode);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    const writes = f.statuses.length;
+    await f.reconcile();
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(f.statuses).toHaveLength(writes);
+    expect(f.reviews).toHaveLength(1);
+  });
+
+  it.each(['missing', 'conflicting'] as const)('class B post-exit ambiguous: %s source evidence', async mode => {
+    const f = await fixture('clean');
+    const claim = f.bindClaim();
+    if (mode === 'missing') f.comments.pop();
+    else f.comments[0]!.body += '\n';
+    const result = await f.reconcile();
+    expect(result.results).toContainEqual(expect.objectContaining({
+      runId: f.runId, recovered: false, reason: 'post_exit_state_ambiguous',
+      claimRelease: { ok: false, outcome: 'escalated_ambiguous' },
+    }));
+    expect(existsSync(claim.path!)).toBe(false);
+    expect(f.statuses).not.toContain('success');
+    expect(f.notify).not.toHaveBeenCalled();
+    expect(getPackReviewRun(f.runId, f.options)?.reviewVerdict).toBeUndefined();
+  });
 
   it('complete slot persisted JSON accepts a reloaded pathless finding and settles scoped reconcile', async () => {
     const f = await fixture();
