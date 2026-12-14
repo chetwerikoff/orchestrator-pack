@@ -9,6 +9,7 @@ import { OrcaTaskRuntimeAdapter } from '../orca-runtime/task-adapter.ts';
 import type { OrcaJsonResponse } from '../orca-runtime/native.ts';
 import {
   attachWorkerAssignmentIssueNumber,
+  acquireWorkerLaunchIntent, updateWorkerLaunchIntent,
   currentWorkerAssignment,
   parseWorkerAssignmentStore,
   publishCurrentWorkerAssignment,
@@ -1600,4 +1601,64 @@ describe('Issue #2754 AC6 fresh-instance external stop boundary', () => {
     expect(currentWorkerAssignment(file, 2754)).toEqual(published.assignment);
     if (altered === 'assignment') expect(inspect).not.toHaveBeenCalled();
   });
+});
+
+
+describe('Issue #2972 exact-terminal retry producer', () => {
+  it.each(['ready', 'native-refused', 'wrong-predecessor', 'wrong-placement'] as const)(
+    'uses only the exact admitted replacement terminal and owned predecessor: %s', async mode => {
+      const env = { ...process.env, OPK_BASE_DIR: root() };
+      const projectId = 'orchestrator-pack';
+      const repository = 'chetwerikoff/orchestrator-pack';
+      const file = resolveWorkerAssignmentStorePath(projectId, env);
+      const taskId = 'task_1';
+      const dispatchId = 'dispatch_old';
+      const prior = await publishCurrentWorkerAssignment({ file, projectId, repository, issueNumber: 1416,
+        taskId, kind: 'local', provider: 'orca', bindingKey: dispatchId, role: 'worker' });
+      if (!prior.ok) throw new Error(prior.reason);
+      const claim = await acquireWorkerLaunchIntent(file, { projectId, repository, issueNumber: 1416,
+        role: 'worker', worktreeName: 'opk-orchestrator-pack-1416-worker' });
+      if (!claim.ok) throw new Error(claim.reason);
+      const recorded = await updateWorkerLaunchIntent(file, claim.intent, { taskId, pendingMutation: 'worker-start',
+        worktreePath: '/tmp/exact-worktree', startPlacement: { terminalId: canonicalTerminal, terminalGeneration: 'pty-current',
+          worktreeSelector: 'id:' + canonicalWorktree, retryOf: dispatchId,
+          retryAssignmentId: mode === 'wrong-predecessor' ? 'stale-id' : prior.assignment.assignmentId,
+          retryAssignmentGeneration: prior.assignment.generation } });
+      if (!recorded.ok) throw new Error(recorded.reason);
+      const placement = inspectPlacement({ terminalWorktree: mode === 'wrong-placement' ? 'repo::foreign' : canonicalWorktree });
+      const inspect = async (argv: readonly string[]) => {
+        const dispatch = { id: dispatchId, taskId, status: 'failed' };
+        if (argv[1] === 'dispatch-show') return { ok: true, stdout: envelope({ dispatch }) };
+        if (argv[1] === 'worker-show') return { ok: true, stdout: envelope({ dispatch,
+          worker: { agent_terminal_handle: 'term-old', worktree_id: canonicalWorktree },
+          terminalResource: { kind: 'external_terminal', terminalHandle: 'term-old', worktreeId: canonicalWorktree,
+            originDispatchId: dispatchId, ownerDispatchId: dispatchId },
+          observation: { exactWorker: false, status: 'missing' }, terminal: null }) };
+        return placement(argv);
+      };
+      const calls: string[][] = [];
+      const result = await runSupervisedWorkerStart({ mode: 'exact_terminal_worktree', role: 'worker',
+        issueNumber: 1416, repository, projectId, env, adapter: adapter({ kind: 'gone' }),
+        launchIntent: recorded.intent, retryPredecessor: { dispatchId, worktreeId: canonicalWorktree },
+        orcaArgs: ['--task', taskId, '--retry-of', dispatchId, '--terminal', canonicalTerminal],
+        inspect, execute: async argv => {
+          calls.push([...argv]);
+          expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']?.owner.nonce).toBe(claim.intent.owner.nonce);
+          return mode === 'native-refused'
+            ? { ok: false, stdout: JSON.stringify({ ok: false, error: { code: 'task_not_startable', message: 'Native retry rejected the Task' } }) }
+            : { ok: true, stdout: envelope({ taskId, dispatchId: 'dispatch_new', state: 'ready', effects: producerEffects() }) };
+        } });
+      if (mode === 'ready') {
+        expect(result).toMatchObject({ ok: true, assignment: { taskId, bindingKey: 'dispatch_new', generation: 2 } });
+        expect(currentWorkerAssignment(file, 1416)?.bindingKey).toBe('dispatch_new');
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']).toBeUndefined();
+      } else {
+        expect(result.ok).toBe(false);
+        if (mode === 'native-refused') expect(result).toMatchObject({ errorCode: 'task_not_startable', errorMessage: 'Native retry rejected the Task' });
+        expect(currentWorkerAssignment(file, 1416)).toEqual(prior.assignment);
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1416']?.owner.nonce).toBe(claim.intent.owner.nonce);
+      }
+      expect(calls).toEqual(mode === 'ready' || mode === 'native-refused'
+        ? [['--task', taskId, '--retry-of', dispatchId, '--terminal', canonicalTerminal, '--full', '--json']] : []);
+    });
 });
