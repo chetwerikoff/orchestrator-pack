@@ -840,6 +840,12 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       readonly command: string;
       readonly workspace?: 'active' | string;
       readonly terminalGoneRecovery?: Readonly<{ assignment: WorkerAssignment; worktreeId: string }>;
+      // Only the supervised numbered exact-retry admission supplies this pin.
+      // null means first retry placement, not permission to recover an unpinned pane.
+      readonly retryPlacement?: Readonly<{
+        terminalId: string; terminalGeneration: string; worktreeId: string;
+      }> | null;
+      readonly retryPredecessorTerminalId?: string;
     },
     options: RuntimeCallOptions = {},
   ): RuntimeResult<RuntimeWorker> {
@@ -850,10 +856,67 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
         resolveWakeSupervisorStateRoot({ env: this.#options.env }),
       )
       : null;
+    if (input.retryPlacement && (!ownershipPath || !input.workspace || input.workspace === 'active')) {
+      return runtimeFailure('spawn_worker', 'launch_retry_placement_unproven');
+    }
     if (ownershipPath) {
       const persisted = readLaunchTaskTerminalOwnership(ownershipPath);
       if (!persisted.ok) {
         return runtimeFailure('spawn_worker', 'launch_task_terminal_ownership_unreadable');
+      }
+      const pin = input.retryPlacement;
+      if (pin) {
+        const ownership = persisted.value;
+        const identity: RuntimeWorkerIdentity = { runtime: this.id, id: pin.terminalId, generation: pin.terminalGeneration };
+        if (!ownership || ownership.title !== input.title
+          || !sameRuntimeWorker(ownership.identity, identity)
+          || ownership.workspacePath !== input.workspace
+          || input.terminalGoneRecovery?.worktreeId !== pin.worktreeId
+          || input.retryPredecessorTerminalId === pin.terminalId) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_ownership_unproven');
+        }
+        const unique = readLaunchTaskTerminalOwnershipForIdentity(
+          resolveWakeSupervisorStateRoot({ env: this.#options.env }), identity,
+        );
+        if (!unique.ok || !unique.value || unique.value.title !== ownership.title
+          || !sameRuntimeWorker(unique.value.identity, identity)
+          || unique.value.workspacePath !== ownership.workspacePath) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_ownership_unproven');
+        }
+        const listed = this.#run<OrcaTerminalListResult>(['terminal', 'list'], options);
+        if (!listed.ok || !Array.isArray(listed.result?.terminals)
+          || listed.result.truncated !== false || listed.result.totalCount !== listed.result.terminals.length
+          || listed.result.terminals.some(row => !row.handle?.trim() || !row.worktreePath?.trim())) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_inventory_unproven');
+        }
+        const matches = listed.result.terminals.filter(row => row.handle === identity.id
+          || row.worktreeId === pin.worktreeId || row.worktreePath === ownership.workspacePath);
+        const exact = (row: OrcaTerminalSummary | undefined) => row
+          && row.handle === identity.id && row.incarnationId === identity.generation
+          && row.worktreeId === pin.worktreeId && row.worktreePath === ownership.workspacePath;
+        if (matches.length !== 1 || !exact(matches[0])) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_inventory_unproven');
+        }
+        const shown = this.#run<{ terminal?: OrcaTerminalSummary }>(
+          ['terminal', 'show', '--terminal', identity.id], options,
+        );
+        const terminal = shown.ok ? shown.result?.terminal : undefined;
+        if (!terminal || !exact(terminal) || terminal.status !== 'running'
+          || !terminal.command?.trim() || terminal.command.trim() !== input.command.trim()) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_identity_or_executor_unproven');
+        }
+        // Title is mutable. The admitted pin and durable ownership record,
+        // complete census, native incarnation/tree and executor authorize only
+        // this pane, never a replacement and never an ownership-record rewrite.
+        this.#assignmentOwned.set(identity.id, identity);
+        this.#ownedForStop.set(identity.id, identity);
+        this.#stopWorkspace.set(identity.id, ownership.workspacePath);
+        return { status: 'ok', value: { identity, workspacePath: ownership.workspacePath,
+          title: terminal.title ?? null, provenance: 'internal' } };
+      }
+      if (input.retryPlacement === null && persisted.value
+        && persisted.value.identity.id !== input.retryPredecessorTerminalId) {
+        return runtimeFailure('spawn_worker', 'launch_retry_placement_missing');
       }
       if (persisted.value) {
         const ownership = persisted.value;
@@ -865,6 +928,9 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
           && sameRuntimeWorker(current.value.identity, ownership.identity)
           && current.value.title === ownership.title
           && current.value.workspacePath === ownership.workspacePath) {
+          if (input.retryPlacement === null) {
+            return runtimeFailure('spawn_worker', 'launch_retry_placement_missing');
+          }
           if (input.workspace && input.workspace !== 'active'
             && resolve(input.workspace) !== resolve(ownership.workspacePath)) {
             return runtimeFailure('spawn_worker', 'launch_task_terminal_workspace_mismatch');
@@ -899,18 +965,22 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
           if (!terminal || String(terminal.handle ?? '').trim() !== ownership.identity.id
             || typeof terminal.title !== 'string' || !terminal.title.trim()
             || typeof terminal.worktreePath !== 'string' || !terminal.worktreePath.trim()
-            || (terminal.title === ownership.title
-              && resolve(terminal.worktreePath) === resolve(ownership.workspacePath))) {
+            || (resolve(terminal.worktreePath) === resolve(ownership.workspacePath)
+              && (terminal.title === ownership.title
+                || typeof terminal.incarnationId !== 'string' || !terminal.incarnationId.trim()
+                || terminal.incarnationId === ownership.identity.generation))) {
             return runtimeFailure('spawn_worker', 'launch_task_terminal_identity_unproven');
           }
         }
-        // The old owner is provably gone or changed title/worktree. Do not
-        // reuse/send to it; check for a current title owner and spawn anew.
+        // The old owner is provably gone or its handle was reassigned.
+        // A title repaint alone is never disappearance. Do not send to the
+        // old owner; check for a current title owner before first placement.
 
       }
       const existingWorkers = super.listWorkers({ workspace: input.workspace ?? 'active' }, options);
       if (existingWorkers.status !== 'ok') return existingWorkers;
-      if (existingWorkers.value.some((worker) => worker.title === input.title)) {
+      if ((input.retryPlacement === null && existingWorkers.value.length !== 0)
+        || existingWorkers.value.some((worker) => worker.title === input.title)) {
         return runtimeFailure('spawn_worker', 'launch_task_terminal_existing_owner_unproven');
       }
     }
