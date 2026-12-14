@@ -32,7 +32,8 @@ import {
   resolveBindingProjectNamespace,
 } from '../../docs/review-start-claim-run-binding.mjs';
 import { SUPPORTED_NODE_MAJOR } from '../toolchain/node-runtime-contract.mjs';
-import { getPackReviewRun } from './pack-review-run-store.ts';
+import { getPackReviewRun, hasPersistedPackReviewVerdict, hasValidPackReviewDeliveryOutcome } from './pack-review-run-store.ts';
+import { readPackReviewAuthority } from '../pack-review-state.ts';
 import {
   beginInfraPauseSegment,
   closeInfraPauseSegment,
@@ -1127,10 +1128,29 @@ export function completeReviewStartClaim(
   }) as UnknownRecord;
 }
 
-export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[] = [], failure = ''): UnknownRecord {
+/** The runner supplies this only after recredentialing the full source census
+ * and observing the exact-head status through the existing delivery path. */
+export interface VerifiedPostExitSettlement {
+  runId: string;
+  projectId: string;
+  storeRoot: string;
+  requiredStatusState: 'pending' | 'success' | 'failure';
+}
+
+export function releaseAfterRunFailure(input: ClaimResult, reviewRuns: unknown[] = [], failure = '',
+  settlement?: VerifiedPostExitSettlement): UnknownRecord {
   const required = requireClaim(input);
   if (!required.ok) return required.result;
-  if (!visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {
+  if (settlement) {
+    const settled = releaseForTerminalizedRun({
+      ...settlement, prNumber: required.claim.prNumber, headSha: required.claim.headSha,
+      namespace: required.namespace, expectedClaim: required.claim,
+    });
+    if (settled.ok === true) return settled;
+    if (settled.reason === 'lost_ownership' || settled.reason === 'no_active_claim') return settled;
+  }
+  if (!asString(required.claim.boundRunId)
+      && !visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace)) {
     return completeReviewStartClaim(input, 'released_for_retry', reviewRuns, { failure });
   }
   return completeReviewStartClaim(input, 'escalated_ambiguous', [], { failure, reason: 'post_exit_state_ambiguous' });
@@ -1497,8 +1517,55 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
     // An unbound claim may belong to a newly acquired concurrent start. Only
     // the initiating run's explicit binding authorizes terminal recovery release.
     if (!bound) return { ok: false, reason: 'superseded_claim', boundRunId: '', holder: read.record.holder };
+    if (payload.expectedClaim && !sameGeneration(read.record, payload.expectedClaim as ReviewStartClaimRecord)) {
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    if (payload.requiredStatusState !== undefined) {
+      // Exact settled-run proof is re-read under the claim lock. An attempted
+      // send, an unbound owner or a visible but partial round is not completion.
+      try {
+        const storeRoot = asString(payload.storeRoot);
+        const run = getPackReviewRun(runId, { projectId, storeRoot });
+        const authority = readPackReviewAuthority(prNumber, { storeRoot });
+        const round = run?.reviewRound;
+        const notification = run?.deliveryOutcomes.workerNotification;
+        const binding = asRecord(asRecord(run).workerNotificationBinding);
+        const status = run?.deliveryOutcomes.requiredStatus;
+        const requiredStatus = payload.requiredStatusState;
+        if (!storeRoot || !run || run.id !== runId || run.runId !== runId
+            || run.projectId !== projectId || run.prNumber !== prNumber
+            || run.targetSha !== headSha || run.headSha !== headSha
+            || run.automaticBudgetDisposition === 'non_consuming_explicit'
+            || !hasPersistedPackReviewVerdict(run) || round?.reviewer !== 'gpt'
+            || round.settledSourceCount !== round.cardinality || round.cardinality < 1
+            || round.sourceSlots.length !== round.cardinality
+            || !round.sourceSlots.every(slot => {
+              const receipt = asRecord(asRecord(slot.terminalResult).source_comment_receipt);
+              return (slot.terminalClass === 'complete_clean' || slot.terminalClass === 'complete_findings')
+                && asRecord(slot.terminalResult).source_comment_authority === 'credentialed_github'
+                && receipt.runId === run.id && receipt.headSha === headSha
+                && receipt.prNumber === prNumber && receipt.slotId === slot.slotId
+                && receipt.invocationId === slot.invocationId;
+            })
+            || authority?.currentHeadSha !== headSha || authority.terminal?.runId !== runId
+            || authority.publication?.terminalRunId !== runId
+            || authority.publication.headSha !== headSha || authority.publication.status !== 'succeeded'
+            || run.deliveryOutcomes.githubComment?.state !== 'succeeded'
+            || status?.state !== 'succeeded'
+            || (requiredStatus !== 'success' && requiredStatus !== 'failure' && requiredStatus !== 'pending')
+            || (requiredStatus === 'success' && (run.reviewVerdict !== 'clean' || authority.cycle?.state !== 'closed'))
+            || (requiredStatus === 'failure' && run.reviewVerdict !== 'findings')
+            || binding.schemaVersion !== 1 || binding.headSha !== headSha
+            || !asString(binding.runtime) || !asString(binding.id) || !asString(binding.generation)
+            || !asString(binding.workspacePath)
+            || !hasValidPackReviewDeliveryOutcome(notification, `worker-notification:${runId}:${headSha}`)
+            || !['succeeded', 'delivered'].includes(notification.state)) {
+          return { ok: false, reason: 'post_exit_settlement_unverified' };
+        }
+      } catch { return { ok: false, reason: 'post_exit_settlement_unverified' }; }
+    }
     const terminalPath = moveToTerminal(namespace, path, read.record, 'released_after_run_terminalized', { runId });
-    return { ok: true, terminalPath, key: read.record.key };
+    return { ok: true, terminalPath, key: read.record.key, outcome: 'released_after_run_terminalized' };
   }) as UnknownRecord;
 }
 
