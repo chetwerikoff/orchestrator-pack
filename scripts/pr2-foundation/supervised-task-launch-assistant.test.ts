@@ -23,7 +23,7 @@ import {
 } from '../lib/worker-assignment-store.ts';
 import {
   createManagerTaskWithOrca, numberedLaunchIdentity, observeKeyedLaunchTasksWithOrca,
-  observeRecoveredLaunchWithOrca, replayOwnedStartWithOrca,
+  observeRecoveredLaunchWithOrca, replayOwnedStartWithOrca, prepareOwnedExactRetryWithOrca,
   createProductionLaunchDependencies,
   captureLaunchShells,
   cleanupLaunchShells,
@@ -10199,6 +10199,73 @@ describe('Class A AC1 partial launch reuses identity — committed start before 
           expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({ taskId, owner: { pid: process.pid } });
         }
         expect(calls.filter((args) => args.includes('worker-start'))).toHaveLength(mode === 'lost-start-request' ? 1 : 0);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+});
+
+
+describe('Class A AC4 same Task restart and rebind — exact-terminal predecessor preparation', () => {
+  it.each(['failed', 'ready', 'dispatched', 'blocked', 'completed', 'unknown-route', 'live-failed'] as const)(
+    'holds the existing claim through native predecessor recovery: %s', async (mode) => {
+      const root = mkdtempSync(join(tmpdir(), 'opk-2972-retry-'));
+      try {
+        const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
+        const file = resolveWorkerAssignmentStorePath(key.projectId, { ...process.env, OPK_BASE_DIR: root });
+        const path = join(root, 'observed', key.worktreeName);
+        const id = 'repo::observed-worktree';
+        const taskId = 'task-owned';
+        const dispatchId = 'dispatch-predecessor';
+        const prior = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+          issueNumber: key.issueNumber, taskId, bindingKey: dispatchId, role: key.role, kind: 'local', provider: 'orca' });
+        if (!prior.ok) throw new Error(prior.reason);
+        const claim = await acquireWorkerLaunchIntent(file, key);
+        if (!claim.ok) throw new Error(claim.reason);
+        const recorded = await updateWorkerLaunchIntent(file, claim.intent, { taskId, worktreePath: path });
+        if (!recorded.ok) throw new Error(recorded.reason);
+        let state: string = mode === 'live-failed' || mode === 'unknown-route' ? 'failed' : mode;
+        let live = mode === 'live-failed';
+        const events: string[] = [];
+        const stillCurrent = () => readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.owner.nonce === claim.intent.owner.nonce
+          && currentWorkerAssignment(file, 1479)?.assignmentId === prior.assignment.assignmentId;
+        const execute = async (args: readonly string[]) => {
+          const ok = (result: unknown) => ({ ok: true, stdout: okEnvelope(result) });
+          const dispatch = { id: dispatchId, taskId, runId: 'run-1', status: 'failed' };
+          if (args[2] === 'dispatch-show') return ok({ dispatch });
+          if (args[2] === 'worker-show') return ok({ dispatch,
+            worker: { worktree_id: id, agent_terminal_handle: 'term-old' },
+            terminalResource: { kind: mode === 'unknown-route' ? undefined : 'external_terminal',
+              originDispatchId: dispatchId, ownerDispatchId: dispatchId, worktreeId: id, terminalHandle: 'term-old' },
+            observation: { exactWorker: live, status: live ? 'live' : 'missing' },
+            terminal: live ? { handle: 'term-old', incarnationId: 'old-generation', worktreePath: path } : null });
+          if (args[2] === 'task-list') return ok({ runId: 'run-1', tasks: [{ id: taskId, status: state, title: key.taskTitle }] });
+          if (args[2] === 'worker-stop') {
+            expect(args).toContain(dispatchId); expect(stillCurrent()).toBe(true);
+            events.push('stop'); live = false; return ok({});
+          }
+          if (args[2] === 'task-update') {
+            expect(args).toEqual(['orca', 'orchestration', 'task-update', '--id', taskId, '--status', 'failed', '--result', 'cancelled', '--json']);
+            expect(stillCurrent()).toBe(true); events.push('cancel'); state = 'failed'; return ok({});
+          }
+          if (args[0] === 'orca' && args[2] === 'show') return ok({ worktree: { id, path } });
+          if (args[0] === 'git' && args[1] === 'rev-parse') return { ok: true, stdout: path + '\n' };
+          if (args[0] === 'git' && args[1] === 'remote') return { ok: true, stdout: 'https://github.com/' + key.repository + '.git\n' };
+          if (args[0] === 'git' && args[1] === 'worktree') return { ok: true,
+            stdout: 'worktree ' + path + '\nHEAD ' + 'a'.repeat(40) + '\nbranch refs/heads/owned-1479\n\n' };
+          throw new Error('Unexpected native command: ' + args.join(' '));
+        };
+        const recovered = await prepareOwnedExactRetryWithOrca(prior.assignment, recorded.intent, 'run-1', undefined, stillCurrent,
+          async (observedPath) => {
+            expect(observedPath).toBe(path); expect(stillCurrent()).toBe(true);
+            expect(live).toBe(false); events.push('quiescence'); return { status: 'ok', value: true };
+          }, execute);
+        if (mode === 'completed' || mode === 'unknown-route') {
+          expect(recovered.status).toBe('continue'); expect(events).toEqual([]);
+        } else {
+          expect(recovered).toMatchObject({ status: 'ok', value: { id, path } });
+          expect(events).toEqual(mode === 'live-failed' ? ['stop', 'quiescence'] : mode === 'failed'
+            ? ['quiescence'] : ['quiescence', 'cancel']);
+        }
+        expect(stillCurrent()).toBe(true);
       } finally { rmSync(root, { recursive: true, force: true }); }
     });
 });

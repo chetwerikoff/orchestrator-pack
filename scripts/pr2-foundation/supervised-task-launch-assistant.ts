@@ -392,6 +392,7 @@ export interface LaunchDependencies {
   readonly observeRestoreQuiescence?: (path: string) => Promise<EdgeResult<true>>;
   /** Native exact-Dispatch/worker-absent witness, not an assignment/store guess. */
   readonly proveTerminalGone?: (assignment: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
+  readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean) => Promise<EdgeResult<RestoreWorktreeIdentity>>;
   readonly prepareWorktree: (input: WorktreePreparationRequest) => Promise<EdgeResult<PreparedWorktree>>;
   readonly captureLaunchShells?: (worktree: PreparedWorktree) => Promise<readonly CreationTerminal[]>;
   readonly cleanupLaunchShells?: (worktree: PreparedWorktree, unitTerminalId: string) => Promise<void>;
@@ -1554,7 +1555,7 @@ async function runLaunch(
     if (replay.status !== 'ok') return continued(input, 'dispatch_admission_early', replay, resources, startedAtMs, timings, deps.now);
     replayedDispatchId = replay.value;
   }
-  const early = await checkpoint('dispatch_admission_early', timings, deps.now, () => deps.observeDispatch(taskId));
+  let early = await checkpoint('dispatch_admission_early', timings, deps.now, () => deps.observeDispatch(taskId));
   if (early.status !== 'ok') return continued(input, 'dispatch_admission_early', early, resources, startedAtMs, timings, deps.now);
   if (replayedDispatchId && (early.value.kind !== 'present' || early.value.dispatchId !== replayedDispatchId)) {
     return continued(input, 'dispatch_admission_early', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
@@ -1589,7 +1590,14 @@ async function runLaunch(
   // No assignment was published, but native worker-start may already have
   // committed. Only the current Task/Dispatch and complete native workspace
   // census, under this owned claim, can authorize a first publication.
-  if (launchIntent && claimFile && identity && !earlyCurrent && early.value.kind === 'present'
+  const retryPlacement = launchIntent?.startPlacement;
+  const recoverRetry = Boolean(earlyCurrent && retryPlacement?.retryOf && launchIntent?.pendingMutation === 'worker-start'
+    && earlyCurrent.bindingKey === retryPlacement.retryOf && earlyCurrent.assignmentId === retryPlacement.retryAssignmentId
+    && earlyCurrent.generation === retryPlacement.retryAssignmentGeneration && earlyCurrent.taskId === taskId
+    && earlyCurrent.projectId === identity?.projectId && earlyCurrent.repository === identity?.repository
+    && earlyCurrent.role === identity?.role && earlyCurrent.kind === 'local' && earlyCurrent.provider === deps.adapter.id
+    && early.value.kind === 'present' && early.value.dispatchId !== retryPlacement.retryOf);
+  if (launchIntent && claimFile && identity && (!earlyCurrent || recoverRetry) && early.value.kind === 'present'
     && early.value.dispatchId && deps.observeRecoveredLaunch
     && (launchIntent.pendingMutation === 'worker-start' || recoveredIntent
       || (input.workClass === 'manager' && Boolean(input.managerBrief)))) {
@@ -1609,6 +1617,7 @@ async function runLaunch(
       file: claimFile, projectId: identity.projectId, repository: identity.repository, issueNumber: identity.issueNumber,
       role: identity.role, taskId, bindingKey: early.value.dispatchId, kind: 'local', provider: deps.adapter.id,
       launchIntent,
+      ...(recoverRetry && earlyCurrent ? { expectedCurrent: { assignmentId: earlyCurrent.assignmentId, generation: earlyCurrent.generation } } : {}),
     });
     if (!published.ok) return continued(input, 'supervised_start', intentRefusal(published.reason), resources, startedAtMs, timings, deps.now);
     const current = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: published.assignment, adapter: deps.adapter });
@@ -1627,6 +1636,35 @@ async function runLaunch(
     intentRefusal('launch_replayed_dispatch_unverified'), resources, startedAtMs, timings, deps.now);
   if (freshManagerBase !== undefined && earlyCurrent) return continued(input, 'dispatch_admission_early',
     holderRefusal(earlyCurrent), resources, startedAtMs, timings, deps.now);
+  let ownedRetryOf: string | undefined;
+  if (launchIntent && claimFile && identity && earlyCurrent && early.value.kind === 'present'
+    && earlyCurrent.projectId === identity.projectId && earlyCurrent.repository === identity.repository
+    && earlyCurrent.role === identity.role && earlyCurrent.taskId === taskId
+    && earlyCurrent.bindingKey === early.value.dispatchId && earlyCurrent.kind === 'local'
+    && earlyCurrent.provider === deps.adapter.id && !input.existingTerminal) {
+    if (!deps.prepareOwnedExactRetry || profile.route !== 'exact_terminal_worktree' || launchIntent.pendingMutation === 'worker-start') {
+      return continued(input, 'dispatch_admission_early', intentRefusal('launch_retry_route_unproven'), resources, startedAtMs, timings, deps.now);
+    }
+    const stillCurrent = () => {
+      const current = observeSelectedIssueAssignment(claimFile, identity.issueNumber, identity.projectId, identity.repository);
+      return claimCurrent() && current !== null && !('status' in current)
+        && current.assignmentId === earlyCurrent.assignmentId && current.generation === earlyCurrent.generation
+        && current.taskId === earlyCurrent.taskId && current.bindingKey === earlyCurrent.bindingKey;
+    };
+    const retry = await deps.prepareOwnedExactRetry(earlyCurrent, launchIntent, input.runId, input.worktreeSelector, stillCurrent);
+    if (retry.status !== 'ok') return continued(input, 'dispatch_admission_early', retry, resources, startedAtMs, timings, deps.now);
+    const saved = await rememberIntent({ worktreePath: retry.value.path });
+    if (saved.status !== 'ok' || !stillCurrent()) return continued(input, 'dispatch_admission_early',
+      saved.status !== 'ok' ? saved : intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+    input = { ...input, worktreeSelector: `id:${retry.value.id}`, worktreeName: undefined };
+    ownedRetryOf = earlyCurrent.bindingKey;
+    early = await deps.observeDispatch(taskId);
+    if (early.status !== 'ok') return continued(input, 'dispatch_admission_early', early, resources, startedAtMs, timings, deps.now);
+    if (early.value.kind !== 'present' || early.value.dispatchId !== ownedRetryOf
+      || !['failed', 'abandoned', 'cancelled'].includes(early.value.status ?? '')) {
+      return continued(input, 'dispatch_admission_early', intentRefusal('launch_retry_predecessor_changed'), resources, startedAtMs, timings, deps.now);
+    }
+  }
   const earlyCandidate = sameTaskTerminalDispatch(early.value, earlyCurrent, taskId, deps.adapter.id)
     && earlyCurrent?.role === (input.workClass === 'manager' ? 'orchestrator' : 'worker')
     && (!issueLessMergeTask || (early.value.kind === 'present'
@@ -1725,7 +1763,7 @@ async function runLaunch(
       return continued(input, 'dispatch_admission_early', refuse('worktree_restore_old_dispatch_unproven'),
         resources, startedAtMs, timings, deps.now);
     }
-    if (earlyCurrent.taskId === taskId && oldDispatch.value.status === 'failed') {
+    if (!ownedRetryOf && earlyCurrent.taskId === taskId && oldDispatch.value.status === 'failed') {
       return continued(input, 'dispatch_admission_early', {
         cause: 'worktree_restore_task_not_startable', actor: 'orchestrator',
         evidence: { taskId, dispatchId: earlyCurrent.bindingKey },
@@ -2294,7 +2332,8 @@ async function runLaunch(
   if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
   const pendingStart = await rememberIntent({ pendingMutation: 'worker-start',
     ...(terminal ? { startPlacement: { terminalId: terminal.identity.id, terminalGeneration: terminal.identity.generation,
-      worktreeSelector: prepared.value.selector } } : {}) });
+      worktreeSelector: prepared.value.selector, ...(ownedRetryOf && earlyCurrent ? { retryOf: ownedRetryOf,
+        retryAssignmentId: earlyCurrent.assignmentId, retryAssignmentGeneration: earlyCurrent.generation } : {}) } } : {}) });
   if (pendingStart.status !== 'ok' || !claimCurrent()) return continued(input, 'supervised_start',
     pendingStart.status !== 'ok' ? pendingStart : intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
   const startAt = deps.now();
@@ -2308,6 +2347,7 @@ async function runLaunch(
     cwd: input.cwd,
     ...(providerMode ? {} : { adapter: deps.adapter }),
     mode: profile.route,
+    ...(ownedRetryOf && prepared.value.id ? { retryPredecessor: { dispatchId: ownedRetryOf, worktreeId: prepared.value.id } } : {}),
     role: input.workClass === 'manager' ? 'orchestrator' : 'worker',
     orcaArgs: providerMode
       ? input.worktreeSelector
@@ -2315,7 +2355,8 @@ async function runLaunch(
         : ['--task', taskId, '--worktree', 'new-top-level', '--repo', prepared.value.repositorySelector ?? '',
           '--name', input.worktreeName ?? '', ...(input.baseBranch ? ['--base-branch', input.baseBranch] : []),
           ...(profile.providerArgs ?? []), '--setup', 'run', '--json']
-      : ['--task', taskId, '--terminal', terminal!.identity.id, '--worktree', prepared.value.selector],
+      : ownedRetryOf ? ['--task', taskId, '--retry-of', ownedRetryOf, '--terminal', terminal!.identity.id]
+        : ['--task', taskId, '--terminal', terminal!.identity.id, '--worktree', prepared.value.selector],
   });
   const startDone = deps.now();
   timings.push({
@@ -2401,6 +2442,7 @@ async function runLaunch(
       actor: 'provider',
       evidence: {
         ...(supervised.errorCode ? { errorCode: supervised.errorCode } : {}),
+        ...(ownedRetryOf ? { retryOf: ownedRetryOf, errorMessage: supervised.errorMessage } : {}),
         taskId,
         ...(terminal ? { terminalId: terminal.identity.id, terminalGeneration: terminal.identity.generation } : {}),
         ...(supervised.reason === 'target_unresolved' ? {
@@ -2410,7 +2452,9 @@ async function runLaunch(
         ...(requestId ? { requestId } : {}),
         ...(safeDispatchId ? { dispatchId: safeDispatchId } : {}),
       },
-      nextAction: supervised.errorCode === 'task_not_startable' ? {
+      nextAction: ownedRetryOf ? { kind: 'reconcile_dispatch',
+        note: 'Reconcile the exact same Task and predecessor/retry Dispatch. Preserve its workspace and admitted replacement terminal; never allocate a fallback Task/worktree/terminal.'
+      } : supervised.errorCode === 'task_not_startable' ? {
         kind: 'reconcile_dispatch',
         ...(!input.existingTerminal && terminal ? {
           command: `orca terminal close --terminal ${quote(terminal.identity.id)} --json`,
@@ -2434,6 +2478,14 @@ async function runLaunch(
   }
 
   const dispatchId = text(supervised.receipt?.dispatchId);
+  if (ownedRetryOf && claimFile && terminal) {
+    const current = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: supervised.assignment, adapter: deps.adapter });
+    if (!dispatchId || dispatchId === ownedRetryOf || supervised.assignment.bindingKey !== dispatchId
+      || current.status !== 'active' || !sameIdentity(current.worker.identity, terminal.identity)
+      || current.worker.workspacePath !== prepared.value.path) {
+      return continued(input, 'supervised_start', intentRefusal('launch_retry_binding_unverified'), resources, startedAtMs, timings, deps.now);
+    }
+  }
   if (!dispatchId) return continued(input, 'supervised_start', {
     cause: 'supervised_start_dispatch_identity_missing', actor: 'provider', evidence: {},
     nextAction: { kind: 'reconcile_supervised_start', note: 'reconcile the provider receipt; setup/terminal liveness alone is never ready' },
@@ -4302,6 +4354,97 @@ export async function observeRecoveredLaunchWithOrca(
   return { status: 'ok', value: { worker: lifecycle.value.worker, worktree: { id, path } } };
 }
 
+/** Recover only a producer-proven exact-terminal predecessor, never infer
+ * a provider route from the selected new profile or absent native metadata. */
+export async function prepareOwnedExactRetryWithOrca(
+  assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined,
+  selector: string | undefined, stillCurrent: () => boolean,
+  quiescence: (path: string) => Promise<EdgeResult<true>>, execute: ChildExecutor,
+): Promise<EdgeResult<RestoreWorktreeIdentity>> {
+  const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): Extract<EdgeResult<never>, { status: 'continue' }> => ({
+    status: 'continue', cause, actor: 'provider', evidence: { taskId: assignment.taskId, dispatchId: assignment.bindingKey, ...evidence },
+    nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the exact same Task, predecessor and observed workspace; never allocate a replacement Task or worktree.' },
+  });
+  const read = async (args: readonly string[]) => {
+    const result = await execute(['orca', ...args]);
+    return result.ok ? resultRecord(envelope(result)) : null;
+  };
+  if (!stillCurrent() || assignment.taskId !== intent.taskId || assignment.projectId !== intent.projectId
+    || assignment.repository !== intent.repository || assignment.issueNumber !== intent.issueNumber
+    || assignment.role !== intent.role || assignment.kind !== 'local' || assignment.provider !== 'orca') return refusal('assignment_stale');
+  const selected = await read(['orchestration', 'dispatch-show', '--task', assignment.taskId, '--full', '--json']);
+  const dispatch = selected && record(selected.dispatch) ? selected.dispatch : null;
+  const shown = await read(['orchestration', 'worker-show', '--dispatch', assignment.bindingKey, '--full', '--json']);
+  const observedDispatch = shown && record(shown.dispatch) ? shown.dispatch : null;
+  const resource = shown && record(shown.terminalResource) ? shown.terminalResource : null;
+  const worker = shown && record(shown.worker) ? shown.worker : null;
+  const observation = shown && record(shown.observation) ? shown.observation : null;
+  const terminal = shown && record(shown.terminal) ? shown.terminal : null;
+  const state = text(dispatch?.status).toLowerCase();
+  const nativeRun = text(dispatch?.runId ?? dispatch?.run_id ?? observedDispatch?.runId ?? observedDispatch?.run_id);
+  const selectedRun = runId ?? nativeRun;
+  if (dispatch?.id !== assignment.bindingKey || (dispatch.taskId !== undefined && dispatch.taskId !== assignment.taskId)
+    || !observedDispatch || (observedDispatch.id !== undefined && observedDispatch.id !== assignment.bindingKey)
+    || (observedDispatch.taskId !== undefined && observedDispatch.taskId !== assignment.taskId)
+    || text(observedDispatch.status).toLowerCase() !== state || !selectedRun || (nativeRun && nativeRun !== selectedRun)
+    || ['done', 'completed', 'succeeded'].includes(state)) return refusal('launch_retry_predecessor_unproven');
+  if (resource?.kind !== 'external_terminal' || resource.originDispatchId !== assignment.bindingKey
+    || resource.ownerDispatchId !== assignment.bindingKey || !text(resource.worktreeId)
+    || (worker?.worktree_id !== undefined && worker.worktree_id !== resource.worktreeId)
+    || (worker?.agent_terminal_handle !== undefined && worker.agent_terminal_handle !== resource.terminalHandle)) {
+    return refusal('launch_retry_route_unproven');
+  }
+  const treeResult = await read(['worktree', 'show', '--worktree', selector ?? `id:${resource.worktreeId}`, '--json']);
+  const tree = treeResult && record(treeResult.worktree) ? treeResult.worktree : null;
+  const path = text(tree?.path);
+  const id = text(tree?.id);
+  if (id !== resource.worktreeId || !isAbsolute(path)
+    || (intent.worktreePath && resolve(intent.worktreePath) !== resolve(path))
+    || (!selector && !intent.worktreePath && basename(path) !== intent.worktreeName)) return refusal('launch_retry_workspace_unproven');
+  const identity = await observeManagerWorktreeIdentity({ repository: intent.repository, issueNumber: intent.issueNumber,
+    taskId: assignment.taskId, worktreeSelector: `id:${id}` }, id, path, execute, false);
+  if (identity.status !== 'ok') return identity;
+  const taskState = async (): Promise<string> => {
+    const listed = await read(['orchestration', 'task-list', '--run', selectedRun, '--full', '--json']);
+    const exposedRun = listed && record(listed.run) ? text(listed.run.id) : text(listed?.runId);
+    const rows = listed?.tasks;
+    if (!listed || (exposedRun && exposedRun !== selectedRun) || listed.truncated === true
+      || (listed.page !== undefined && (!record(listed.page) || listed.page.hasMore !== false))
+      || !Array.isArray(rows) || (listed.totalCount !== undefined && listed.totalCount !== rows.length)
+      || rows.some(row => !record(row) || !text(row.id) || !text(row.status))) return '';
+    const matches = rows.filter(row => row.id === assignment.taskId);
+    return matches.length === 1 ? text(matches[0].status).toLowerCase() : '';
+  };
+  const status = await taskState();
+  const terminalDispatch = ['failed', 'abandoned', 'cancelled'].includes(state);
+  const absent = observation?.exactWorker === false && ['missing', 'terminal_missing'].includes(text(observation.status).toLowerCase()) && shown?.terminal === null;
+  if (status !== 'failed' && (!['ready', 'dispatched', 'blocked'].includes(status) || (!terminalDispatch && !absent))) {
+    return refusal('launch_retry_task_state_unsupported', { taskStatus: status, dispatchStatus: state });
+  }
+  const live = observation?.exactWorker === true && ['live', 'running'].includes(text(observation.status).toLowerCase());
+  if (live) {
+    if (!text(resource.terminalHandle) || terminal?.handle !== resource.terminalHandle
+      || !text(terminal.incarnationId) || text(terminal.worktreePath) !== path || !stillCurrent()) {
+      return refusal('launch_retry_live_predecessor_unproven');
+    }
+    const stopped = await execute(['orca', 'orchestration', 'worker-stop', '--dispatch', assignment.bindingKey, '--json']);
+    const stopEnvelope = envelope(stopped);
+    if (!stopped.ok || stopEnvelope?.ok !== true) return refusal('launch_retry_stop_refused', { nativeError: stopEnvelope?.error });
+  }
+  const gone = await readTerminalGoneDispatch(assignment, args => execute(['orca', ...args]));
+  if (!gone?.workerAbsent || gone.worktreeId !== id || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) return refusal('launch_retry_predecessor_not_gone');
+  const quiet = await quiescence(path);
+  if (quiet.status !== 'ok') return quiet;
+  if (!stillCurrent()) return refusal('assignment_stale');
+  if (status !== 'failed') {
+    const cancelled = await execute(['orca', 'orchestration', 'task-update', '--id', assignment.taskId, '--status', 'failed', '--result', 'cancelled', '--json']);
+    const cancelEnvelope = envelope(cancelled);
+    if (!cancelled.ok || cancelEnvelope?.ok !== true) return refusal('launch_retry_cancel_refused', { nativeError: cancelEnvelope?.error });
+  }
+  if (await taskState() !== 'failed' || !stillCurrent()) return refusal('launch_retry_cancel_unverified');
+  return { status: 'ok', value: { id, path } };
+}
+
 /** Native request replay is legal only with the exact original mutation inputs. */
 export async function replayOwnedStartWithOrca(intent: WorkerLaunchIntent, execute: ChildExecutor): Promise<EdgeResult<string>> {
   const placement = intent.startPlacement;
@@ -4312,7 +4455,8 @@ export async function replayOwnedStartWithOrca(intent: WorkerLaunchIntent, execu
   });
   if (!intent.taskId || !placement || request?.mutation !== 'worker-start') return refuse('launch_start_replay_unavailable');
   const response = await execute(['orca', 'orchestration', 'worker-start', '--task', intent.taskId,
-    '--terminal', placement.terminalId, '--worktree', placement.worktreeSelector, '--retry-request', request.id, '--full', '--json'], 120_000);
+    ...(placement.retryOf ? ['--retry-of', placement.retryOf, '--terminal', placement.terminalId]
+      : ['--terminal', placement.terminalId, '--worktree', placement.worktreeSelector]), '--retry-request', request.id, '--full', '--json'], 120_000);
   const value = envelope(response);
   const receipt = resultRecord(value);
   if (!response.ok || receipt?.state !== 'ready' || receipt.taskId !== intent.taskId || !text(receipt.dispatchId)) {
@@ -4505,6 +4649,9 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
     observeRestoreQuiescence: (path) => observeQuiescentRestoreCensus(adapter, path),
     proveTerminalGone: (assignment) => readTerminalGoneDispatch(assignment,
       (args) => child(['orca', ...args], cwd, env)),
+    prepareOwnedExactRetry: (assignment, intent, runId, selector, stillCurrent) => prepareOwnedExactRetryWithOrca(
+      assignment, intent, runId, selector, stillCurrent, path => observeQuiescentRestoreCensus(adapter, path),
+      (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs)),
     observeFreshManagerBase: () => observeFreshManagerBaseWithOrca({
       repository: input.repository, taskId: input.taskId ?? '', managerRefresh: true,
       ...(input.issueNumber ? { issueNumber: input.issueNumber } : {}),

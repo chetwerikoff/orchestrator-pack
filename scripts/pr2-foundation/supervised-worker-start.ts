@@ -548,6 +548,7 @@ export async function runSupervisedWorkerStart(input: {
   readonly role?: WorkerAssignmentRole | string;
   readonly delegatedIntegration?: DelegatedIntegrationMarker;
   readonly launchIntent?: WorkerLaunchIntent;
+  readonly retryPredecessor?: { readonly dispatchId: string; readonly worktreeId: string };
   readonly orcaArgs: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
@@ -581,7 +582,14 @@ export async function runSupervisedWorkerStart(input: {
   const requestedTaskId = String(args[1]).trim();
   const terminal = exactOption(args, '--terminal');
   const worktree = exactOption(args, '--worktree');
-  if (mode === 'exact_terminal_worktree' && (!terminal || !worktree)) {
+  const retry = input.retryPredecessor;
+  if (retry && (!input.launchIntent || mode !== 'exact_terminal_worktree' || !terminal || worktree
+    || delegatedIntegration || exactOption(args, '--retry-of') !== retry.dispatchId || !retry.worktreeId
+    || args.some(arg => ['--agent', '--model', '--effort'].includes(arg)))) {
+    return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
+  }
+  if (!retry && args.includes('--retry-of')) return { ok: false, reason: 'supervised_start_retry_identity_invalid' };
+  if (mode === 'exact_terminal_worktree' && (!terminal || (!worktree && !retry))) {
     return { ok: false, reason: 'supervised_start_exact_terminal_worktree_required' };
   }
   if (mode === 'provider_new_top_level'
@@ -665,6 +673,19 @@ export async function runSupervisedWorkerStart(input: {
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr || result.error };
   });
 
+  if (retry) {
+    if (!expectedCurrent || input.launchIntent?.startPlacement?.retryOf !== retry.dispatchId
+      || input.launchIntent.startPlacement.retryAssignmentId !== expectedCurrent.assignmentId
+      || input.launchIntent.startPlacement.retryAssignmentGeneration !== expectedCurrent.generation
+      || expectedCurrent.taskId !== requestedTaskId || expectedCurrent.bindingKey !== retry.dispatchId
+      || expectedCurrent.projectId !== input.projectId || expectedCurrent.role !== role || expectedCurrent.kind !== 'local') {
+      return { ok: false, reason: 'assignment_stale' };
+    }
+    const gone = await readTerminalGoneDispatch(expectedCurrent, inspect);
+    if (!gone?.workerAbsent || gone.worktreeId !== retry.worktreeId || !['failed', 'abandoned', 'cancelled'].includes(gone.dispatchState)) {
+      return { ok: false, reason: 'supervised_start_retry_predecessor_unproven' };
+    }
+  }
   let admittedTerminalId = '';
   if (expectedCurrent?.kind === 'local') {
     let adapter = input.adapter;
@@ -757,7 +778,7 @@ export async function runSupervisedWorkerStart(input: {
   const placement = mode === 'exact_terminal_worktree'
     ? await resolvePlacementWitness({
       terminalSelector: terminal!,
-      worktreeSelector: worktree!,
+      worktreeSelector: retry ? `id:${retry.worktreeId}` : worktree!,
       inspect,
     })
     : { ok: true as const, witness: undefined };
@@ -818,6 +839,7 @@ export async function runSupervisedWorkerStart(input: {
   if (!taskId || !dispatchId) {
     return rejectedStart('supervised_start_identity_missing', receipt);
   }
+  if (retry && dispatchId === retry.dispatchId) return rejectedStart('supervised_start_retry_dispatch_unchanged', receipt);
   if (taskId !== requestedTaskId) {
     return rejectedStart('supervised_start_task_mismatch', receipt);
   }
