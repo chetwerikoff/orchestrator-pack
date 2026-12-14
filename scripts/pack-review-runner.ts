@@ -9053,10 +9053,9 @@ async function reconcileFinalCapSettlementImpl(input: ReconcileStalePackReviewRu
             // Do not ignore an attempted adjudication of only part of the
             // carried blockers. A non-sole code can never settle the union.
             const partialDefer = !code && findings.some(finding => {
-              if (!finding || typeof finding !== 'object') return false;
-              const value = finding as Record<string, unknown>;
-              return value.severity === 'blocking' && value.type === 'quality' && typeof value.code === 'string'
-                && Boolean(readArchitectDeferAdjudication(prNumber, currentTarget, value.code));
+              const individualCode = soleBlockingQualityFindingCode([finding]);
+              return Boolean(individualCode
+                && readArchitectDeferAdjudication(prNumber, currentTarget, individualCode));
             });
             if (partialDefer) throw new Error('architect DEFER does not cover all unresolved blockers');
             if (row) {
