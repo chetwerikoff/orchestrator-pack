@@ -4089,7 +4089,7 @@ The words Firefighter universal appear here only as prose.`;
     });
     expect(spawns).toBe(0); expect(starts).toBe(0);
     if (result.outcome !== 'continue') throw new Error('expected refusal');
-    expect(result.nextAction.note).toMatch(/coordinator must supply.*separately authorized new --task.*unique worktree name/u);
+    expect(result.nextAction.note).toMatch(/coordinator must supply.*separately authorized new --task.*canonical numbered --worktree-name opk-orchestrator-pack-1479-worker\./u);
     expect(result.nextAction.note).not.toContain('original Run');
     expect(result.nextAction.note).toMatch(/one open same-repository Issue-closing PR/u);
     expect(result.nextAction.command).toBeUndefined();
