@@ -584,8 +584,8 @@ async function validateProviderRetryReceipt(
   const terminal = isRecord(shown?.terminal) ? shown.terminal : null;
   const worker = isRecord(shown?.worker) ? shown.worker : null;
   const shownDispatch = isRecord(shown?.dispatch) ? shown.dispatch : null;
-  if (dispatch?.id !== receipt.dispatchId || (dispatch.taskId ?? dispatch.task_id) !== receipt.taskId
-    || shownDispatch?.id !== receipt.dispatchId || (shownDispatch.taskId ?? shownDispatch.task_id) !== receipt.taskId
+  if (!dispatch || dispatch.id !== receipt.dispatchId || (dispatch.taskId ?? dispatch.task_id) !== receipt.taskId
+    || !shownDispatch || shownDispatch.id !== receipt.dispatchId || (shownDispatch.taskId ?? shownDispatch.task_id) !== receipt.taskId
     || observed?.exactWorker !== true || !['live', 'running'].includes(nonEmpty(observed.status))
     || terminal?.handle !== handle || !nonEmpty(terminal.incarnationId) || terminal.worktreePath !== path
     || worker?.worktree_id !== worktreeId || worker.agent_terminal_handle !== handle

@@ -4494,7 +4494,7 @@ export async function prepareOwnedExactRetryWithOrca(
   }
   const live = observation?.exactWorker === true && ['live', 'running'].includes(text(observation.status).toLowerCase());
   if (live) {
-    if (!text(resource.terminalHandle) || terminal?.handle !== resource.terminalHandle
+    if (!text(resource.terminalHandle) || !terminal || terminal.handle !== resource.terminalHandle
       || !text(terminal.incarnationId) || text(terminal.worktreePath) !== path || !stillCurrent()) {
       return refusal('launch_retry_live_predecessor_unproven');
     }
