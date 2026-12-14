@@ -2044,7 +2044,7 @@ describe('class B architect DEFER reuse — delta state authority', () => {
     const issueDigest = computeBoundIssueSnapshotHash('## Acceptance criteria\n- synthetic');
     const round = { ...aggregateTestRound('complete_findings'), tier: 'T2' as const,
       accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
-      boundIssueSnapshotDigest: issueDigest, settledSourceCount: 3,
+      boundIssueSnapshotDigest: issueDigest,
       sourceSlots: aggregateTestRound('complete_findings').sourceSlots.map((slot, index) => index === 0
         ? { ...slot, payload: { verdict: 'findings' as const, findingCount: 1, findings: [quality] } }
         : slot) };
@@ -2066,7 +2066,7 @@ describe('class B architect DEFER reuse — delta state authority', () => {
       : slot) };
     setPackReviewRunTerminal(original.id, 'changes_requested', {
       reviewRound: originalRound, findings: originalFindings, findingCount: 1, reviewVerdict: 'findings',
-      journalOutcome: journal,
+      journalOutcome: { ...journal, idempotencyKey: 'verdict:' + original.id + ':' + h1 },
     }, storeOptions);
     const capped = commitPackReviewTerminal({
       prNumber, expectedTransitionSeq: initial.transitionSeq, status: 'changes_requested', findingCount: 1,
@@ -2093,9 +2093,9 @@ describe('class B architect DEFER reuse — delta state authority', () => {
     const deltaFindings = [{ ...quality, sourceSlotId: 'source-01' }];
     setPackReviewRunTerminal(delta.id, 'changes_requested', {
       reviewRound: round, findings: deltaFindings, findingCount: 1, reviewVerdict: 'findings',
-      journalOutcome: journal,
+      journalOutcome: { ...journal, idempotencyKey: 'verdict:' + delta.id + ':' + h2 },
       deliveryOutcomes: { githubComment: { state: 'succeeded', recordedAtUtc: journal.recordedAtUtc,
-        reason: 'comment_posted', idempotencyKey: 'delta-comment' } },
+        reason: 'comment_posted', idempotencyKey: 'github-comment:' + delta.id + ':' + h2 } },
     }, storeOptions);
     const findings = [...originalFindings, ...deltaFindings];
     const row = { pr_number: prNumber, head_sha: h2, finding_id: quality.code,
