@@ -51,6 +51,8 @@ import { installManagerPushGuard, restoreManagerPushGuardForClaude } from './man
 import { runSupervisedWorkerStart, readTerminalGoneDispatch, ownedPredecessorRoute, type SupervisedWorkerStartResult, type WorkerStartMode } from './supervised-worker-start.ts';
 import { observeCurrentWorkerAssignmentLifecycle, type TerminalGoneAssignmentEvidence, type RuntimeAssignmentLifecycleObservation } from '../lib/worker-assignment-runtime.ts';
 import { collectProcessEvidence } from '../worktree-lifecycle/operations.ts';
+import { cancelledLaunchHistoryUnowned, readDeadUnownedWorkerLaunchIntent, readWorkerAssignmentStore as readLaunchAssignmentStore,
+  type SettledCancelledLaunchTask } from '../lib/worker-assignment-store.ts';
 import { parseGitWorktreePorcelain } from '../worktree-lifecycle/core.ts';
 
 export const LAUNCH_ASSISTANT_SCHEMA = 'supervised-task-launch-assistant/v1' as const;
@@ -295,7 +297,9 @@ function freshDispatchNotAbsent(
     evidence: { ...evidence, assignment: 'absent' },
     nextAction: {
       kind: 'start_new_task',
-      note: `no current assignment owns Task ${taskId}; inspect the exact Dispatch read-only and preserve the old checkout, including dirty bytes. The coordinator must supply the selected project, ${input.workClass === 'manager' ? 'original Run, fresh manager brief' : 'separately authorized new --task (without manager-only --run/--manager-brief)'} and unique worktree name. If one open same-repository Issue-closing PR has a verified default base and fetched head, use a fresh named worktree on origin/<verified PR branch>; otherwise separately authorize a clean default-branch first start. No executable retry is resolved here.`,
+      note: `no current assignment owns Task ${taskId}; inspect the exact Dispatch read-only and preserve the old checkout, including dirty bytes. The coordinator must supply the selected project, ${input.workClass === 'manager' ? 'original Run, fresh manager brief' : 'separately authorized new --task (without manager-only --run/--manager-brief)'} and ${input.issueNumber && input.projectId
+        ? `canonical numbered --worktree-name ${numberedLaunchIdentity(input.projectId, input.repository, input.issueNumber, input.workClass).worktreeName}`
+        : 'unique worktree name'}. If one open same-repository Issue-closing PR has a verified default base and fetched head, use a fresh named worktree on origin/<verified PR branch>; otherwise separately authorize a clean default-branch first start. No executable retry is resolved here.`,
     },
   };
 }
@@ -1383,13 +1387,15 @@ async function runLaunch(
   let taskId = input.taskId?.trim() ?? '';
   let launchIntent: WorkerLaunchIntent | undefined;
   let recoveredIntent = false;
+  let retiredCancellation: SettledCancelledLaunchTask | undefined;
+  let excludedHistory: readonly SettledCancelledLaunchTask[] = [];
   const intentRefusal = (cause: string): Extract<EdgeResult<never>, { status: 'continue' }> => ({
     status: 'continue', cause, actor: 'orchestrator', evidence: { taskId, worktreeName: identity?.worktreeName },
     nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the same selected Issue/role, Task and observed workspace through the existing assignment store and native reads; retry only this identity, never allocate a replacement.' },
   });
   const rememberIntent = async (observation: Parameters<typeof updateWorkerLaunchIntent>[2]): Promise<EdgeResult<true>> => {
     if (!launchIntent || !claimFile) return { status: 'ok', value: true };
-    const updated = await updateWorkerLaunchIntent(claimFile, launchIntent, observation);
+    const updated = await updateWorkerLaunchIntent(claimFile, launchIntent, observation, excludedHistory);
     if (!updated.ok) return intentRefusal(updated.reason);
     launchIntent = updated.intent;
     return { status: 'ok', value: true };
@@ -1406,10 +1412,33 @@ async function runLaunch(
     return { status: 'ok', value: true };
   };
   if (identity && claimFile) {
-    const claimed = await acquireWorkerLaunchIntent(claimFile, identity);
+    // Only an explicit fresh numbered manager brief may retire a dead orphan.
+    // Observe before takeover, then compare the entire original claim under
+    // the store lock. Ordinary exact Task and owned AC4 routes stay unchanged.
+    let settled: { expected: WorkerLaunchIntent; proof: SettledCancelledLaunchTask } | undefined;
+    if (input.workClass === 'manager' && !taskId && text(input.managerBrief) && text(input.runId)
+      && !input.worktreeSelector && !input.existingTerminal) {
+      const expected = readDeadUnownedWorkerLaunchIntent(claimFile, identity, text(input.runId));
+      if (expected) {
+        const census = await deps.observeKeyedTasks!(text(input.runId), identity.taskTitle);
+        if (census.status !== 'ok') return continued(input, 'manager_task', census, resources, startedAtMs, timings, deps.now);
+        const old = census.value.find(row => row.taskId === expected.taskId);
+        if (old?.cancelled) {
+          const store = readLaunchAssignmentStore(claimFile);
+          const proof = old.cancelledExit;
+          if (!store || !proof || census.value.some(row => !row.cancelledExit
+            || !cancelledLaunchHistoryUnowned(store, row.cancelledExit, row.taskId === expected.taskId ? expected : undefined))) {
+            return continued(input, 'manager_task', intentRefusal('launch_cancelled_orphan_unproven'), resources, startedAtMs, timings, deps.now);
+          }
+          settled = { expected, proof };
+        }
+      }
+    }
+    const claimed = await acquireWorkerLaunchIntent(claimFile, identity, settled);
     if (!claimed.ok) return continued(input, 'dispatch_admission_early', intentRefusal(claimed.reason), resources, startedAtMs, timings, deps.now);
     launchIntent = claimed.intent;
     recoveredIntent = claimed.recovered;
+    retiredCancellation = settled?.proof;
     const holder = deps.readCurrentAssignment(identity.issueNumber);
     if (holder && 'status' in holder) {
       if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
@@ -1463,6 +1492,9 @@ async function runLaunch(
   const readIssueHolder = async (): Promise<IssueAssignmentObservation> => {
     const current = input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
     if (!current || 'status' in current || !deps.assignmentStoreFile) return current;
+    // A cancellation-filtered fresh admission must not retire a competing
+    // Issue holder as a side effect of settling unowned history.
+    if (excludedHistory.length) return current;
     const observed = observeCurrentWorkerAssignmentLifecycle({
       file: deps.assignmentStoreFile, expected: current, adapter: deps.adapter,
     });
@@ -1487,6 +1519,21 @@ async function runLaunch(
     const after = input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
     if (after && 'status' in after) return after;
     return after ? holderRefusal(after) : base;
+  };
+  const revalidateCancelledHistory = async (expectedTaskId?: string): Promise<EdgeResult<true>> => {
+    if (!excludedHistory.length) return { status: 'ok', value: true };
+    if (!identity || !claimFile || !input.runId || !claimCurrent()) return intentRefusal('assignment_stale');
+    const census = await deps.observeKeyedTasks!(input.runId.trim(), identity.taskTitle);
+    if (census.status !== 'ok') return census;
+    const store = readLaunchAssignmentStore(claimFile);
+    if (!store || !claimCurrent() || excludedHistory.some(proof => !cancelledLaunchHistoryUnowned(store, proof)
+      || !census.value.some(row => row.cancelledExit?.taskId === proof.taskId && row.cancelledExit.dispatchId === proof.dispatchId))) {
+      return intentRefusal('launch_cancelled_orphan_unproven');
+    }
+    const remaining = census.value.filter(row => !excludedHistory.some(proof => proof.taskId === row.taskId));
+    if (expectedTaskId ? remaining.length !== 1 || remaining[0]?.taskId !== expectedTaskId || remaining[0]?.cancelled
+      : remaining.length !== 0) return intentRefusal('launch_task_ambiguous');
+    return { status: 'ok', value: true };
   };
   if (input.workClass === 'manager') {
     const runId = input.runId?.trim() ?? '';
@@ -1546,12 +1593,50 @@ async function runLaunch(
         }
         const census = await deps.observeKeyedTasks!(runId, identity.taskTitle);
         if (census.status !== 'ok') return continued(input, 'manager_task', census, resources, startedAtMs, timings, deps.now);
-        if (census.value.length > 1) return continued(input, 'manager_task', {
+        // Keep failed-but-retryable Tasks and owned AC4 cancellation windows.
+        // Exclude only positively settled history that has no assignment or
+        // intent anywhere in this store. Repeat this on every invocation,
+        // including a crash after retirement or after native Task creation.
+        const store = readLaunchAssignmentStore(claimFile!);
+        if (!store || !claimCurrent()) return continued(input, 'manager_task', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+        const candidates: KeyedLaunchTask[] = [];
+        const excluded: SettledCancelledLaunchTask[] = [];
+        for (const row of census.value) {
+          if (!row.cancelled) { candidates.push(row); continue; }
+          const owners = Object.values(store.assignments).filter(assignment => assignment.taskId === row.taskId
+            || assignment.bindingKey === row.cancelledExit?.dispatchId);
+          if (owners.length) {
+            // Only the exact selected Issue's current Task can enter the
+            // existing owned recovery path. A foreign/ambiguous owner is
+            // neither historical cancellation nor authority to adopt a Task.
+            if (owners.length !== 1 || owners[0]!.taskId !== row.taskId
+              || owners[0]!.issueNumber !== identity.issueNumber || owners[0]!.projectId !== identity.projectId
+              || owners[0]!.repository !== identity.repository || owners[0]!.role !== identity.role) {
+              return continued(input, 'manager_task', intentRefusal('launch_cancelled_orphan_unproven'), resources, startedAtMs, timings, deps.now);
+            }
+            candidates.push(row);
+            continue;
+          }
+          if (!row.cancelledExit || !cancelledLaunchHistoryUnowned(store, row.cancelledExit)) {
+            return continued(input, 'manager_task', intentRefusal('launch_cancelled_orphan_unproven'), resources, startedAtMs, timings, deps.now);
+          }
+          excluded.push(row.cancelledExit);
+        }
+        if (retiredCancellation && !excluded.some(row => row.taskId === retiredCancellation!.taskId
+          && row.dispatchId === retiredCancellation!.dispatchId)) {
+          return continued(input, 'manager_task', intentRefusal('launch_cancelled_orphan_unproven'), resources, startedAtMs, timings, deps.now);
+        }
+        excludedHistory = excluded;
+        if (excluded.length && Object.values(store.assignments).some(row => row.issueNumber === identity.issueNumber
+          && !candidates.some(candidate => candidate.taskId === row.taskId && row.role === identity.role))) {
+          return continued(input, 'manager_task', intentRefusal('launch_cancelled_orphan_unproven'), resources, startedAtMs, timings, deps.now);
+        }
+        if (candidates.length > 1) return continued(input, 'manager_task', {
           ...intentRefusal('launch_task_ambiguous'),
-          evidence: { taskIds: census.value.map((task) => task.taskId) },
+          evidence: { taskIds: candidates.map((task) => task.taskId) },
           nextAction: { kind: 'reconcile_manager_task', note: 'The coordinator must stop the extra matching Tasks, then rerun the same key; allocate nothing.' },
         }, resources, startedAtMs, timings, deps.now);
-        recoveredTask = census.value[0];
+        recoveredTask = candidates[0];
         if (launchIntent.taskId && recoveredTask?.taskId !== launchIntent.taskId) {
           return continued(input, 'manager_task', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
         }
@@ -1596,6 +1681,8 @@ async function runLaunch(
           }
           if (!claimCurrent()) return continued(input, 'manager_task', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
         }
+        const history = await revalidateCancelledHistory();
+        if (history.status !== 'ok') return continued(input, 'manager_task', history, resources, startedAtMs, timings, deps.now);
         const pending = await rememberIntent({ pendingMutation: 'task-create', runId });
         if (pending.status !== 'ok') return continued(input, 'manager_task', pending, resources, startedAtMs, timings, deps.now);
       }
@@ -2327,6 +2414,8 @@ async function runLaunch(
         nextAction: { kind: 'reconcile_worktree_setup', note: 'reconcile the changed exact Issue-closing PR/head; preserve the created Task/worktree and do not spawn a terminal on the stale placement' },
       }, resources, startedAtMs, timings, deps.now);
     }
+    const history = await revalidateCancelledHistory(taskId);
+    if (history.status !== 'ok') return continued(input, 'dispatch_admission_final', history, resources, startedAtMs, timings, deps.now);
   }
 
   if (!claimCurrent()) return continued(input, 'dispatch_admission_final', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
@@ -3223,7 +3312,12 @@ export interface ManagerTaskCreateOptions {
   readonly retryRequest?: string;
 }
 
-export interface KeyedLaunchTask { readonly taskId: string; readonly status: string }
+export interface KeyedLaunchTask {
+  readonly taskId: string;
+  readonly status: string;
+  readonly cancelled?: true;
+  readonly cancelledExit?: SettledCancelledLaunchTask;
+}
 
 // Orca full task-list rows carry the Task title as task_title (title is the
 // display name there); older shapes expose it as title.
@@ -3239,17 +3333,81 @@ export async function observeKeyedLaunchTasksWithOrca(
   const result = response.ok ? resultRecord(envelope(response)) : null;
   const exposedRun = result && record(result.run) ? text(result.run.id) : text(result?.runId);
   const rows = result?.tasks;
-  if (!result || (exposedRun && exposedRun !== runId) || result.truncated === true
+  if (!result || (exposedRun && exposedRun !== runId) || (result.truncated !== undefined && result.truncated !== false)
     || (result.page !== undefined && (!record(result.page) || result.page.hasMore !== false))
     || !Array.isArray(rows) || (result.totalCount !== undefined && result.totalCount !== rows.length)
-    || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || launchTaskKey(row) === null)
+    || rows.some((row) => !record(row) || !text(row.id) || !text(row.status) || launchTaskKey(row) === null
+      || (row.run_id !== undefined && row.run_id !== runId) || (row.runId !== undefined && row.runId !== runId))
     || new Set(rows.map((row) => text(row.id))).size !== rows.length) {
     return { status: 'continue', cause: 'launch_task_census_unavailable', actor: 'provider',
       nextAction: { kind: 'reconcile_manager_task', note: 'Obtain a complete native Task list for the exact selected Run before allocating any Task.' } };
   }
-  return { status: 'ok', value: rows.filter((row) => launchTaskKey(row) === taskTitle
-    && !['done', 'completed', 'succeeded', 'cancelled', 'abandoned'].includes(text(row.status).toLowerCase()))
-    .map((row) => ({ taskId: text(row.id), status: text(row.status) })) };
+  const keyed: KeyedLaunchTask[] = [];
+  for (const row of rows.filter((row) => launchTaskKey(row) === taskTitle
+    && !['done', 'completed', 'succeeded', 'cancelled', 'abandoned'].includes(text(row.status).toLowerCase()))) {
+    const task = { taskId: text(row.id), status: text(row.status) };
+    if (row.status !== 'failed' || row.result !== 'cancelled') { keyed.push(task); continue; }
+    // The producer's result is an exact string, not a substring, normalized
+    // spelling or a generic failed status. Full row identity and completion
+    // are required before the native terminal-exit join can authorize exclusion.
+    const proof = row.id === task.taskId && row.run_id === runId && row.task_title === taskTitle && text(row.completed_at)
+      ? await observeCancelledLaunchExit(runId, task.taskId, execute) : null;
+    keyed.push({ ...task, cancelled: true, ...(proof ? { cancelledExit: proof } : {}) });
+  }
+  return { status: 'ok', value: keyed };
+}
+
+/** No native mutation and no workspace-name inference. The retained terminal
+ * identity is correlation only; exact exited worker observation is the proof. */
+async function observeCancelledLaunchExit(
+  runId: string, taskId: string, execute: ChildExecutor,
+): Promise<SettledCancelledLaunchTask | null> {
+  let total: number | undefined;
+  const read = async (args: readonly string[]) => {
+    let response: Awaited<ReturnType<ChildExecutor>>;
+    try { response = await execute(['orca', ...args]); } catch { return null; }
+    const result = response.ok ? resultRecord(envelope(response)) : null;
+    if (args[1] === 'worker-list' && result) {
+      if (result.truncated !== undefined && result.truncated !== false) return null;
+      if (result.totalCount !== undefined) {
+        if (typeof result.totalCount !== 'number' || !Number.isSafeInteger(result.totalCount)
+          || result.totalCount < 0 || (total !== undefined && result.totalCount !== total)) return null;
+        total = result.totalCount;
+      }
+    }
+    return result;
+  };
+  const rows = await readLaunchWorkerRows(read);
+  if (!rows || (total !== undefined && rows.length !== total)) return null;
+  const matches = rows.filter(row => row.taskId === taskId);
+  if (matches.length !== 1 || matches[0]!.dispatchStatus !== 'failed'
+    || (matches[0]!.runId !== undefined && matches[0]!.runId !== runId)
+    || (matches[0]!.run_id !== undefined && matches[0]!.run_id !== runId)) return null;
+  const dispatchId = text(matches[0]!.dispatchId);
+  if (matches[0]!.dispatchId !== dispatchId) return null;
+  const exactDispatch = (value: unknown) => record(value) && value.id === dispatchId
+    && (value.taskId ?? value.task_id) === taskId && (value.runId ?? value.run_id) === runId
+    && (value.taskId === undefined || value.taskId === taskId) && (value.task_id === undefined || value.task_id === taskId)
+    && (value.runId === undefined || value.runId === runId) && (value.run_id === undefined || value.run_id === runId)
+    && value.status === 'failed';
+  const selected = await read(['orchestration', 'dispatch-show', '--task', taskId, '--full', '--json']);
+  if (!exactDispatch(selected?.dispatch)) return null;
+  const shown = await read(['orchestration', 'worker-show', '--dispatch', dispatchId, '--full', '--json']);
+  if (!exactDispatch(shown?.dispatch) || !record(shown?.worker) || !record(shown.observation)
+    || shown.worker.state !== 'failed' || shown.worker.stage !== 'process_exited'
+    || shown.observation.status !== 'exited' || shown.observation.exactWorker !== true
+    || !record(shown.terminal) || !text(shown.terminal.handle) || !text(shown.terminal.incarnationId)) return null;
+  const handle = shown.terminal.handle;
+  if ((shown.worker.agent_terminal_handle != null && shown.worker.agent_terminal_handle !== handle)
+    || (shown.worker.dispatch_id !== undefined && shown.worker.dispatch_id !== dispatchId)
+    || (shown.worker.task_id !== undefined && shown.worker.task_id !== taskId)
+    || (shown.worker.run_id !== undefined && shown.worker.run_id !== runId)
+    || (matches[0]!.agentTerminalHandle != null && matches[0]!.agentTerminalHandle !== handle)
+    || (record(shown.terminalResource) && shown.terminalResource.ownerDispatchId != null
+      && shown.terminalResource.ownerDispatchId !== dispatchId)
+    || rows.some(row => row.dispatchId !== dispatchId && row.agentTerminalHandle === handle
+      && !TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase()))) return null;
+  return { taskId, dispatchId };
 }
 
 export async function createManagerTaskWithOrca(
