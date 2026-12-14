@@ -689,10 +689,11 @@ export async function runSupervisedWorkerStart(input: {
         return { ok: false, reason: 'supervised_start_terminal_witness_unavailable' };
       }
     }
-    const admission = await admitCurrentWorkerAssignmentReplacement({
+    const selectedAdapter = adapter;
+    const observeReplacement = () => admitCurrentWorkerAssignmentReplacement({
       file,
       expected: expectedCurrent,
-      adapter,
+      adapter: selectedAdapter,
       ...(mode === 'exact_terminal_worktree'
         ? { proveTerminalGone: (expected: WorkerAssignmentRecord) => readTerminalGoneDispatch(expected, inspect) }
         : {}),
@@ -700,6 +701,17 @@ export async function runSupervisedWorkerStart(input: {
         ? { requestedTerminalId: admittedTerminalId, env: input.env ?? process.env }
         : {}),
     });
+    let admission = await observeReplacement();
+    // The shared S2 fence remains a single attempt. Only the owner-bearing
+    // launch path reobserves a pre-action busy refusal, with the store's
+    // existing ten-attempt / 200ms linear-backoff budget.
+    if (input.launchIntent) {
+      for (let attempt = 1; admission.status === 'assignment_store_busy' && attempt < 10; attempt++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 200 * attempt));
+        if (!claimCurrent()) return { ok: false, reason: 'assignment_stale' };
+        admission = await observeReplacement();
+      }
+    }
     if (admission.status !== 'replaceable') {
       if (sameCurrentDelegatedIntegration && expectedCurrent && admission.status === 'skipped_live') {
         return {

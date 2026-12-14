@@ -1666,6 +1666,18 @@ async function runLaunch(
       : Math.max(0, Math.floor(Math.min(cap, deadline - monotonicNow())));
   };
   const expired = (): boolean => admissionDeadline() !== undefined && nativeBudget(60_000) < 1;
+  // A missing read-only command observation may be transient. Never replace
+  // the selected terminal or retry a known contradictory command/generation.
+  const observeBoundComposer = async (terminalIdentity: RuntimeWorkerIdentity) => {
+    const observe = () => deps.adapter.observeComposerFamily?.(terminalIdentity,
+      profile.family === 'claude' ? { timeoutMs: nativeBudget(2_000) } : undefined);
+    const first = observe();
+    if (!identity || !claimCurrent() || first?.status === 'known' || expired()) return first;
+    if (profile.family === 'claude' && nativeBudget(60_000) <= CLAUDE_OBSERVATION_GAP_MS) return first;
+    await delay(CLAUDE_OBSERVATION_GAP_MS);
+    if (expired() || !claimCurrent()) return first;
+    return observe();
+  };
   const deadlineEdge = (): Extract<EdgeResult<never>, { status: 'continue' }> => ({
     status: 'continue', cause: 'terminal_observation_deadline', actor: 'orchestrator',
     nextAction: { kind: 'remediate_terminal',
@@ -1704,7 +1716,7 @@ async function runLaunch(
     ...(authorPr ? { authorPr } : {}),
     ...(launchIntent ? { launchIntent } : {}),
   };
-  const prepareStep = (): Promise<EdgeResult<PreparedWorktree>> => {
+  const prepareStep = async (): Promise<EdgeResult<PreparedWorktree>> => {
     if (input.existingTerminal) {
       if (profile.family === 'claude') existingClaudeDeadline = monotonicNow() + CLAUDE_ADMISSION_DEADLINE_MS;
       if (expired()) return Promise.resolve(deadlineEdge());
@@ -1724,9 +1736,7 @@ async function runLaunch(
       }
       reusedIdentity = observed.value.identity;
       if (expired()) return Promise.resolve(deadlineEdge());
-      const showTimeout = profile.family === 'claude' ? nativeBudget(2_000) : undefined;
-      const selection = deps.adapter.observeComposerFamily?.(observed.value.identity,
-        showTimeout === undefined ? undefined : { timeoutMs: showTimeout });
+      const selection = await observeBoundComposer(observed.value.identity);
       if (expired()) return Promise.resolve(deadlineEdge());
       const unprefixedSonnet = profile.family === 'claude'
         && profile.model === 'claude-sonnet-5-5' && profile.effort === 'high'
@@ -2057,7 +2067,7 @@ async function runLaunch(
       const showBudget = nativeBudget(2_000);
       if (showBudget < 1) terminalCause = 'terminal_observation_deadline';
       else {
-        const native = deps.adapter.observeComposerFamily?.(terminal.identity, { timeoutMs: showBudget });
+        const native = await observeBoundComposer(terminal.identity);
         if (expired()) terminalCause = 'terminal_observation_deadline';
         else if (!native || native.status !== 'known' || native.family !== 'non-opencode'
           || !matchingDirectClaudeCommand(profile, native.command, projectId)
@@ -2147,9 +2157,7 @@ async function runLaunch(
     const current = deps.adapter.findWorkerById(terminal.identity.id,
       lookupBudget === undefined ? undefined : { timeoutMs: lookupBudget });
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
-    const showBudget = profile.family === 'claude' ? nativeBudget(2_000) : undefined;
-    const commandObservation = deps.adapter.observeComposerFamily?.(terminal.identity,
-      showBudget === undefined ? undefined : { timeoutMs: showBudget });
+    const commandObservation = await observeBoundComposer(terminal.identity);
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
     if (current.status !== 'ok' || !current.value
       || !sameIdentity(current.value.identity, terminal.identity)
@@ -2165,8 +2173,7 @@ async function runLaunch(
 
   if (profile.family === 'claude' && terminal && !input.existingTerminal) {
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
-    const showBudget = nativeBudget(2_000);
-    const observed = deps.adapter.observeComposerFamily?.(terminal.identity, { timeoutMs: showBudget });
+    const observed = await observeBoundComposer(terminal.identity);
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
     if (!observed || observed.status !== 'known' || observed.family !== 'non-opencode'
       || observed.command !== nativeClaudeCommand) return continued(input, 'dispatch_admission_final', {
@@ -2255,6 +2262,15 @@ async function runLaunch(
     }
     const receiptDispatchId = text(supervised.receipt?.dispatchId);
     const safeDispatchId = receiptDispatchId || supervised.recovery?.dispatchId;
+    if (launchIntent && supervised.reason === 'assignment_store_busy' && safeDispatchId
+      && supervised.receipt?.taskId === taskId) {
+      return continued(input, 'supervised_start', {
+        ...intentRefusal('assignment_store_busy'),
+        evidence: { taskId, dispatchId: safeDispatchId, residual: supervised.residual },
+        nextAction: { kind: 'reconcile_dispatch',
+          note: 'The native start may already be live. Preserve this exact Task/Dispatch/terminal and its intent; reconcile the current assignment read-back after store contention clears. Do not stop or start another unit on a busy-store result.' },
+      }, { ...resources, dispatchId: safeDispatchId }, startedAtMs, timings, deps.now);
+    }
     if ((supervised.reason === 'assignment_stale' || supervised.reason === 'assignment_store_busy')
       && safeDispatchId && supervised.receipt?.taskId === taskId) {
       const ownTerminalId = resources.terminal?.id || resources.providerAgentTerminalId
