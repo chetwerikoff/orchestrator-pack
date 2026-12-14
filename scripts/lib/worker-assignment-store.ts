@@ -122,6 +122,8 @@ export interface WorkerLaunchIntent extends WorkerLaunchKey {
   readonly taskId?: string;
   readonly worktreePath?: string;
   readonly pendingMutation?: 'task-create' | 'worktree-create' | 'worker-start';
+  /** Exact-terminal mutation inputs, written before start for native request replay. */
+  readonly startPlacement?: { readonly terminalId: string; readonly terminalGeneration: string; readonly worktreeSelector: string };
   readonly request?: { readonly mutation: 'task-create' | 'worktree-create' | 'worker-start'; readonly id: string };
 }
 export type WorkerLaunchIntentResult =
@@ -481,6 +483,9 @@ function validLaunchIntent(value: unknown): value is WorkerLaunchIntent {
     && (intent.taskId === undefined || exactString(intent.taskId, 160))
     && (intent.worktreePath === undefined || (exactString(intent.worktreePath, 4096) && path.isAbsolute(intent.worktreePath)))
     && (intent.pendingMutation === undefined || ['task-create', 'worktree-create', 'worker-start'].includes(intent.pendingMutation))
+    && (intent.startPlacement === undefined || (intent.startPlacement
+      && exactString(intent.startPlacement.terminalId, 240) && exactString(intent.startPlacement.terminalGeneration, 240)
+      && exactString(intent.startPlacement.worktreeSelector, 4096)))
     && (request === undefined || (request && ['task-create', 'worktree-create', 'worker-start'].includes(request.mutation)
       && exactString(request.id, 240))));
 }
@@ -845,6 +850,7 @@ export async function updateWorkerLaunchIntent(
   observation: Pick<WorkerLaunchIntent, 'taskId' | 'worktreePath'> & {
     readonly pendingMutation?: WorkerLaunchIntent['pendingMutation'];
     readonly request?: WorkerLaunchIntent['request'];
+    readonly startPlacement?: WorkerLaunchIntent['startPlacement'];
   },
 ): Promise<WorkerLaunchIntentResult> {
   try {
@@ -884,7 +890,7 @@ export async function discardPristineWorkerLaunchIntent(file: string, expected: 
       if (!migrated.ok) return false;
       const current = migrated.store.launchIntents?.[launchIssueKey(expected.issueNumber)];
       if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)
-        || current.taskId || current.worktreePath || current.request || current.pendingMutation) return false;
+        || current.taskId || current.worktreePath || current.request || current.pendingMutation || current.startPlacement) return false;
       return atomicReplaceReadBack(file, { ...withoutLaunchIntent(migrated.store, current.issueNumber),
         revision: migrated.store.revision + 1 });
     });
