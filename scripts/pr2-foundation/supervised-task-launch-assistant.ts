@@ -1283,6 +1283,19 @@ async function runLaunch(
       if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
       return continued(input, 'dispatch_admission_early', holder, resources, startedAtMs, timings, deps.now);
     }
+    const authoritative = observeSelectedIssueAssignment(claimFile, identity.issueNumber, identity.projectId, identity.repository);
+    if (authoritative && 'status' in authoritative) {
+      if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
+      return continued(input, 'dispatch_admission_early', authoritative, resources, startedAtMs, timings, deps.now);
+    }
+    if (holder?.assignmentId !== authoritative?.assignmentId || holder?.generation !== authoritative?.generation
+      || holder?.taskId !== authoritative?.taskId || holder?.bindingKey !== authoritative?.bindingKey) {
+      if (!recoveredIntent) await discardPristineWorkerLaunchIntent(claimFile, launchIntent);
+      return continued(input, 'dispatch_admission_early', {
+        ...intentRefusal('fresh_manager_issue_assignment_present'),
+        evidence: { taskId: authoritative?.taskId ?? holder?.taskId, dispatchId: authoritative?.bindingKey ?? holder?.bindingKey },
+      }, resources, startedAtMs, timings, deps.now);
+    }
     if (holder && (holder.role !== identity.role || (taskId && holder.taskId !== taskId))) {
       const observed = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: holder, adapter: deps.adapter });
       if (observed.status !== 'terminal' && observed.status !== 'gone') {
@@ -1321,6 +1334,10 @@ async function runLaunch(
     const observed = observeCurrentWorkerAssignmentLifecycle({
       file: deps.assignmentStoreFile, expected: current, adapter: deps.adapter,
     });
+    if (observed.status === 'assignment_stale') {
+      // A lost read is not permission to retire or adopt its successor.
+      return deps.readCurrentAssignment(input.issueNumber!) ?? holderRefusal(current);
+    }
     if (observed.status !== 'terminal' && observed.status !== 'gone') return current;
     await retireCurrentWorkerAssignment({ file: deps.assignmentStoreFile, expected: current });
     return deps.readCurrentAssignment(input.issueNumber!);
@@ -1407,9 +1424,20 @@ async function runLaunch(
           return continued(input, 'manager_task', intentRefusal('launch_mutation_unresolved'), resources, startedAtMs, timings, deps.now);
         }
       }
-      const incumbent = input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
-      if (!(recoveredTask && incumbent && !('status' in incumbent)
-        && incumbent.taskId === recoveredTask.taskId && incumbent.role === identity?.role)) {
+      // Do not consume the first holder observation on the ordinary fresh path:
+      // readIssueHolder must attempt retirement against that exact record, not
+      // a newer record obtained by silently discarding the initial observation.
+      const incumbent = recoveredTask && input.issueNumber ? deps.readCurrentAssignment(input.issueNumber) : null;
+      if (incumbent && 'status' in incumbent) return continued(input, 'manager_task', incumbent, resources, startedAtMs, timings, deps.now);
+      if (recoveredTask && incumbent && claimFile && identity) {
+        const current = observeSelectedIssueAssignment(claimFile, identity.issueNumber, identity.projectId, identity.repository);
+        if (current && 'status' in current) return continued(input, 'manager_task', current, resources, startedAtMs, timings, deps.now);
+        if (!current || current.assignmentId !== incumbent.assignmentId || current.generation !== incumbent.generation
+          || current.taskId !== incumbent.taskId || current.bindingKey !== incumbent.bindingKey) {
+          return continued(input, 'manager_task', holderRefusal(current ?? incumbent), resources, startedAtMs, timings, deps.now);
+        }
+      }
+      if (!(recoveredTask && incumbent && incumbent.taskId === recoveredTask.taskId && incumbent.role === identity?.role)) {
         const admission = await observeFreshManagerAdmission();
         if (admission.status !== 'ok') return continued(input, 'manager_task', admission, resources, startedAtMs, timings, deps.now);
         freshManagerBase = admission.value;
