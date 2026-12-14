@@ -3,8 +3,12 @@
   "issue_number": 2972,
   "declared_paths": [
     "docs/declarations/2972.pr-scope.json",
+    "docs/orchestration-runbook.md",
+    "scripts/lib/worker-assignment-store.test.ts",
+    "scripts/lib/worker-assignment-store.ts",
     "scripts/pr2-foundation/supervised-task-launch-assistant.test.ts",
-    "scripts/pr2-foundation/supervised-task-launch-assistant.ts"
+    "scripts/pr2-foundation/supervised-task-launch-assistant.ts",
+    "scripts/pr2-foundation/supervised-worker-start.ts"
   ],
   "denylist": [
     ".env*",
@@ -29,5 +33,5 @@
     "scripts/pr2-foundation/supervised-worker-start.test.ts",
     "scripts/pr2-foundation/supervised-worker-start.ts"
   ],
-  "source_revision": "7c4208738f2adbca14f12d181e55a4a13dac1bcc"
+  "source_revision": "67b5e449f674ede968fc10d8bef5985906d92ecf"
 }
