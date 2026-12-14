@@ -12,7 +12,13 @@ import {
 } from './lib/review-start-claim-store.ts';
 import {
   createPackReviewRun, listPackReviewRuns, setPackReviewRunTerminal, updatePackReviewRun,
+  type PackReviewRunRecord, type PackReviewGptRoundRecord,
 } from './lib/pack-review-run-store.ts';
+
+import { releaseAfterRunFailure } from './lib/review-start-claim-cli.ts';
+import { PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, initializePackReviewAuthority, commitPackReviewTerminal,
+  recordPackReviewPublication } from './pack-review-state.ts';
+import { createHash } from 'node:crypto';
 
 describe('review-start claim TypeScript authority', () => {
   it('admits one exact PR/head owner and rejects an overlapping owner', () => {
@@ -62,6 +68,95 @@ describe('review-start claim TypeScript authority', () => {
     });
     return { root, namespace, storeRoot, projectId, prNumber, headSha, makeRun, acquire };
   }
+
+  it.each(['clean', 'findings', 'notification-unknown', 'wrong-run', 'partial'] as const)(
+    'class B post-exit clean or ambiguous claim boundary: %s', mode => {
+      const fx = currentRunFixture();
+      try {
+        const { prNumber, headSha, projectId, storeRoot } = fx;
+        const repository = 'chetwerikoff/orchestrator-pack';
+        const authority = initializePackReviewAuthority({ prNumber, headSha, tier: 'T1',
+          capMapVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, options: { storeRoot } });
+        const claim = fx.acquire();
+        const round: PackReviewGptRoundRecord = {
+          schema: 'pack-review-gpt-round/v1', reviewer: 'gpt', tier: 'T1',
+          accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION,
+          roundOrdinal: 1, cardinality: 3, issueNumber: prNumber,
+          boundIssueSnapshotDigest: 'a'.repeat(64),
+          sourceSlots: [1, 2, 3].map(ordinal => ({
+            slotId: 'source-' + String(ordinal).padStart(2, '0'), ordinal, lifecycle: 'planned' as const,
+          })),
+        };
+        const run = createPackReviewRun({ ...fx, trustedPackRoot: process.cwd(), sourceRepoRoot: process.cwd(),
+          canonicalRepository: repository, resolvedReviewer: 'gpt', automaticBudgetDisposition: 'consume',
+          accountingVersion: PACK_REVIEW_LOGICAL_CAP_MAP_VERSION, reviewCycleId: authority.cycle!.cycleId,
+          logicalRoundOrdinal: 1, logicalRoundCap: 1, reviewRound: round }).run;
+        expect(bindReviewStartClaimToInitiatingRun(claim, run.id, fx)).toMatchObject({ ok: true });
+        const finding = { type: 'quality', code: 'synthetic', title: 'synthetic blocking finding', severity: 'blocking' };
+        const verdict = mode === 'findings' ? 'findings' : 'clean';
+        const findings = verdict === 'findings' ? [{ ...finding, sourceSlotId: 'source-01' }] : [];
+        const sourceSlots = round.sourceSlots.map((slot, index) => {
+          const invocationId = '29732973-2973-4273-8273-' + String(index + 1).padStart(12, '0');
+          const slotFindings = verdict === 'findings' && index === 0 ? [finding] : [];
+          const commentId = 297301 + index;
+          const identity = { repository, prNumber, headSha, runId: run.id, slotId: slot.slotId, invocationId };
+          return {
+            ...slot, lifecycle: 'terminal' as const, invocationId, attemptOrdinal: 1,
+            terminalClass: slotFindings.length ? 'complete_findings' : 'complete_clean',
+            payload: { verdict: slotFindings.length ? 'findings' : 'clean', findingCount: slotFindings.length, findings: slotFindings },
+            terminalResult: { schema: 'turn-result/v1', state: 'ok', cause: 'github_source_comment_credentialed',
+              scope: 'none', invocation_id: invocationId, send_count: 1,
+              source_comment_authority: 'credentialed_github',
+              source_comment_receipt: { ...identity, commentId,
+                commentUrl: 'https://github.com/' + repository + '/pull/' + prNumber + '#issuecomment-' + commentId,
+                actorLogin: 'synthetic-gpt', createdAt: '2026-10-14T00:00:00Z', updatedAt: '2026-10-14T00:00:00Z',
+                bodySha256: 'a'.repeat(64) } },
+          };
+        });
+        const status = verdict === 'clean' ? 'success' : 'failure';
+        const now = '2026-10-14T00:00:00Z';
+        const outcome = (key: string, reason: string, state: 'succeeded' | 'delivered' | 'escalated' = 'succeeded') =>
+          ({ state, recordedAtUtc: now, reason, idempotencyKey: key });
+        updatePackReviewRun(run.id, {
+          workerNotificationBinding: { schemaVersion: 1, runtime: 'orca', id: 'synthetic-owner',
+            generation: 'synthetic-generation', workspacePath: process.cwd(), headSha },
+        } as unknown as Partial<PackReviewRunRecord>, fx);
+        if (mode !== 'partial') {
+          setPackReviewRunTerminal(run.id, verdict === 'clean' ? 'up_to_date' : 'changes_requested', {
+            reviewRound: { ...round, settledSourceCount: 3, sourceSlots },
+            reviewVerdict: verdict, findings, findingCount: findings.length,
+            journalOutcome: { state: 'persisted', reason: 'fixture', recordedAtUtc: now,
+              idempotencyKey: 'verdict:' + run.id + ':' + headSha, attempts: 1 },
+            githubReviewId: 297310, githubReviewEvent: 'COMMENT',
+            deliveryOutcomes: {
+              githubComment: outcome('github-comment:' + run.id + ':' + headSha, 'comment_posted'),
+              requiredStatus: outcome('required-status:orchestrator-pack/pack-review:' + headSha, 'status_' + status),
+              workerNotification: outcome('worker-notification:' + run.id + ':' + headSha,
+                mode === 'notification-unknown' ? 'submission_outcome_unresolved' : 'fixture',
+                mode === 'notification-unknown' ? 'escalated' : 'delivered'),
+            },
+          }, fx);
+          const terminal = commitPackReviewTerminal({
+            prNumber, expectedTransitionSeq: authority.transitionSeq,
+            status: verdict === 'clean' ? 'clean' : 'changes_requested', findingCount: findings.length,
+            terminal: { schemaVersion: 1, terminalContractVersion: 2, terminalSource: 'normal',
+              runId: run.id, targetSha: headSha, logicalRoundOrdinal: 1, automaticBudgetDisposition: 'consume',
+              reviewVerdict: verdict, findingCount: findings.length,
+              findingsDigest: createHash('sha256').update(JSON.stringify(findings)).digest('hex') },
+            options: { storeRoot },
+          });
+          recordPackReviewPublication({ prNumber, expectedTransitionSeq: terminal.transitionSeq,
+            nextPhase: 'external_published', publication: { headSha, terminalRunId: run.id, status: 'succeeded',
+              publicationDigest: 'synthetic-confirmed-publication', recordedAtUtc: now }, options: { storeRoot } });
+        }
+        const result = releaseAfterRunFailure(claim, listPackReviewRuns(fx), 'synthetic exit', {
+          runId: mode === 'wrong-run' ? 'different-run' : run.id, projectId, storeRoot, requiredStatusState: status,
+        });
+        expect(result).toMatchObject({ ok: true, outcome: mode === 'clean' || mode === 'findings'
+          ? 'released_after_run_terminalized' : 'escalated_ambiguous' });
+        expect(getActiveRecords(fx.namespace)).toHaveLength(0);
+      } finally { rmSync(fx.root, { recursive: true, force: true }); }
+    });
 
   it.each(['failed', 'timed_out', 'cancelled'] as const)(
     'audits exact %s current-invocation terminal completion without a covering run', (status) => {
