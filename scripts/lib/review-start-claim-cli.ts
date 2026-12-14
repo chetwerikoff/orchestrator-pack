@@ -67,6 +67,7 @@ export interface ReviewStartClaimRecord extends UnknownRecord {
   projectNamespace: string;
   firstAttemptAtMonotonicMs: number;
   readinessStartMonotonicMs: number;
+  visibilityOnlyBoundRunId?: string;
 }
 
 /** Supplied only by the owning runner immediately after this invocation persisted its terminal run. */
@@ -966,9 +967,10 @@ function requireClaim(input: ClaimResult): { ok: true; claim: ReviewStartClaimRe
 export const POST_EXIT_RECOVERY_SURFACE = 'pack-review-post-exit-recovery';
 
 /**
- * Transfer only the exact dead holder's bound claim, under the same mutex
- * used by start/complete. Keep its run binding and lifecycle history; rotate
- * the holder generation before any async source or delivery work.
+ * The caller has proved the bound run's runner is dead. Transfer its exact
+ * claim under the start/complete mutex only when the holder is dead or the
+ * binding was visibility-only (not delivery ownership). Rotate the generation
+ * before any async source or delivery work.
  */
 export function acquirePostExitRecoveryClaim(input: {
   projectId: string;
@@ -990,13 +992,16 @@ export function acquirePostExitRecoveryClaim(input: {
         || current.projectNamespace !== input.projectId
         || current.prNumber !== input.prNumber || current.headSha !== input.headSha
         || current.boundRunId !== input.runId || current.manualResolutionRequired
-        || current.holder.host.toLowerCase() !== hostname().toLowerCase()
-        || holderLiveness(current).outcome !== 'provably_not_alive') return refused();
+        || current.holder.host.toLowerCase() !== hostname().toLowerCase()) return refused();
+    const visibilityOnly = current.holder.surface !== POST_EXIT_RECOVERY_SURFACE
+      && current.visibilityOnlyBoundRunId === input.runId;
+    if (!visibilityOnly && holderLiveness(current).outcome !== 'provably_not_alive') return refused();
     const record: ReviewStartClaimRecord = {
       ...current,
       holder: newHolder(POST_EXIT_RECOVERY_SURFACE, { generation: randomUUID() }),
       acquiredAtUtc: nowIso(),
     };
+    delete record.visibilityOnlyBoundRunId;
     atomicWriteJson(path, record);
     return { acquired: true, recovered: true, claim: record, namespace, path, key: record.key };
   });
@@ -1032,10 +1037,23 @@ export function bindReviewStartClaimToVisibleRun(input: ClaimResult, reviewRuns:
   const covering = visibleRun(reviewRuns, required.claim.prNumber, required.claim.headSha, required.claim.projectNamespace);
   const runId = asString(covering?.runId);
   if (!runId) return { ok: false, reason: 'no_visible_run' };
-  const current = asString(required.claim.boundRunId);
-  if (current && current !== runId) return { ok: false, reason: 'bound_to_other_run', boundRunId: current };
-  const updated = updateReviewStartClaimRecordFields(input, { boundRunId: runId });
-  return updated.ok ? { ok: true, boundRunId: runId, claimResult: input } : updated;
+  const lock = claimLockDir(required.namespace, required.claim.prNumber, required.claim.headSha);
+  return withMutex(lock, () => {
+    const read = readClaimRecord(required.path);
+    if (!read.ok || !read.record) return { ok: false, reason: 'ambiguous_claim', detail: read.reason };
+    if (read.record.state !== 'active' || !sameGeneration(read.record, required.claim)) {
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    const current = asString(read.record.boundRunId);
+    if (current && current !== runId) return { ok: false, reason: 'bound_to_other_run', boundRunId: current };
+    // Visibility is not an assertion that this process runs or delivers the
+    // review. Never downgrade an existing explicit (or legacy unknown) binding.
+    const record: ReviewStartClaimRecord = current ? read.record
+      : { ...read.record, boundRunId: runId, visibilityOnlyBoundRunId: runId };
+    if (!current) atomicWriteJson(required.path, record);
+    input.claim = record;
+    return { ok: true, boundRunId: runId, claimResult: input };
+  }) as UnknownRecord;
 }
 
 /**
@@ -1075,11 +1093,13 @@ export function bindReviewStartClaimToInitiatingRun(
       || persisted.headSha.toLowerCase() !== read.record.headSha) {
       return { ok: false, reason: 'initiating_run_mismatch' };
     }
-    if (bound === runId) {
+    if (bound === runId && read.record.visibilityOnlyBoundRunId === undefined) {
       input.claim = read.record;
       return { ok: true, boundRunId: runId, claimResult: input };
     }
     const updated: ReviewStartClaimRecord = { ...read.record, boundRunId: runId };
+    // Explicit run ownership supersedes any earlier visibility-only binding.
+    delete updated.visibilityOnlyBoundRunId;
     atomicWriteJson(required.path, updated);
     input.claim = updated;
     return { ok: true, boundRunId: runId, claimResult: input };
