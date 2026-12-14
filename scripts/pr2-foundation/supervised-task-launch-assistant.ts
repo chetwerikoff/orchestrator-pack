@@ -17,6 +17,7 @@ import {
   currentWorkerAssignmentByDeliverable, listCurrentWorkerAssignmentRecords, parseDelegatedIntegrationMarker, resolveWorkerAssignmentStorePath,
   retireCurrentWorkerAssignment, acquireWorkerLaunchIntent, updateWorkerLaunchIntent,
   workerLaunchIntentStillCurrent, completeWorkerLaunchIntent, discardPristineWorkerLaunchIntent, publishCurrentWorkerAssignment,
+  readWorkerAssignmentStore,
   type WorkerLaunchIntent, type WorkerLaunchKey,
   sameDelegatedIntegrationMarker, type DelegatedIntegrationMarker, type WorkerAssignment, type WorkerAssignmentRecord,
 } from '../lib/worker-assignment-store.ts';
@@ -394,6 +395,8 @@ export interface LaunchDependencies {
   readonly resolveRestoreWorktree?: (selector: string) => Promise<EdgeResult<RestoreWorktreeIdentity>>;
   /** Complete native terminal list, scoped to this worktree, and Linux CWD/descendant census. */
   readonly observeRestoreQuiescence?: (path: string, admittedPlacement?: AdmittedRetryPlacement) => Promise<EdgeResult<true>>;
+  /** Read-only native Dispatch census for an admitted, still-unbound retry pane. */
+  readonly observeRetryPlacementUnbound?: (path: string, terminalId: string, taskId: string) => Promise<EdgeResult<true>>;
   /** Native exact-Dispatch/worker-absent witness, not an assignment/store guess. */
   readonly proveTerminalGone?: (assignment: WorkerAssignmentRecord) => Promise<TerminalGoneAssignmentEvidence | null>;
   readonly prepareOwnedExactRetry?: (assignment: WorkerAssignmentRecord, intent: WorkerLaunchIntent, runId: string | undefined, selector: string | undefined, stillCurrent: () => boolean, protectPredecessor: (path: string) => Promise<EdgeResult<true>>) => Promise<EdgeResult<RestoreWorktreeIdentity & { readonly route: WorkerStartMode }>>;
@@ -1387,6 +1390,17 @@ async function runLaunch(
     status: 'continue', cause, actor: 'orchestrator', evidence: { taskId, worktreeName: identity?.worktreeName },
     nextAction: { kind: 'reconcile_dispatch', note: 'Reconcile the same selected Issue/role, Task and observed workspace through the existing assignment store and native reads; retry only this identity, never allocate a replacement.' },
   });
+  const retryBindingRefusal = (
+    assignment: WorkerAssignmentRecord, predicate: string, lifecycleStatus?: string,
+  ): Extract<EdgeResult<never>, { status: 'continue' }> => ({
+    status: 'continue', cause: 'launch_retry_binding_unverified', actor: 'orchestrator',
+    evidence: { taskId: assignment.taskId, dispatchId: assignment.bindingKey,
+      assignmentId: assignment.assignmentId, assignmentGeneration: assignment.generation,
+      predicate, ...(lifecycleStatus ? { lifecycleStatus } : {}) },
+    nextAction: { kind: 'reconcile_dispatch',
+      command: `orca orchestration worker-show --dispatch ${quote(assignment.bindingKey)} --full --json`,
+      note: 'Read the committed Dispatch and current assignment generation without effects; do not create, send, stop or replace the recorded placement. An exact active observation is required for ready.' },
+  });
   const rememberIntent = async (observation: Parameters<typeof updateWorkerLaunchIntent>[2]): Promise<EdgeResult<true>> => {
     if (!launchIntent || !claimFile) return { status: 'ok', value: true };
     const updated = await updateWorkerLaunchIntent(claimFile, launchIntent, observation);
@@ -1714,13 +1728,26 @@ async function runLaunch(
     && earlyCurrent.bindingKey === early.value.dispatchId && earlyCurrent.kind === 'local'
     && earlyCurrent.provider === deps.adapter.id) {
     const observed = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: earlyCurrent, adapter: deps.adapter });
-    if (observed.status === 'active' && !TERMINAL_DISPATCH_STATES.includes(text(early.value.status).toLowerCase())) {
+    const nonterminal = !TERMINAL_DISPATCH_STATES.includes(text(early.value.status).toLowerCase());
+    if (nonterminal && profile.route === 'exact_terminal_worktree'
+      && (observed.status === 'live_unready' || observed.status === 'target_unresolved')) {
+      return continued(input, 'supervised_start', retryBindingRefusal(earlyCurrent, 'assignment_lifecycle_active', observed.status),
+        { ...resources, dispatchId: earlyCurrent.bindingKey }, startedAtMs, timings, deps.now);
+    }
+    if (observed.status === 'active' && nonterminal) {
       const path = observed.worker.workspacePath;
       const selected = isAbsolute(path) && deps.resolveRestoreWorktree
         ? await deps.resolveRestoreWorktree(input.worktreeSelector ?? `path:${path}`) : null;
       if (selected?.status !== 'ok' || resolve(selected.value.path) !== resolve(path)
         || (launchIntent.worktreePath && resolve(launchIntent.worktreePath) !== resolve(path))) {
         return continued(input, 'dispatch_admission_early', intentRefusal('launch_identity_changed'), resources, startedAtMs, timings, deps.now);
+      }
+      const placement = launchIntent.startPlacement;
+      if (placement && (placement.terminalId !== observed.worker.identity.id
+        || placement.terminalGeneration !== observed.worker.identity.generation
+        || placement.worktreeSelector !== `id:${selected.value.id}`)) {
+        return continued(input, 'supervised_start', retryBindingRefusal(earlyCurrent, 'committed_placement_identity'),
+          { ...resources, dispatchId: earlyCurrent.bindingKey }, startedAtMs, timings, deps.now);
       }
       if (!await completeWorkerLaunchIntent(claimFile, launchIntent, earlyCurrent)) {
         return continued(input, 'dispatch_admission_early', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
@@ -1772,7 +1799,12 @@ async function runLaunch(
     const current = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: published.assignment, adapter: deps.adapter });
     if (current.status !== 'active' || !sameIdentity(current.worker.identity, worker.identity)
       || resolve(current.worker.workspacePath) !== resolve(worktree.path)) {
-      return continued(input, 'supervised_start', intentRefusal('launch_recovered_binding_unverified'), resources, startedAtMs, timings, deps.now);
+      const predicate = current.status !== 'active' ? 'assignment_lifecycle_active'
+        : !sameIdentity(current.worker.identity, worker.identity) ? 'assignment_terminal_identity' : 'assignment_worktree_path';
+      return continued(input, 'supervised_start', recoverRetry
+        ? retryBindingRefusal(published.assignment, predicate, current.status)
+        : intentRefusal('launch_recovered_binding_unverified'),
+      { ...resources, dispatchId: published.assignment.bindingKey }, startedAtMs, timings, deps.now);
     }
     const finishedAtMs = deps.now();
     return { schema: LAUNCH_ASSISTANT_SCHEMA, outcome: 'ready', workClass: input.workClass,
@@ -2075,15 +2107,13 @@ async function runLaunch(
       if (profile.family === 'opencode') {
         // Recover only the producer's two nonce forms. Everything else must be
         // reproduced byte-for-byte from the selected profile and current baseline.
-        const stateIds = new Set([...reusedCommand.matchAll(/(?:^| )XDG_STATE_HOME='[^']*\/opk-opencode-state-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'(?= |$)/gu)].map((match) => match[1]!));
-        const agentIds = new Set([...reusedCommand.matchAll(/(?:^|["'])pack-opk-([0-9a-f]{32})(?=["']|$)/gu)].map((match) => match[1]!));
-        if (stateIds.size !== 1 || agentIds.size !== 1) {
+        reusedOpenCodeIds = recoverOpenCodeLaunchIds(reusedCommand);
+        if (!reusedOpenCodeIds) {
           return Promise.resolve({ status: 'continue' as const,
             cause: 'existing_terminal_generation_changed', actor: 'orchestrator' as const,
             nextAction: { kind: 'remediate_terminal' as const,
               note: 'inspect the exact native command: require one distinct original OpenCode state ID and agent ID before reproducing its launch' } });
         }
-        reusedOpenCodeIds = { stateId: [...stateIds][0]!, agentId: [...agentIds][0]! };
       }
       // Read-only worktree reuse. Supervised start re-proves the native
       // terminal/worktree placement and publishes only after a ready receipt.
@@ -2164,6 +2194,66 @@ async function runLaunch(
     ...(prepared.value.path ? { worktreePath: prepared.value.path } : {}),
   };
 
+  const retryTree = ownedRetryOf && prepared.value.id && prepared.value.path
+    ? { id: prepared.value.id, path: prepared.value.path } : undefined;
+  const pinnedRetry = retryTree && earlyCurrent
+    ? admittedRetryPlacement(launchIntent, earlyCurrent, retryTree, claimCurrent) : undefined;
+  // Re-read the durable intent and predecessor, not just its process/nonce.
+  // An absent pin is first placement only if the adapter also proves there is
+  // no prior replacement owner; a malformed or conflicting pin never creates.
+  const retryPinCurrent = (): boolean => {
+    if (!ownedRetryOf) return true;
+    if (!retryTree || !claimFile || !launchIntent || !earlyCurrent || !claimCurrent()) return false;
+    const store = readWorkerAssignmentStore(claimFile);
+    const saved = store?.launchIntents?.[String(launchIntent.issueNumber)];
+    const current = observeSelectedIssueAssignment(claimFile, launchIntent.issueNumber, launchIntent.projectId, launchIntent.repository);
+    if (!saved || !current || 'status' in current
+      || current.assignmentId !== earlyCurrent.assignmentId || current.generation !== earlyCurrent.generation
+      || current.taskId !== taskId || current.bindingKey !== ownedRetryOf
+      || saved.taskId !== taskId || saved.runId !== launchIntent.runId
+      || (saved.runId && input.runId && saved.runId !== input.runId)
+      || saved.pendingMutation !== undefined || saved.request !== undefined
+      || saved.worktreePath !== retryTree.path || !claimCurrent()) return false;
+    if (Object.values(store?.launchIntents ?? {}).some(other =>
+      other.issueNumber !== saved.issueNumber && (other.taskId === taskId
+        || (other.worktreePath && resolve(other.worktreePath) === resolve(retryTree.path))
+        || (pinnedRetry && other.startPlacement?.terminalId === pinnedRetry.terminalId)))) return false;
+    const actual = admittedRetryPlacement(saved, current, retryTree, claimCurrent);
+    return pinnedRetry
+      ? actual?.terminalId === pinnedRetry.terminalId && actual.terminalGeneration === pinnedRetry.terminalGeneration
+      : saved.startPlacement === undefined && launchIntent.startPlacement === undefined;
+  };
+  const verifyRetryUnbound = async (): Promise<EdgeResult<true>> => {
+    if (!retryPinCurrent()) return intentRefusal('launch_retry_placement_unproven');
+    if (!pinnedRetry || !retryTree) return { status: 'ok', value: true };
+    if (!deps.observeRetryPlacementUnbound) return intentRefusal('launch_retry_placement_unbound_unobserved');
+    const unbound = await deps.observeRetryPlacementUnbound(retryTree.path, pinnedRetry.terminalId, taskId);
+    if (unbound.status !== 'ok') return unbound;
+    return retryPinCurrent() ? { status: 'ok', value: true } : intentRefusal('launch_retry_placement_changed');
+  };
+  // Recover nonce-bearing commands only from the exact durably admitted pane.
+  // The ordinary final admission and pinned adapter still recheck ownership,
+  // competing bindings, inventory, tree, incarnation and full command equality.
+  if (ownedRetryOf && launchIntent?.startPlacement && profile.family === 'opencode') {
+    const admission = await verifyRetryUnbound();
+    if (admission.status !== 'ok') return continued(input, 'dispatch_admission_final', admission, resources, startedAtMs, timings, deps.now);
+    const refuse = () => continued(input, 'dispatch_admission_final',
+      intentRefusal('launch_retry_placement_identity_or_executor_unproven'), resources, startedAtMs, timings, deps.now);
+    if (!pinnedRetry || !retryTree) return refuse();
+    const exact: RuntimeWorkerIdentity = { runtime: deps.adapter.id,
+      id: pinnedRetry.terminalId, generation: pinnedRetry.terminalGeneration };
+    const observed = deps.adapter.findWorkerById(exact.id);
+    if (observed.status !== 'ok' || !observed.value
+      || !sameIdentity(observed.value.identity, exact) || observed.value.workspacePath !== retryTree.path) return refuse();
+    const selection = deps.adapter.observeComposerFamily?.(exact);
+    if (selection?.status !== 'known' || selection.family !== 'opencode'
+      || !selection.command?.startsWith(`OPK_PROJECT_ID=${quote(projectId)} `)
+      || !retryPinCurrent()) return refuse();
+    reusedCommand = selection.command;
+    reusedOpenCodeIds = recoverOpenCodeLaunchIds(reusedCommand);
+    if (!reusedOpenCodeIds) return refuse();
+  }
+
   if (profile.family === 'opencode') {
     if (!prepared.value.path) return continued(input, 'worktree_prepare', contextualRefusalDetails(profile, 'executor_effort_channel_unavailable'), resources, startedAtMs, timings, deps.now);
     if (!deps.finalizeProfile) {
@@ -2176,13 +2266,14 @@ async function runLaunch(
   }
   const projectPrefix = `OPK_PROJECT_ID=${quote(projectId)} `;
   profile = { ...profile, launchCommand: projectPrefix + profile.launchCommand };
-  if (input.existingTerminal) {
+  if (input.existingTerminal || (pinnedRetry && profile.family === 'opencode')) {
     const normalizedReusedCommand = profile.family === 'claude' && reusedCommand
       ? normalizedOrcaClaudeCommand(reusedCommand) : reusedCommand;
     const unprefixedSonnet = profile.family === 'claude' && profile.model === 'claude-sonnet-5-5'
       && profile.effort === 'high' && normalizedReusedCommand === canonicalClaudeCommand(profile);
     if (!reusedCommand || (profile.launchCommand !== normalizedReusedCommand && !unprefixedSonnet)) return continued(input, 'dispatch_admission_final', {
-      cause: 'existing_terminal_generation_changed', actor: 'orchestrator', evidence: {},
+      cause: input.existingTerminal ? 'existing_terminal_generation_changed' : 'launch_retry_placement_identity_or_executor_unproven',
+      actor: 'orchestrator', evidence: {},
       nextAction: { kind: 'remediate_terminal',
         note: 'the original native command does not reproduce the selected profile and current baseline; inspect read-only rather than replacing its process environment' },
     }, resources, startedAtMs, timings, deps.now);
@@ -2330,12 +2421,26 @@ async function runLaunch(
   }
 
   if (!claimCurrent()) return continued(input, 'dispatch_admission_final', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
+  const pinAdmission = await verifyRetryUnbound();
+  if (pinAdmission.status !== 'ok') return continued(input, 'dispatch_admission_final', pinAdmission, resources, startedAtMs, timings, deps.now);
   let creationTerminals: readonly CreationTerminal[] = [];
   if (!providerMode && !input.existingTerminal && prepared.value.setupWitness === 'same_invocation_complete'
     && deps.captureLaunchShells) {
     creationTerminals = await deps.captureLaunchShells(prepared.value);
   }
   let terminal: RuntimeWorker | undefined;
+  const spawnRequest = {
+    title: `opk-${input.workClass === 'merge' ? 't2-merge' : input.workClass}-${taskId}`,
+    command: profile.launchCommand,
+    workspace: prepared.value.path,
+    ...(earlyTerminal && earlyCurrent && earlyGone?.worktreeId === prepared.value.id
+      ? { terminalGoneRecovery: { assignment: earlyCurrent, worktreeId: prepared.value.id } }
+      : {}),
+    ...(ownedRetryOf && retryTree ? {
+      retryPlacement: pinnedRetry ? { ...pinnedRetry, worktreeId: retryTree.id } : null,
+      retryPredecessorTerminalId: earlyGone?.priorTerminalId,
+    } : {}),
+  };
   let nativeClaudeCommand: string | undefined;
   if (providerMode) {
     const terminalStartedAt = deps.now();
@@ -2362,14 +2467,7 @@ async function runLaunch(
       : input.existingTerminal
         ? deps.adapter.findWorkerById(input.existingTerminal,
           spawnBudget === undefined ? undefined : { timeoutMs: spawnBudget })
-        : deps.adapter.spawnWorker({
-          title: `opk-${input.workClass === 'merge' ? 't2-merge' : input.workClass}-${taskId}`,
-          command: profile.launchCommand,
-          workspace: prepared.value.path,
-          ...(earlyTerminal && earlyCurrent && earlyGone?.worktreeId === prepared.value.id
-            ? { terminalGoneRecovery: { assignment: earlyCurrent, worktreeId: prepared.value.id } }
-            : {}),
-        }, spawnBudget === undefined ? undefined : { timeoutMs: spawnBudget });
+        : deps.adapter.spawnWorker(spawnRequest, spawnBudget === undefined ? undefined : { timeoutMs: spawnBudget });
     if (expired()) terminalCause = 'terminal_observation_deadline';
     const spawnNativeError = spawn && spawn.status !== 'ok' ? nativeRuntimeError(spawn) : null;
     if (!terminalCause && spawn?.status !== 'ok') terminalCause = `terminal_spawn_${spawn?.status ?? 'unavailable'}`;
@@ -2379,6 +2477,8 @@ async function runLaunch(
       resources = { ...resources, terminal: spawn.value.identity };
       if (input.existingTerminal && (!reusedIdentity
         || !sameIdentity(spawn.value.identity, reusedIdentity))) terminalCause = 'terminal_generation_mismatch';
+      else if (pinnedRetry && (spawn.value.identity.id !== pinnedRetry.terminalId
+        || spawn.value.identity.generation !== pinnedRetry.terminalGeneration)) terminalCause = 'launch_retry_placement_changed';
       else if (!input.existingTerminal && spawn.value.provenance !== 'internal') terminalCause = 'terminal_provenance_external';
       else if (spawn.value.workspacePath !== prepared.value.path) terminalCause = 'terminal_workspace_mismatch';
       else if (spawn.value.identity.runtime !== deps.adapter.id) terminalCause = 'terminal_runtime_mismatch';
@@ -2472,7 +2572,7 @@ async function runLaunch(
     }, resources, startedAtMs, timings, deps.now);
   }
 
-  if (input.existingTerminal && terminal) {
+  if ((input.existingTerminal || (pinnedRetry && profile.family === 'opencode')) && terminal) {
     if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
     const lookupBudget = profile.family === 'claude' ? nativeBudget(2_000) : undefined;
     const current = deps.adapter.findWorkerById(terminal.identity.id,
@@ -2485,9 +2585,10 @@ async function runLaunch(
       || current.value.workspacePath !== terminal.workspacePath
       || commandObservation?.status !== 'known' || commandObservation.command !== profile.launchCommand) {
       return continued(input, 'dispatch_admission_final', {
-        cause: 'existing_terminal_generation_changed', actor: 'orchestrator', evidence: {},
+        cause: input.existingTerminal ? 'existing_terminal_generation_changed' : 'launch_retry_placement_identity_or_executor_unproven',
+        actor: 'orchestrator', evidence: {},
         nextAction: { kind: 'remediate_terminal',
-          note: 'do not launch the new Task onto a replaced or unresolvable terminal' },
+          note: 'do not launch onto a replaced, changed-command or unresolvable terminal' },
       }, resources, startedAtMs, timings, deps.now);
     }
   }
@@ -2521,11 +2622,38 @@ async function runLaunch(
           + 'If Orca cannot attach it, report that Orca limitation to the operator' },
     }, resources, startedAtMs, timings, deps.now);
   }
+  if (pinnedRetry && retryTree && terminal) {
+    // The initial census was not a lease. Revalidate the exact pane and its
+    // lack of a competing binding after liveness/attachment, immediately
+    // before recording start. The pinned adapter branch has no create path.
+    if (!deps.observeRestoreQuiescence) return continued(input, 'dispatch_admission_final',
+      intentRefusal('launch_retry_placement_unbound_unobserved'), resources, startedAtMs, timings, deps.now);
+    const census = await deps.observeRestoreQuiescence(retryTree.path, pinnedRetry);
+    if (census.status !== 'ok') return continued(input, 'dispatch_admission_final', census, resources, startedAtMs, timings, deps.now);
+    const unbound = await verifyRetryUnbound();
+    if (unbound.status !== 'ok') return continued(input, 'dispatch_admission_final', unbound, resources, startedAtMs, timings, deps.now);
+    const predecessorNow = await deps.observeDispatch(taskId);
+    if (predecessorNow.status !== 'ok' || predecessorNow.value.kind !== 'present'
+      || predecessorNow.value.dispatchId !== ownedRetryOf
+      || !['failed', 'abandoned', 'cancelled'].includes(predecessorNow.value.status ?? '')) {
+      return continued(input, 'dispatch_admission_final', intentRefusal('launch_retry_predecessor_changed'),
+        resources, startedAtMs, timings, deps.now);
+    }
+    const budget = profile.family === 'claude' ? nativeBudget(2_000) : undefined;
+    if (budget !== undefined && budget < 1) return continued(input, 'dispatch_admission_final', deadlineEdge(),
+      resources, startedAtMs, timings, deps.now);
+    const exact = deps.adapter.spawnWorker(spawnRequest, budget === undefined ? undefined : { timeoutMs: budget });
+    if (exact.status !== 'ok' || !sameIdentity(exact.value.identity, terminal.identity)
+      || exact.value.workspacePath !== retryTree.path || exact.value.provenance !== 'internal' || !retryPinCurrent()) {
+      return continued(input, 'dispatch_admission_final', intentRefusal('launch_retry_placement_changed'),
+        resources, startedAtMs, timings, deps.now);
+    }
+  }
   // Covers late non-native final guards, hook restoration and every native read:
   // no post-deadline authorization to invoke supervised start.
   if (expired()) return continued(input, 'dispatch_admission_final', deadlineEdge(), resources, startedAtMs, timings, deps.now);
   const pendingStart = await rememberIntent({ pendingMutation: 'worker-start',
-    ...(terminal ? { startPlacement: { terminalId: terminal.identity.id, terminalGeneration: terminal.identity.generation,
+    ...(terminal && !pinnedRetry ? { startPlacement: { terminalId: terminal.identity.id, terminalGeneration: terminal.identity.generation,
       worktreeSelector: prepared.value.selector, ...(ownedRetryOf && earlyCurrent ? { retryOf: ownedRetryOf,
         retryAssignmentId: earlyCurrent.assignmentId, retryAssignmentGeneration: earlyCurrent.generation } : {}) } } : {}) });
   if (pendingStart.status !== 'ok' || !claimCurrent()) return continued(input, 'supervised_start',
@@ -2674,10 +2802,15 @@ async function runLaunch(
   const dispatchId = text(supervised.receipt?.dispatchId);
   if (ownedRetryOf && claimFile && terminal) {
     const current = observeCurrentWorkerAssignmentLifecycle({ file: claimFile, expected: supervised.assignment, adapter: deps.adapter });
-    if (!dispatchId || dispatchId === ownedRetryOf || supervised.assignment.bindingKey !== dispatchId
-      || current.status !== 'active' || !sameIdentity(current.worker.identity, terminal.identity)
-      || current.worker.workspacePath !== prepared.value.path) {
-      return continued(input, 'supervised_start', intentRefusal('launch_retry_binding_unverified'), resources, startedAtMs, timings, deps.now);
+    const predicate = !dispatchId ? 'receipt_dispatch_present'
+      : dispatchId === ownedRetryOf ? 'receipt_dispatch_successor'
+      : supervised.assignment.bindingKey !== dispatchId ? 'assignment_dispatch_binding'
+      : current.status !== 'active' ? 'assignment_lifecycle_active'
+      : !sameIdentity(current.worker.identity, terminal.identity) ? 'assignment_terminal_identity'
+      : current.worker.workspacePath !== prepared.value.path ? 'assignment_worktree_path' : null;
+    if (predicate) {
+      return continued(input, 'supervised_start', retryBindingRefusal(supervised.assignment, predicate, current.status),
+        { ...resources, dispatchId: supervised.assignment.bindingKey }, startedAtMs, timings, deps.now);
     }
   }
   if (!dispatchId) return continued(input, 'supervised_start', {
@@ -2961,6 +3094,13 @@ function contextualRefusal(profile: ExecutorProfile, cause: 'executor_effort_cha
 export interface OpenCodeLaunchIds {
   readonly stateId: string;
   readonly agentId: string;
+}
+
+function recoverOpenCodeLaunchIds(command: string): OpenCodeLaunchIds | undefined {
+  const stateIds = new Set([...command.matchAll(/(?:^| )XDG_STATE_HOME='[^']*\/opk-opencode-state-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'(?= |$)/gu)].map((match) => match[1]!));
+  const agentIds = new Set([...command.matchAll(/(?:^|["'])pack-opk-([0-9a-f]{32})(?=["']|$)/gu)].map((match) => match[1]!));
+  return stateIds.size === 1 && agentIds.size === 1
+    ? { stateId: [...stateIds][0]!, agentId: [...agentIds][0]! } : undefined;
 }
 
 export async function finalizeOpenCodeExecutorProfile(
@@ -4478,20 +4618,28 @@ async function readLaunchWorkerRows(read: (args: readonly string[]) => Promise<R
   return rows;
 }
 
-async function observeLaunchWorkspaceUnowned(path: string, execute: ChildExecutor): Promise<EdgeResult<true>> {
+export async function observeLaunchWorkspaceUnowned(
+  path: string, execute: ChildExecutor, retry?: { readonly terminalId: string; readonly taskId: string },
+): Promise<EdgeResult<true>> {
   const read = async (args: readonly string[]) => {
     const result = await execute(['orca', ...args]);
     return result.ok ? resultRecord(envelope(result)) : null;
   };
   const denied = (cause: string) => worktreeContinue<true>(cause, { worktreePath: path },
-    'Reconcile the complete native worker census and actual workspace; finish merge cleanup or remove the abandoned worktree before retry.');
+    retry
+      ? 'Read the exact Task/Dispatch and pane census; preserve the admitted placement and do not create, start or stop a worker.'
+      : 'Reconcile the complete native worker census and actual workspace; finish merge cleanup or remove the abandoned worktree before retry.');
   const rows = await readLaunchWorkerRows(read);
   if (!rows) return denied('launch_worker_census_unavailable');
   for (const row of rows) {
     if (TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase())) continue;
+    if (retry && (row.taskId === retry.taskId || row.agentTerminalHandle === retry.terminalId)) return denied('launch_retry_placement_bound');
     const shown = await read(['orchestration', 'worker-show', '--dispatch', text(row.dispatchId), '--full', '--json']);
     if (!record(shown?.dispatch) || shown.dispatch.id !== row.dispatchId || (shown.dispatch.taskId ?? shown.dispatch.task_id) !== row.taskId
       || !record(shown.terminal) || !isAbsolute(text(shown.terminal.worktreePath))) return denied('launch_worker_census_unavailable');
+    if (retry && (!text(shown.terminal.handle) || shown.terminal.handle === retry.terminalId)) {
+      return denied(text(shown.terminal.handle) ? 'launch_retry_placement_bound' : 'launch_worker_census_unavailable');
+    }
     if (resolve(text(shown.terminal.worktreePath)) === resolve(path)) return denied('launch_worktree_owned');
   }
   return { status: 'ok', value: true };
@@ -4602,6 +4750,7 @@ export async function prepareOwnedExactRetryWithOrca(
     || !observedDispatch || (observedDispatch.id !== undefined && observedDispatch.id !== assignment.bindingKey)
     || ((observedDispatch.taskId ?? observedDispatch.task_id) !== undefined && (observedDispatch.taskId ?? observedDispatch.task_id) !== assignment.taskId)
     || text(observedDispatch.status).toLowerCase() !== state || !selectedRun || (nativeRun && nativeRun !== selectedRun)
+    || (intent.runId && intent.runId !== selectedRun)
     || ['done', 'completed', 'succeeded'].includes(state)) return refusal('launch_retry_predecessor_unproven');
   const route = ownedPredecessorRoute(worker, resource, assignment.bindingKey);
   if (!route || !resource || !text(resource.worktreeId)
@@ -4637,6 +4786,8 @@ export async function prepareOwnedExactRetryWithOrca(
     return refusal('launch_retry_task_state_unsupported', { taskStatus: status, dispatchStatus: state });
   }
   const live = observation?.exactWorker === true && ['live', 'running'].includes(text(observation.status).toLowerCase());
+  if (route === 'exact_terminal_worktree' && intent.startPlacement
+    && (!terminalDispatch || live || status !== 'failed')) return refusal('launch_retry_placement_unproven');
   // The supported Task/route/workspace is established. Persist the exact
   // predecessor under the store lock before any stop, abandon or cancellation.
   if (protectPredecessor) {
@@ -4882,6 +5033,8 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
       };
     },
     observeRestoreQuiescence: (path, admittedPlacement) => observeQuiescentRestoreCensus(adapter, path, undefined, undefined, admittedPlacement),
+    observeRetryPlacementUnbound: (path, terminalId, taskId) => observeLaunchWorkspaceUnowned(path,
+      (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs), { terminalId, taskId }),
     proveTerminalGone: (assignment) => readTerminalGoneDispatch(assignment,
       (args) => child(['orca', ...args], cwd, env)),
     prepareOwnedExactRetry: (assignment, intent, runId, selector, stillCurrent, protectPredecessor) => prepareOwnedExactRetryWithOrca(

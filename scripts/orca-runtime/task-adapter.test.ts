@@ -310,7 +310,8 @@ describe('Orca task terminal ownership persistence', () => {
     const stateRoot = mkdtempSync(join(tmpdir(), 'opk-2794-terminal-recovery-'));
     const env = { OPK_WAKE_SUPERVISOR_STATE_DIR: stateRoot };
     const workspace = '/tmp/opk-2794-workspace';
-    const terminals: Array<{ handle: string; incarnationId: string; title: string; worktreePath: string; status: 'running' }> = [];
+    const terminals: Array<{ handle: string; incarnationId: string; title: string; worktreePath: string;
+      worktreeId: string; command: string; status: 'running' }> = [];
     let creates = 0;
     let showFailure: string | undefined;
     const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
@@ -318,7 +319,8 @@ describe('Orca task terminal ownership persistence', () => {
       if (operation === 'terminal create') {
         creates += 1;
         const terminal = { handle: `terminal-${creates}`, incarnationId: `generation-${creates}`,
-          title: String(args[args.indexOf('--title') + 1]), worktreePath: workspace, status: 'running' as const };
+          title: String(args[args.indexOf('--title') + 1]), worktreePath: workspace, worktreeId: 'repo::fixture',
+          command: String(args[args.indexOf('--command') + 1]), status: 'running' as const };
         terminals.push(terminal);
         return { ok: true, result: { terminal } };
       }
@@ -330,8 +332,9 @@ describe('Orca task terminal ownership persistence', () => {
           : { ok: false, error: { code: 'not_found', message: 'old terminal absent' } };
       }
       if (operation === 'terminal list') {
-        const requested = args[args.indexOf('--worktree') + 1];
-        const listed = terminals.filter((terminal) => !requested || terminal.worktreePath === requested);
+        const worktreeIndex = args.indexOf('--worktree');
+        const listed = worktreeIndex === -1
+          ? terminals : terminals.filter((terminal) => terminal.worktreePath === args[worktreeIndex + 1]);
         return { ok: true, result: { terminals: listed, totalCount: listed.length, truncated: false } };
       }
       return { ok: false, error: { code: 'unexpected', message: operation } };
@@ -341,7 +344,7 @@ describe('Orca task terminal ownership persistence', () => {
     const recordPath = join(stateRoot, 'launch-task-terminals',
       `${createHash('sha256').update(title).digest('hex')}.json`);
     const dispose = () => rmSync(stateRoot, { recursive: true, force: true });
-    return { terminals, adapter, request, recordPath, runJson, dispose,
+    return { terminals, adapter, request, recordPath, stateRoot, runJson, dispose,
       creations: () => creates, failShow: (code?: string) => { showFailure = code; } };
   }
 
@@ -379,8 +382,10 @@ describe('Orca task terminal ownership persistence', () => {
       try {
         expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
         const old = world.terminals[0]!;
-        if (mismatch === 'title') old.title = 'unrelated-worker';
-        else old.worktreePath = '/tmp/foreign-worktree';
+        if (mismatch === 'title') {
+          old.title = 'unrelated-worker';
+          old.incarnationId = 'reassigned-generation';
+        } else old.worktreePath = '/tmp/foreign-worktree';
         const refreshed = world.adapter().spawnWorker(world.request);
         expect(refreshed).toMatchObject({
           status: 'ok', value: { identity: { id: 'terminal-2' }, provenance: 'internal' },
@@ -392,6 +397,61 @@ describe('Orca task terminal ownership persistence', () => {
         expect(JSON.parse(readFileSync(world.recordPath, 'utf8'))).toMatchObject({
           identity: { id: 'terminal-2' },
         });
+      } finally { world.dispose(); }
+    },
+  );
+
+  it('#2986 a title-only repaint without an admitted retry pin is not disappearance', () => {
+    const world = staleLaunchFixture('opk-t2-merge-task_2986');
+    try {
+      expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
+      const record = readFileSync(world.recordPath, 'utf8');
+      world.terminals[0]!.title = 'Cursor Agent';
+      expect(world.adapter().spawnWorker(world.request)).toMatchObject({
+        status: 'failed', reason: 'launch_task_terminal_identity_unproven',
+      });
+      expect(world.creations()).toBe(1);
+      expect(readFileSync(world.recordPath, 'utf8')).toBe(record);
+    } finally { world.dispose(); }
+  });
+
+  it.each(['stable', 'repaint', 'missing-record', 'foreign-owner', 'changed-incarnation',
+    'extra-pane', 'changed-executor', 'missing-pane', 'missing-pin'] as const)(
+    '#2986 admitted retry placement: %s', async mode => {
+      const world = staleLaunchFixture('opk-t2-task_2986');
+      try {
+        const published = await publishCurrentWorkerAssignment({ file: join(world.stateRoot, 'assignments.json'),
+          projectId: 'fixture-project', repository: 'example/fixture', issueNumber: 1,
+          taskId: 'task_2986', bindingKey: 'dispatch-old', provider: 'orca', kind: 'local', role: 'worker' });
+        if (!published.ok) throw new Error(published.reason);
+        expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
+        const record = readFileSync(world.recordPath, 'utf8');
+        const native = world.terminals[0]!;
+        const request = { ...world.request,
+          terminalGoneRecovery: { assignment: published.assignment, worktreeId: native.worktreeId },
+          retryPredecessorTerminalId: 'terminal-predecessor',
+          retryPlacement: mode === 'missing-pin' ? null : { terminalId: native.handle,
+            terminalGeneration: native.incarnationId, worktreeId: native.worktreeId },
+        };
+        if (mode === 'repaint') native.title = 'Cursor Agent';
+        if (mode === 'missing-record') rmSync(world.recordPath);
+        if (mode === 'foreign-owner') writeFileSync(join(world.stateRoot, 'launch-task-terminals', 'foreign.json'),
+          JSON.stringify({ ...JSON.parse(record), title: 'opk-t2-task_foreign' }));
+        if (mode === 'changed-incarnation') native.incarnationId = 'reassigned-generation';
+        if (mode === 'extra-pane') world.terminals.push({ ...native, handle: 'terminal-extra' });
+        if (mode === 'changed-executor') native.command = 'foreign-executor';
+        if (mode === 'missing-pane') world.terminals.splice(0);
+        const result = world.adapter().spawnWorker(request);
+        if (mode === 'stable' || mode === 'repaint') {
+          expect(result).toMatchObject({ status: 'ok', value: {
+            identity: { runtime: 'orca', id: 'terminal-1', generation: 'generation-1' },
+            title: native.title, workspacePath: world.request.workspace, provenance: 'internal',
+          } });
+        } else expect(result).toMatchObject({ status: 'failed' });
+        expect(world.creations()).toBe(1);
+        if (mode === 'missing-record') expect(() => readFileSync(world.recordPath, 'utf8')).toThrow();
+        else expect(readFileSync(world.recordPath, 'utf8')).toBe(record);
+        expect(world.runJson.mock.calls.some(([argv]) => argv.slice(0, 2).join(' ') === 'terminal send')).toBe(false);
       } finally { world.dispose(); }
     },
   );
