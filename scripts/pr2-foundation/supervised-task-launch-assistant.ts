@@ -232,6 +232,8 @@ export interface WorktreePreparationRequest {
   /** Explicit author start: the verified unique open Issue-closing PR to continue. */
   readonly authorPr?: FreshPrHead;
   readonly launchIntent?: WorkerLaunchIntent;
+  /** Only a previously setup-complete path recorded under this exact claim. */
+  readonly recoverPreparedWorktree?: boolean;
 }
 
 export type DispatchObservation = { readonly kind: 'absent' }
@@ -1768,14 +1770,16 @@ async function runLaunch(
   let reusedIdentity: RuntimeWorkerIdentity | undefined;
   let reusedCommand: string | undefined;
   let reusedOpenCodeIds: OpenCodeLaunchIds | undefined;
-  if (launchIntent && recoveredIntent && (launchIntent.pendingMutation === 'worker-start'
-    || (!input.worktreeSelector && (launchIntent.worktreePath || launchIntent.pendingMutation === 'worktree-create')))) {
+  const recoverPreparedWorktree = Boolean(launchIntent && recoveredIntent && launchIntent.worktreePath
+    && !launchIntent.pendingMutation && !launchIntent.request);
+  if (launchIntent && recoveredIntent && launchIntent.pendingMutation === 'worker-start') {
     return continued(input, 'worktree_prepare', {
       ...intentRefusal('launch_placement_unresolved'),
       evidence: { taskId, worktreePath: launchIntent.worktreePath, request: launchIntent.request },
     }, resources, startedAtMs, timings, deps.now);
   }
-  if (launchIntent && !input.worktreeSelector) {
+  if (launchIntent && !input.worktreeSelector && !recoverPreparedWorktree
+    && launchIntent.pendingMutation !== 'worktree-create') {
     const pending = await rememberIntent({ pendingMutation: 'worktree-create' });
     if (pending.status !== 'ok') return continued(input, 'worktree_prepare', pending, resources, startedAtMs, timings, deps.now);
   }
@@ -1796,6 +1800,7 @@ async function runLaunch(
     ...(authorFirstPlacement ? { authorFirstPlacement: true } : {}),
     ...(authorPr ? { authorPr } : {}),
     ...(launchIntent ? { launchIntent } : {}),
+    ...(recoverPreparedWorktree ? { recoverPreparedWorktree } : {}),
   };
   const prepareStep = async (): Promise<EdgeResult<PreparedWorktree>> => {
     if (input.existingTerminal) {
@@ -3613,16 +3618,58 @@ async function refreshManagerWorktree(
  * native terminal/gone predecessor before spawning, and never mutate the tree.
  * The supervised-start decision repeats this witness inside its assignment fence.
  */
+interface LaunchReuseWitnesses {
+  readonly observeOwners: (selected: RestoreWorktreeIdentity) => Promise<EdgeResult<true>>;
+  readonly observeQuiescence: (path: string) => Promise<EdgeResult<true>>;
+}
+
 async function reuseTerminalOwnedWorktree(
   request: WorktreePreparationRequest,
   id: string,
   path: string,
   execute: ChildExecutor,
+  witnesses?: LaunchReuseWitnesses,
 ): Promise<EdgeResult<PreparedWorktree>> {
   const expected = request.reuseAssignment;
   const refusal = (cause: string): EdgeResult<PreparedWorktree> =>
     worktreeContinue(cause, { worktreeId: id, worktreePath: path },
       'inspect the exact selected-project current Issue assignment and Dispatch read-only; preserve all local edits. Once the assignment retires, do not restore this Task from native history: the coordinator must separately authorize a new Task/brief and unique fresh worktree, at a verified unique open Issue-closing PR head when available, otherwise a clean default-branch first start; name the retained old path as a read-only porting source in the new brief');
+  if (!expected && request.launchIntent && witnesses
+    && request.launchIntent.taskId === request.taskId
+    && request.launchIntent.repository === request.repository.trim().toLowerCase()
+    && request.launchIntent.issueNumber === request.issueNumber
+    && request.launchIntent.role === (request.managerRefresh ? 'orchestrator' : 'worker')) {
+    const intent = request.launchIntent;
+    const denied = (cause: string) => worktreeContinue<PreparedWorktree>(cause, { worktreeId: id, worktreePath: path },
+      'Preserve this actual workspace. Reconcile its exact Task/Dispatch ownership; finish merge cleanup or remove the abandoned worktree through the authorized flow before retrying the same key.');
+    if (!isAbsolute(path) || (intent.worktreePath ? resolve(intent.worktreePath) !== resolve(path)
+      : basename(path) !== intent.worktreeName)) return denied('launch_worktree_identity_changed');
+    const identity = await observeManagerWorktreeIdentity(request, id, path, execute, Boolean(request.managerRefresh));
+    if (identity.status !== 'ok') return denied(identity.cause);
+    const status = await execute(['git', 'status', '--porcelain=v1', '--untracked-files=all'], undefined, undefined, path);
+    const head = await execute(['git', 'rev-parse', '--verify', 'HEAD^{commit}'], undefined, undefined, path);
+    if (!status.ok || status.stdout.trim() || !head.ok || !/^[a-f0-9]{40}$/iu.test(text(head.stdout))) {
+      return denied('launch_worktree_not_clean');
+    }
+    const owners = await witnesses.observeOwners({ id, path });
+    if (owners.status !== 'ok') return denied(owners.cause);
+    const nativeOwners = await observeLaunchWorkspaceUnowned(path, execute);
+    if (nativeOwners.status !== 'ok') return denied(nativeOwners.cause);
+    // Only the previously setup-complete, exact Task-owned path may have a
+    // retained pre-Dispatch terminal. The existing adapter spawn boundary
+    // still proves that terminal's persisted ownership or refuses.
+    if (!request.recoverPreparedWorktree) {
+      const quiescence = await witnesses.observeQuiescence(path);
+      if (quiescence.status !== 'ok') return denied(quiescence.cause);
+    }
+    const finalStatus = await execute(['git', 'status', '--porcelain=v1', '--untracked-files=all'], undefined, undefined, path);
+    const finalHead = await execute(['git', 'rev-parse', '--verify', 'HEAD^{commit}'], undefined, undefined, path);
+    const finalBranch = await execute(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], undefined, undefined, path);
+    if (!finalStatus.ok || finalStatus.stdout !== status.stdout || !finalHead.ok || text(finalHead.stdout) !== text(head.stdout)
+      || !finalBranch.ok || text(finalBranch.stdout) !== identity.value.branch) return denied('launch_worktree_local_changed');
+    return { status: 'ok', value: { id, selector: `id:${id}`, path, setupWitness: 'proven_reuse' },
+      evidence: { worktreeId: id, worktreePath: path, branch: identity.value.branch, head: text(head.stdout), reuse: 'clean_unowned' } };
+  }
   if (!expected || expected.kind !== 'local' || expected.provider !== 'orca'
     || expected.issueNumber !== request.issueNumber
     || expected.repository !== request.repository.trim().toLowerCase()
@@ -3809,6 +3856,7 @@ async function placeAuthorOnCleanWorktree(
 export async function prepareWorktreeWithOrca(
   request: WorktreePreparationRequest,
   execute: ChildExecutor,
+  witnesses?: LaunchReuseWitnesses,
 ): Promise<EdgeResult<PreparedWorktree>> {
   if (Boolean(request.worktreeSelector) === Boolean(request.worktreeName)) return {
     status: 'continue', cause: 'worktree_input_invalid', actor: 'orchestrator', evidence: {},
@@ -3836,6 +3884,20 @@ export async function prepareWorktreeWithOrca(
       value: { id, selector: `id:${id}`, path, setupWitness: 'proven_reuse' },
       evidence: { worktreeId: id, worktreePath: path },
     };
+  }
+
+  if (request.recoverPreparedWorktree && request.launchIntent?.worktreePath && !request.reuseAssignment) {
+    const observedPath = request.launchIntent.worktreePath;
+    const selector = request.worktreeSelector ?? `path:${observedPath}`;
+    const shown = resultRecord(envelope(await execute([
+      'orca', 'worktree', 'show', '--worktree', selector, '--json',
+    ])));
+    const tree = shown && record(shown.worktree) ? shown.worktree : null;
+    const id = text(tree?.id);
+    const path = text(tree?.path);
+    if (!id || !isAbsolute(path) || resolve(path) !== resolve(observedPath)) return worktreeContinue('launch_worktree_identity_changed',
+      { worktreePath: observedPath }, 'Reconcile the recorded native workspace; never allocate a replacement.');
+    return reuseTerminalOwnedWorktree({ ...request, worktreeSelector: selector }, id, path, execute, witnesses);
   }
 
   if (request.worktreeSelector) {
@@ -3923,15 +3985,43 @@ export async function prepareWorktreeWithOrca(
     return worktreeContinue('worktree_registry_root_unproven',
       { selectedRepository: repository, registeredRoot: repositoryRoot }, registryRepair);
   }
+  const replayWorktreeRequest = request.launchIntent?.request?.mutation === 'worktree-create'
+    ? request.launchIntent.request.id : undefined;
   if (request.launchIntent && request.worktreeName) {
     const derived = request.worktreeName;
     const occupied = registrations.filter((entry) => {
       const name = basename(entry.path);
       return name === derived || (name.startsWith(derived + '-') && /^\d+$/u.test(name.slice(derived.length + 1)));
     });
-    if (occupied.length) return worktreeContinue('launch_worktree_occupied',
+    const denied = () => worktreeContinue('launch_worktree_occupied',
       { worktreePaths: occupied.map((entry) => entry.path) },
       'Reconcile the exact existing worktree and native Task ownership. Finish merge cleanup or remove an abandoned workspace through the authorized flow; never allocate a suffixed replacement.');
+    if (occupied.length) {
+      if (occupied.length !== 1 || basename(occupied[0]!.path) !== derived || occupied[0]!.prunable) return denied();
+      if (request.launchIntent.worktreePath && resolve(request.launchIntent.worktreePath) !== resolve(occupied[0]!.path)) return denied();
+      if (!replayWorktreeRequest) {
+        if (!witnesses) return denied();
+        const actualPath = occupied[0]!.path;
+        const selector = `path:${actualPath}`;
+        const shown = resultRecord(envelope(await execute(['orca', 'worktree', 'show', '--worktree', selector, '--json'])));
+        const tree = shown && record(shown.worktree) ? shown.worktree : null;
+        const id = text(tree?.id);
+        const path = text(tree?.path);
+        if (!id || !isAbsolute(path) || resolve(path) !== resolve(actualPath)) return denied();
+        const selected = await reuseTerminalOwnedWorktree({ ...request, worktreeSelector: selector }, id, path, execute, witnesses);
+        if (selected.status !== 'ok') return selected;
+        // The PR-branch route still requires the exact fetched PR head.
+        if (remotePrBranch) {
+          const pr = await resolveFreshPrRemoteHead(request, remotePrBranch, repositoryRoot, execute);
+          if (pr.status !== 'ok') return pr;
+          if (selected.evidence?.branch !== pr.value.branch || selected.evidence?.head !== pr.value.head) return denied();
+        }
+        return selected;
+      }
+    } else if (!replayWorktreeRequest && request.launchIntent.worktreePath) {
+      return worktreeContinue('launch_worktree_identity_changed', { worktreePath: request.launchIntent.worktreePath },
+        'The observed worktree is missing from the registry; reconcile the same native placement before allocating.');
+    }
   }
   const stale = registrations.filter((entry) => entry.prunable);
   const selectedStale = request.worktreeName
@@ -3983,7 +4073,7 @@ export async function prepareWorktreeWithOrca(
     'orca', 'worktree', 'create', '--repo', `id:${repositoryId}`, '--name', request.worktreeName!,
     ...(request.baseBranch ? ['--base-branch', request.baseBranch] : []),
     ...(request.issueNumber ? ['--issue', String(request.issueNumber)] : ['--no-parent']),
-    '--setup', 'run', '--json',
+    '--setup', 'run', ...(replayWorktreeRequest ? ['--retry-request', replayWorktreeRequest] : []), '--json',
   ], 120_000));
   const created = resultRecord(creationEnvelope);
   const worktree = created && record(created.worktree) ? created.worktree : null;
@@ -3995,6 +4085,21 @@ export async function prepareWorktreeWithOrca(
   }
 
   const baseEvidence = { worktreeId: id, worktreePath: path };
+  if (request.launchIntent) {
+    const shown = resultRecord(envelope(await execute(['orca', 'worktree', 'show', '--worktree', `id:${id}`, '--json'])));
+    const observed = shown && record(shown.worktree) ? shown.worktree : null;
+    if (!isAbsolute(path) || text(observed?.id) !== id || text(observed?.path) !== path
+      || basename(path) !== request.launchIntent.worktreeName
+      || (request.launchIntent.worktreePath && resolve(request.launchIntent.worktreePath) !== resolve(path))) {
+      return worktreeContinue('launch_worktree_readback_unverified', baseEvidence,
+        'Reconcile the exact native worktree creation receipt and observed path; never allocate another name.');
+    }
+    if (replayWorktreeRequest) {
+      const unowned = await observeLaunchWorkspaceUnowned(path, execute);
+      if (unowned.status !== 'ok') return worktreeContinue(unowned.cause, baseEvidence,
+        'Reconcile the exact native Dispatch ownership of the replayed workspace before terminal admission.');
+    }
+  }
   const freshReady = async (
     setupEvidence: Readonly<Record<string, unknown>>,
   ): Promise<EdgeResult<PreparedWorktree>> => {
@@ -4081,6 +4186,46 @@ export async function prepareWorktreeWithOrca(
   return freshReady({ setupState: 'completed', setupTerminalHandle: terminalHandle });
 }
 
+/** Complete bounded native census; unknown is never an empty inventory. */
+async function readLaunchWorkerRows(read: (args: readonly string[]) => Promise<Record<string, unknown> | null>): Promise<readonly Record<string, unknown>[] | null> {
+  const rows: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await read(['orchestration', 'worker-list', ...(cursor ? ['--cursor', cursor] : []), '--full', '--json']);
+    if (!page || !record(page.page) || typeof page.page.hasMore !== 'boolean'
+      || !Array.isArray(page.workers) || page.workers.some((row) => !record(row)
+        || !text(row.taskId) || !text(row.dispatchId) || !text(row.dispatchStatus))) return null;
+    rows.push(...page.workers);
+    if (rows.length > 10000) return null;
+    if (!page.page.hasMore) break;
+    cursor = text(page.page.nextCursor);
+    if (!cursor || seen.has(cursor) || seen.size >= 100) return null;
+    seen.add(cursor);
+  }
+  if (new Set(rows.map((row) => text(row.dispatchId))).size !== rows.length) return null;
+  return rows;
+}
+
+async function observeLaunchWorkspaceUnowned(path: string, execute: ChildExecutor): Promise<EdgeResult<true>> {
+  const read = async (args: readonly string[]) => {
+    const result = await execute(['orca', ...args]);
+    return result.ok ? resultRecord(envelope(result)) : null;
+  };
+  const denied = (cause: string) => worktreeContinue<true>(cause, { worktreePath: path },
+    'Reconcile the complete native worker census and actual workspace; finish merge cleanup or remove the abandoned worktree before retry.');
+  const rows = await readLaunchWorkerRows(read);
+  if (!rows) return denied('launch_worker_census_unavailable');
+  for (const row of rows) {
+    if (TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase())) continue;
+    const shown = await read(['orchestration', 'worker-show', '--dispatch', text(row.dispatchId), '--full', '--json']);
+    if (!record(shown?.dispatch) || shown.dispatch.id !== row.dispatchId || shown.dispatch.taskId !== row.taskId
+      || !record(shown.terminal) || !isAbsolute(text(shown.terminal.worktreePath))) return denied('launch_worker_census_unavailable');
+    if (resolve(text(shown.terminal.worktreePath)) === resolve(path)) return denied('launch_worktree_owned');
+  }
+  return { status: 'ok', value: true };
+}
+
 /** The same paginated worker-list / exact worker-show join used by fleet
  * observation, but scoped to recovery of one owned launch (no effects). */
 export async function observeRecoveredLaunchWithOrca(
@@ -4095,22 +4240,8 @@ export async function observeRecoveredLaunchWithOrca(
     const result = await execute(['orca', ...args]);
     return result.ok ? resultRecord(envelope(result)) : null;
   };
-  const rows: Record<string, unknown>[] = [];
-  const seen = new Set<string>();
-  let cursor: string | undefined;
-  for (;;) {
-    const page = await read(['orchestration', 'worker-list', ...(cursor ? ['--cursor', cursor] : []), '--full', '--json']);
-    if (!page || !record(page.page) || typeof page.page.hasMore !== 'boolean'
-      || !Array.isArray(page.workers) || page.workers.some((row) => !record(row)
-        || !text(row.taskId) || !text(row.dispatchId) || !text(row.dispatchStatus))) return refuse('launch_worker_census_unavailable');
-    rows.push(...page.workers);
-    if (rows.length > 10000) return refuse('launch_worker_census_unavailable');
-    if (!page.page.hasMore) break;
-    cursor = text(page.page.nextCursor);
-    if (!cursor || seen.has(cursor) || seen.size >= 100) return refuse('launch_worker_census_unavailable');
-    seen.add(cursor);
-  }
-  if (new Set(rows.map((row) => text(row.dispatchId))).size !== rows.length) return refuse('launch_worker_census_unavailable');
+  const rows = await readLaunchWorkerRows(read);
+  if (!rows) return refuse('launch_worker_census_unavailable');
   const live = rows.filter((row) => !TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase()));
   const candidates = live.filter((row) => row.taskId === intent.taskId);
   if (candidates.length !== 1 || candidates[0]?.dispatchId !== dispatchId) {
@@ -4417,6 +4548,12 @@ export async function createProductionLaunchDependencies(input: LaunchInput): Pr
     prepareWorktree: async (request) => prepareWorktreeWithOrca(
       input.workClass === 'merge' ? { ...request, primaryReuseRoot: target.primaryRoot } : request,
       (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs),
+      {
+        observeOwners: (selected) => observeWorktreeOwnersWithOrca(
+          listCurrentWorkerAssignmentRecords(resolveWorkerAssignmentStorePath(target.projectId, env)),
+          selected, (args) => child(['orca', ...args], cwd, env)),
+        observeQuiescence: (path) => observeQuiescentRestoreCensus(adapter, path),
+      },
     ),
     finalizeProfile: (profile, worktreePath, resumeSession, dataRoot, launchIds) => finalizeOpenCodeExecutorProfile(profile, worktreePath,
       (args, timeoutMs, envOverride, childCwd) => child(args, childCwd ?? cwd, envOverride ?? env, timeoutMs),
