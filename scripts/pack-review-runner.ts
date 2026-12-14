@@ -99,7 +99,7 @@ import {
   testReviewStartClaimOwnership,
   type ClaimResult,
 } from './lib/review-start-claim-store.ts';
-import { releaseForTerminalizedRun, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
+import { releaseForTerminalizedRun, releaseAfterRunFailure as releaseVerifiedPostExitClaim, type ExplicitDeadReviewerTakeover } from './lib/review-start-claim-cli.ts';
 import {
   PACK_REVIEW_ARBITER_TIMEOUT_MS,
   formatArbiterNotFixingSection,
@@ -532,6 +532,7 @@ interface ClaimLease {
   deadForeignRunClaimReclaimed?: boolean;
   owns: () => boolean;
   bindRunId: (runId: string) => void;
+  postExitClaim?: () => ClaimResult;
   release: (action: 'run_started' | 'failure', reviewRuns: PackReviewRunRecord[], detail?: string,
     currentTerminalRunId?: string) => Promise<{ ok: true; outcome: string } | undefined>;
 }
@@ -551,6 +552,7 @@ export interface ClaimReleaseObservation {
   outcome: string | null;
   reason?: string;
   nextAction?: string;
+  settledRun?: PackReviewRunRecord;
 }
 
 // Early-return claim terminals keyed by the invocation input; attached to the
@@ -2652,6 +2654,7 @@ async function acquireClaimLease(options: {
     deadForeignRunClaimReclaimed: Boolean(
       options.takeover && claim.reason === 'dead_foreign_reviewer_reclaimed'),
     owns: () => testReviewStartClaimOwnership(claim),
+    postExitClaim: () => claim as ClaimResult,
     bindRunId: (runId) => {
       const bound = bindReviewStartClaimToInitiatingRun(claim as ClaimResult, runId, {
         projectId: options.projectId, storeRoot: options.storeRoot,
@@ -5195,6 +5198,7 @@ async function resumeRecoveredGptDelivery(options: {
   storeRoot: string;
   repoSlug: string;
   writeRequiredStatus: PackReviewRequiredStatusWriter;
+  postExitClaim?: ClaimResult;
 }): Promise<Awaited<ReturnType<typeof resumePackReviewVerdictDelivery>>> {
   const payload = packReviewJournaledPayload(options.run);
   if (!payload) throw new Error(`recovered pack review run ${options.run.id} has no journaled payload`);
@@ -5304,13 +5308,32 @@ async function resumeRecoveredGptDelivery(options: {
         options.input.fixtureIssueBody,
       ),
     ),
-    notifyWorker: options.input.fixtureWorkerNotifier ?? ((request) => sendPackReviewWorkerNotification({
-      trustedPackRoot: options.run.trustedPackRoot,
-      sessionId: options.run.linkedSessionId,
-      projectId: options.projectId,
-      storeRoot: options.storeRoot,
-      request,
-    })),
+    notifyWorker: async (request) => {
+      if (options.postExitClaim) {
+        const fresh = getPackReviewRun(options.run.id, { projectId: options.projectId, storeRoot: options.storeRoot });
+        if (!fresh || !parsePersistedWorkerNotificationBinding(fresh)
+            || !testReviewStartClaimOwnership(options.postExitClaim)
+            || !await verifyOriginalGithubSourcesAndReview(fresh, options.input, options.repoSlug, options.input.sourceRepoRoot)) {
+          return { state: 'ambiguous', reason: 'post_exit_owner_or_census_unverified' };
+        }
+        const confirmed = await observePackReviewVerdictDelivery({
+          input: options.input, projectId: options.projectId, storeRoot: options.storeRoot,
+          runId: fresh.id, prNumber: fresh.prNumber, headSha: fresh.targetSha,
+          repoSlug: options.repoSlug, sourceRepoRoot: options.input.sourceRepoRoot,
+          readHead: () => readCheckedReviewPrHead(options.input, options.repoSlug, fresh.prNumber, fresh.targetSha),
+          writeRequiredStatus: options.writeRequiredStatus, readOnlyStatusConfirmation: true,
+        });
+        if (!confirmed.verified) return { state: 'ambiguous', reason: confirmed.reason };
+      }
+      const notify = options.input.fixtureWorkerNotifier ?? ((value) => sendPackReviewWorkerNotification({
+        trustedPackRoot: options.run.trustedPackRoot,
+        sessionId: options.run.linkedSessionId,
+        projectId: options.projectId,
+        storeRoot: options.storeRoot,
+        request: value,
+      }));
+      return notify(request);
+    },
   });
 }
 
@@ -5437,6 +5460,7 @@ async function settleRecoveredGptDelivery(options: {
   storeRoot: string;
   repoSlug: string;
   writeRequiredStatus: PackReviewRequiredStatusWriter;
+  postExitClaim?: ClaimResult;
 }): Promise<Awaited<ReturnType<typeof resumePackReviewVerdictDelivery>>> {
   if (options.run.automaticBudgetDisposition !== 'non_consuming_explicit') {
     await commitRecoveredGptAuthority(options);
@@ -5473,7 +5497,7 @@ async function settleRecoveredGptDelivery(options: {
     });
     if (publication.verified) resumed = { ...resumed, reason: 'completed' };
   }
-  if (resumed.reason === 'completed') {
+  if (resumed.reason === 'completed' && !options.postExitClaim) {
     releaseForTerminalizedRun({ projectId: options.projectId, runId: latestRun.id,
       prNumber: latestRun.prNumber, headSha: latestRun.targetSha });
   }
@@ -5515,6 +5539,65 @@ async function settleRecoveredGptDelivery(options: {
     });
   }
   return resumed;
+}
+
+/** Recover only the initiating ordinary GPT run; never elect a new source or
+ * use the process holder as notification authority. The exact active claim
+ * remains owned until status read-back and the durable notification outcome. */
+async function recoverPostExitGptClaim(options: {
+  run: PackReviewRunRecord; claim: ClaimResult; input: ReconcileStalePackReviewRunsInput;
+  projectId: string; storeRoot: string; repoSlug: string;
+  writeRequiredStatus: PackReviewRequiredStatusWriter;
+}): Promise<{ settledRun?: PackReviewRunRecord; outcome: string }> {
+  const { claim, projectId, storeRoot, repoSlug, input } = options;
+  const fail = () => {
+    const result = releaseAfterRunFailure(claim, [options.run], 'post_exit_state_ambiguous');
+    return { outcome: trim(result.outcome) || 'escalated_ambiguous' };
+  };
+  try {
+    let run = getPackReviewRun(options.run.id, { projectId, storeRoot });
+    const held = claim.claim;
+    if (!run || !held || !testReviewStartClaimOwnership(claim)
+        || held.boundRunId !== run.id || held.projectNamespace !== projectId
+        || run.prNumber !== held.prNumber || run.projectId !== projectId
+        || run.targetSha !== held.headSha || run.headSha !== held.headSha
+        || run.canonicalRepository?.toLowerCase() !== repoSlug.toLowerCase()
+        || run.reviewRound?.reviewer !== 'gpt' || run.automaticBudgetDisposition === 'non_consuming_explicit'
+        || !parsePersistedWorkerNotificationBinding(run)
+        || await readCheckedReviewPrHead(input, repoSlug, run.prNumber, run.targetSha) !== run.targetSha) return fail();
+    const authority = readPackReviewAuthority(run.prNumber, { storeRoot });
+    if (!authority || authority.currentHeadSha !== run.targetSha
+        || authority.cycle?.cycleId !== run.reviewCycleId
+        || completedFinalCapStagePublicationSupersedesRunStatus(run, authority)) return fail();
+    if (!hasPersistedPackReviewVerdict(run)) {
+      const recovery = await recoverStaleGptSourceComments({
+        run, input: { ...input, settlePartialAfterGrace: false }, projectId, storeRoot, repoSlug,
+      });
+      if (!recovery.recovered) return fail();
+      run = getPackReviewRun(run.id, { projectId, storeRoot });
+    }
+    if (!run || !run.reviewRound || run.reviewRound.settledSourceCount !== run.reviewRound.cardinality
+        || !hasPersistedPackReviewVerdict(run)
+        || !await verifyOriginalGithubSourceCensus(run, input, repoSlug, input.sourceRepoRoot)
+        || !testReviewStartClaimOwnership(claim)) return fail();
+    const resumed = await settleRecoveredGptDelivery({ ...options, run, postExitClaim: claim });
+    if (resumed.reason !== 'completed') return fail();
+    const confirmed = await observePackReviewVerdictDelivery({
+      input, projectId, storeRoot, runId: run.id, prNumber: run.prNumber, headSha: run.targetSha,
+      repoSlug, sourceRepoRoot: input.sourceRepoRoot,
+      readHead: () => readCheckedReviewPrHead(input, repoSlug, run!.prNumber, run!.targetSha),
+      writeRequiredStatus: options.writeRequiredStatus, readOnlyStatusConfirmation: true,
+    });
+    const fresh = getPackReviewRun(run.id, { projectId, storeRoot });
+    if (!fresh || !confirmed.verified || !confirmed.requiredStatusState
+        || !await verifyOriginalGithubSourcesAndReview(fresh, input, repoSlug, input.sourceRepoRoot)) return fail();
+    const released = releaseVerifiedPostExitClaim(claim, [fresh], 'post_exit_state_ambiguous', {
+      runId: fresh.id, projectId, storeRoot, requiredStatusState: confirmed.requiredStatusState,
+    });
+    return released.ok === true && released.outcome === 'released_after_run_terminalized'
+      ? { settledRun: fresh, outcome: released.outcome }
+      : { outcome: trim(released.outcome) || 'escalated_ambiguous' };
+  } catch { return fail(); }
 }
 
 function githubEvidenceObject(value: unknown): Record<string, unknown> {
@@ -9560,6 +9643,37 @@ export async function reconcileStalePackReviewRuns(
       // restored over it before the stage-complete Issue binding is rechecked.
       continue;
     }
+    // A scoped dead-run recovery may also finish an interrupted claim after
+    // all delivery channels were persisted. Keep fleet and live-owner paths unchanged.
+    if (!input.staleOnly && input.prNumber === candidate.prNumber
+        && (input.immediate || input.recoverActiveGptSources)
+        && candidate.reviewRound?.reviewer === 'gpt'
+        && candidate.automaticBudgetDisposition === 'consume'
+        && candidate.canonicalRepository?.toLowerCase() === repoSlug.toLowerCase()
+        && packReviewRunnerPidDead(candidate.runnerPid)) {
+      const namespace = resolveReviewStartClaimNamespace({ projectId });
+      const path = claimPath(namespace, candidate.prNumber, candidate.targetSha);
+      const held = readClaimRecord(path);
+      if (held.ok && held.record?.state === 'active' && held.record.boundRunId === candidate.id) {
+        const recovered = await recoverPostExitGptClaim({
+          run: candidate, claim: { acquired: true, claim: held.record, path, namespace },
+          input, projectId, storeRoot, repoSlug,
+          writeRequiredStatus: input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+            repoRoot: input.sourceRepoRoot, repoSlug, headSha: candidate.targetSha, request,
+          })),
+        });
+        results.push({
+          runId: candidate.id, recovered: Boolean(recovered.settledRun),
+          statusReconciled: Boolean(recovered.settledRun),
+          claimRelease: { ok: Boolean(recovered.settledRun), outcome: recovered.outcome },
+          ...(recovered.settledRun
+            ? { reason: 'gpt_source_comments_recovered_and_delivered', status: recovered.settledRun.status,
+                ownerNotification: recovered.settledRun.deliveryOutcomes.workerNotification }
+            : { reason: 'post_exit_state_ambiguous', nextAction: scopedReconcileAction(candidate.prNumber) }),
+        });
+        continue;
+      }
+    }
     // The original delivered findings COMMENT is not a same-head disposition.
     // Leave the explicit scoped final-cap decision to its substantive owner.
     if (input.immediate && input.prNumber === candidate.prNumber
@@ -11080,6 +11194,15 @@ async function startPackReviewImpl(input: StartInput): Promise<Record<string, un
     const result = await startPackReviewBody(input);
     const claimRelease = earlyClaimReleases.get(input);
     if (!claimRelease) return result;
+    if (claimRelease.settledRun) {
+      const { settledRun: run, ...observedRelease } = claimRelease;
+      return { ok: true, created: false, reused: true, recovered: true,
+        reason: 'resumed_journaled_delivery', ...reviewerProvenanceReceipt(run),
+        publicationVerified: true, publicationHeadSha: run.targetSha,
+        prNumber: run.prNumber, headSha: run.targetSha, runId: run.id, status: run.status,
+        githubReviewId: run.githubReviewId, githubReviewUrl: run.githubReviewUrl,
+        claimRelease: observedRelease, ownerNotification: run.deliveryOutcomes.workerNotification, httpStatus: 200 };
+    }
     // The runless claim terminal and an H2 settlement have no production
     // Task/Dispatch owner binding (the claim holder is process identity and an
     // H1 run binding cannot prove the H2 owner), so no wake is claimed.
@@ -11724,6 +11847,25 @@ async function startPackReviewBody(input: StartInput): Promise<Record<string, un
     try {
       const eligibleRuns = listPackReviewRuns({ projectId, storeRoot })
         .filter((run) => !completedBeforeClaim.has(run.id));
+      const exactClaim = claimLease.postExitClaim?.();
+      const bound = exactClaim?.claim?.boundRunId;
+      const exactRun = typeof bound === 'string' ? getPackReviewRun(bound, { projectId, storeRoot }) : null;
+      if (exactClaim && exactRun?.reviewRound?.reviewer === 'gpt'
+          && exactRun.automaticBudgetDisposition === 'consume' && claimLease.owns()) {
+        const recovered = await recoverPostExitGptClaim({
+          run: exactRun, claim: exactClaim, projectId, storeRoot, repoSlug: target.repoSlug,
+          input: { ...input, repoSlug: target.repoSlug, prNumber: target.prNumber, sourceRepoRoot: target.sourceRepoRoot },
+          writeRequiredStatus: input.fixtureRequiredStatusWriter ?? ((request) => publishPackReviewRequiredStatus({
+            repoRoot: target.sourceRepoRoot, repoSlug: target.repoSlug, headSha: target.headSha, request,
+          })),
+        });
+        observation = { ok: Boolean(recovered.settledRun), outcome: recovered.outcome,
+          ...(recovered.settledRun ? { settledRun: recovered.settledRun } : {
+            reason: 'post_exit_state_ambiguous', nextAction: readOnlyClaimObservationAction(),
+          }) };
+        earlyClaimReleases.set(input, observation);
+        return;
+      }
       const completed = await claimLease.release('failure', eligibleRuns, reason);
       observation = completed?.outcome === 'released_for_retry'
         ? { ok: true, outcome: completed.outcome }
