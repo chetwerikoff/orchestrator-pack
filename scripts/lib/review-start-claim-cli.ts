@@ -963,7 +963,7 @@ function requireClaim(input: ClaimResult): { ok: true; claim: ReviewStartClaimRe
   return { ok: true, claim: input.claim, path: input.path, namespace: input.namespace };
 }
 
-const POST_EXIT_RECOVERY_SURFACE = 'pack-review-post-exit-recovery';
+export const POST_EXIT_RECOVERY_SURFACE = 'pack-review-post-exit-recovery';
 
 /**
  * Transfer only the exact dead holder's bound claim, under the same mutex
@@ -1575,6 +1575,12 @@ export function releaseForTerminalizedRun(payload: UnknownRecord): UnknownRecord
     // the initiating run's explicit binding authorizes terminal recovery release.
     if (!bound) return { ok: false, reason: 'superseded_claim', boundRunId: '', holder: read.record.holder };
     if (payload.expectedClaim && !sameGeneration(read.record, payload.expectedClaim as ReviewStartClaimRecord)) {
+      return { ok: false, reason: 'lost_ownership' };
+    }
+    if (read.record.holder.surface === POST_EXIT_RECOVERY_SURFACE
+        && (!payload.expectedClaim || payload.requiredStatusState === undefined)) {
+      // A legacy visibility-only terminal release is not completion authority
+      // for a recovery owner awaiting exact status and notification proof.
       return { ok: false, reason: 'lost_ownership' };
     }
     if (payload.requiredStatusState !== undefined) {
