@@ -5311,8 +5311,7 @@ async function resumeRecoveredGptDelivery(options: {
     notifyWorker: async (request) => {
       if (options.postExitClaim) {
         const fresh = getPackReviewRun(options.run.id, { projectId: options.projectId, storeRoot: options.storeRoot });
-        if (!fresh || !parsePersistedWorkerNotificationBinding(fresh)
-            || !testReviewStartClaimOwnership(options.postExitClaim)
+        if (!fresh || !testReviewStartClaimOwnership(options.postExitClaim)
             || !await verifyOriginalGithubSourcesAndReview(fresh, options.input, options.repoSlug, options.input.sourceRepoRoot)) {
           return { state: 'ambiguous', reason: 'post_exit_owner_or_census_unverified' };
         }
@@ -5324,6 +5323,11 @@ async function resumeRecoveredGptDelivery(options: {
           writeRequiredStatus: options.writeRequiredStatus, readOnlyStatusConfirmation: true,
         });
         if (!confirmed.verified) return { state: 'ambiguous', reason: confirmed.reason };
+        if (!parsePersistedWorkerNotificationBinding(fresh)) {
+          // The unbound intermediate round has no supervised notification
+          // recipient. Its confirmed pending status is not final success.
+          return { state: 'pre_dispatch_failure', reason: 'notification_unbound' };
+        }
       }
       const notify = options.input.fixtureWorkerNotifier ?? ((value) => sendPackReviewWorkerNotification({
         trustedPackRoot: options.run.trustedPackRoot,
@@ -5563,12 +5567,17 @@ async function recoverPostExitGptClaim(options: {
         || run.targetSha !== held.headSha || run.headSha !== held.headSha
         || run.canonicalRepository?.toLowerCase() !== repoSlug.toLowerCase()
         || run.reviewRound?.reviewer !== 'gpt' || run.automaticBudgetDisposition === 'non_consuming_explicit'
-        || !parsePersistedWorkerNotificationBinding(run)
         || await readCheckedReviewPrHead(input, repoSlug, run.prNumber, run.targetSha) !== run.targetSha) return fail();
     const authority = readPackReviewAuthority(run.prNumber, { storeRoot });
     if (!authority || authority.currentHeadSha !== run.targetSha
         || authority.cycle?.cycleId !== run.reviewCycleId
         || completedFinalCapStagePublicationSupersedesRunStatus(run, authority)) return fail();
+    const unboundIntermediate = !trim(run.linkedSessionId)
+      && (!('workerNotificationBinding' in run) || run.workerNotificationBinding === undefined)
+      && run.logicalRoundOrdinal === 1 && run.logicalRoundCap === 2
+      && authority.cycle?.frozenTier === 'T3' && authority.cycle.frozenCap === 2
+      && authority.cycle.state === 'open' && authority.cycle.reviewStageComplete !== true;
+    if (!parsePersistedWorkerNotificationBinding(run) && !unboundIntermediate) return fail();
     if (!hasPersistedPackReviewVerdict(run)) {
       const recovery = await recoverStaleGptSourceComments({
         run, input: { ...input, settlePartialAfterGrace: false }, projectId, storeRoot, repoSlug,
@@ -5577,6 +5586,7 @@ async function recoverPostExitGptClaim(options: {
       run = getPackReviewRun(run.id, { projectId, storeRoot });
     }
     if (!run || !run.reviewRound || run.reviewRound.settledSourceCount !== run.reviewRound.cardinality
+        || (unboundIntermediate && run.reviewVerdict !== 'clean')
         || !hasPersistedPackReviewVerdict(run)
         || !await verifyOriginalGithubSourceCensus(run, input, repoSlug, input.sourceRepoRoot)
         || !testReviewStartClaimOwnership(claim)) return fail();
