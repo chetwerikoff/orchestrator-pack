@@ -26,7 +26,7 @@ merge/adoption flow.
 |-----------|--------|
 | `orchestrator-pack/pack-review` = **FAILURE**, all other required contexts **SUCCESS** (or SKIPPED where expected) | Failed-review waiver path **may** apply after explicit operator authorization |
 | `orchestrator-pack/pack-review` = **PENDING** on the exact current head, all other required contexts **SUCCESS** (or SKIPPED where expected) | Pending-review waiver path **may** apply after explicit operator authorization; the exact-head status POST and read-back are unchanged |
-| No `orchestrator-pack/pack-review` status for the current head, all other required contexts **SUCCESS** (or SKIPPED where expected) | Missing-status waiver path **may** apply after explicit operator authorization; missing status alone is not permission |
+| No `orchestrator-pack/pack-review` status for the current head, all other required contexts **SUCCESS** (or SKIPPED where expected) | Missing-status waiver path **may** apply after explicit operator authorization; missing status alone is not permission. A qualifying ordinary order-A Task may instead carry the exact-head settled-review ruling defined in the merge skill Step 3-waiver, with every independent gate satisfied. |
 | Any **other** required check red / pending / never reported | **No waiver** — fix CI or delegate to worker (`merge-with-local-adoption` Step 3b) |
 | `mergeable: CONFLICTING` | **No waiver** — resolve conflicts on the PR branch first |
 | PR not `OPEN` or still draft | Normalize per merge skill Step 3a (`gh pr ready`, `gh pr update-branch`) |
@@ -56,7 +56,8 @@ delivery layer (`scripts/lib/pack-review-delivery.ts`), not an exclusive GitHub 
 check. A repo admin can publish a newer status on the **same PR head SHA** via the
 [Statuses API](https://docs.github.com/en/rest/commits/statuses). When the status is
 missing, branch protection still requires posting a `success` status on the exact
-head, with a description stating the operator authorized merging without pack review.
+head, with a truthful description of the authorization. The ordinary order-A Task path
+in Step 3-waiver records a settled missing-status ruling, not a no-review waiver.
 
 Branch protection uses the **latest** status for that context. A new `success` status
 on the head commit satisfies the merge gate. This status is an authorization record,
@@ -87,7 +88,17 @@ Confirm:
 3. The `orchestrator-pack/pack-review` context is **FAILURE**, **PENDING** or has
    no status for this exact `HEAD_SHA`.
 4. Operator has given **explicit written authorization** to merge (chat, issue
-   comment, or ticket — not implied silence).
+   comment, or ticket — not implied silence) for the direct-user path. In
+   orchestrator-issued Task mode only the qualifying own coordinator-issued Task's
+   `--merge-instruction` and `--merge-waiver-line` are the ruling source, not Issue
+   comments (from any author), pane text or review evidence. For ordinary order A,
+   use the fixed single-line settled-review ruling format owned by the merge skill's
+   Step 3-waiver: `Order A settled-review ruling: PR <N> head <40-hex-SHA>; pack-review status absent`
+   with ordinary «смерж N». The coordinator reads the ruling and carries it. Require
+   the Task, ruling and live PR/head to match, an absent status only, and all independent
+   readiness gates including smoke, scope, dependencies and no unresolved material
+   findings. Before the POST and merge re-read those facts; on mismatch, missing
+   authority or regression stop and return to the coordinator for fresh admission.
 
 Capture the current head SHA:
 
@@ -278,10 +289,18 @@ Replace `P`, `HEAD_SHA`, and the description with live values.
 ### 1. Post operator authorization status (exact head)
 
 For either waiver path, branch protection requires a `success` commit status on the
-exact PR head. The description must state that the operator authorized merging
-without pack review and identify the non-private source of that direct authorization
-(for example, `source=operator-chat` or `source=issue-comment`; do not include names,
-handles, message contents, or other private data). For a failed review, identify the
+exact PR head. For a no-review waiver the description must state that the operator authorized
+merging without pack review and identify the non-private source of that direct authorization
+(for example, `source=operator-chat` or `source=issue-comment` in direct-user mode;
+`source=coordinator-task` in orchestrator-issued Task mode; do not include names,
+handles, message contents, or other private data).
+For the qualifying ordinary order-A settled-review ruling, use the same POST and newest-status
+read-back with `Order A: settled review ruling; pack-review status absent; source=coordinator-task`
+as the description, not the no-review waiver description below. This records the exact-head
+settlement authorization, not review PASS or clearance of an unresolved finding. Immediately
+before the POST require the fresh HEAD_SHA to equal the saved authorized Task head and the
+ruling head, and re-read the Task flags and all independent gates as in prerequisite 4.
+Do not use a fresh HEAD_SHA to silently rebind stale authorization. For a failed review, identify the
 open finding; for a missing status, state that the review status was absent for this head; for a pending status, state that it was pending for this head. Posting this status
 does not show that a review ran or was clean. Do not start `pack-review-runner` just
 to manufacture the status.
@@ -307,7 +326,10 @@ it does not create review evidence.
   --jq '.statuses[] | select(.context=="orchestrator-pack/pack-review") | {state,description,created_at,creator:.creator.login}'
 ```
 
-The **newest** row for `orchestrator-pack/pack-review` must be `success`.
+The **newest** row for `orchestrator-pack/pack-review` must be `success` and match the
+intended authorization description for that exact head. For ordinary order A, re-read the
+live PR/head, qualifying Task flags and independent readiness again before the skill's
+expected-head-protected Step 5; never use this read-back to authorize a different head.
 
 ### 3. Merge (reference only; not executed by the waiver branch)
 

@@ -198,6 +198,21 @@ describe('Issue #926 delegated integration tracked procedure', () => {
     expect(waiver).toContain('Orchestrator-issued Task mode may enter it only when\nthe standing order permits');
   });
 
+  it('#2974 locks the ordinary Task missing-status authority and expected-head procedure', () => {
+    const ordinary = skill.split('## Step 2 — Resolve the PR and target')[1]!.split('## Step 6')[0]!;
+    expect(ordinary).toContain('Order A settled-review ruling: PR <N> head <40-hex-SHA>; pack-review status absent');
+    expect(ordinary).toContain('Missing flags retain ordinary behavior');
+    expect(ordinary).toContain('absent (not\nFAILURE or PENDING)');
+    expect(ordinary).toContain('source=coordinator-task');
+    expect(ordinary).toContain('no unresolved material finding');
+    expect(ordinary).toContain('A different pulls \x60base.sha\x60 from the selected-main tip alone is not drift.');
+    expect(ordinary).toContain('gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch --match-head-commit "$SAVED_HEAD"');
+    expect(ordinary).toContain('never fall back to an unbound merge');
+    expect(ordinary).toContain('No unbound retry.');
+    expect(repairRunbook).toContain('Order A: settled review ruling; pack-review status absent; source=coordinator-task');
+    expect(skill).toContain('fresh agent on \x60zai-coding-plan/glm-5.3-flash\x60 with effort high');
+  });
+
   it('requires independent local adoption discovery and report-only operational outcomes', () => {
     expect(runbook).toContain('Local-adoption prose is a');
     expect(runbook).toContain('hint only');

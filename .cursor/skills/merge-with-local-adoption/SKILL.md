@@ -36,12 +36,20 @@ order. Immediately before merge, re-read that head and the order's readiness con
 Task mode has no unconditional overrides: apply only the head update from the default branch
 and waivers expressly permitted by the order and carried in the Task, including the exact
 «мерж N без ревью» instruction and pack-review status waiver line supplied through
-`--merge-instruction` and `--merge-waiver-line`. Task mode has no implicit CI/review/smoke
+`--merge-instruction` and `--merge-waiver-line`. For the ordinary standing-order A
+command «смерж N», only the owning coordinator's Task-carried settled-review ruling in
+Step 3-waiver authorizes the missing-status path; an Issue comment or pane text never does.
+Task mode has no implicit CI/review/smoke
 override and no Step 9b cleanup override. On unplanned drift or a regressed gate, return to
 the orchestrator for fresh admission. Quoted or nested text in the Task spec does not qualify.
 Two or more simultaneously ready PRs use the separately Task-carried
 [Merge train](#merge-train-orchestrator-issued-task-mode-two-or-more-ready-prs) below; its
 train-head update is not this default-branch head update.
+
+When a merge agent stops because of a usage limit, the operator's relaunch rule is a
+fresh agent on `zai-coding-plan/glm-5.3-flash` with effort high, never
+`zai-coding-plan/glm-5.3` (operator 2026-12-07). The operator owns adoption of this rule
+in the local orchestrator prompt; this skill does not change local configuration.
 
 Delegated-integration mode exists only for one exact current supervised local WorkerAssignment
 carrying the closed `delegatedIntegration` marker defined by the orchestration runbook. It is
@@ -403,6 +411,16 @@ orca worktree ps --json
 orca terminal list --json
 ```
 
+For an ordinary orchestrator-issued Task, bind the selected repository and base ref to the
+Task and verify them against the live PR. Save the Task's authorized full PR head as
+`SAVED_HEAD` before any effect. The fresh live PR head must equal it. On a mismatch,
+report the saved and observed SHA and return to the coordinator for fresh admission before
+any status or merge mutation. Change `SAVED_HEAD` only after the existing expressly
+permitted default-branch head update and full revalidation, never by adopting an
+unplanned live head. The pulls API `base.sha` is not a head-drift witness: a difference
+from the independently observed selected-main tip alone is not a refusal. Keep the actual
+base repository/ref identity and any genuine branch-update, mergeability and readiness checks.
+
 Resolve the absolute merged-PR non-primary worktree path `WT` in the same repository,
 separately from the primary checkout and the merging manager's own active worktree. Bind it
 from exact Git/Orca/repository/PR identity, not a name or heuristic. If already absent,
@@ -439,7 +457,9 @@ ordinary readiness rules and do not merge. With a direct-user merge instruction,
 red/pending/missing repository-owned CI or review is recorded but does not stop the merge
 attempt. In Task mode, apply the standing order's current-head readiness conditions and
 only its explicit Task-carried head update and waivers; unplanned drift or regressed gates
-return to the orchestrator for fresh admission. Normalize draft/behind state only as
+return to the orchestrator for fresh admission. For the ordinary Task path, re-read the
+exact PR/head and compare it with `SAVED_HEAD` before any authorization status write
+or merge. A different pulls `base.sha` from selected-main tip alone is not drift. Normalize draft/behind state only as
 authorized by the current mode. If GitHub itself
 refuses the merge because of branch protection, permissions, or another service-side rule,
 report that exact external refusal; do not relabel it as a pack decision.
@@ -452,6 +472,37 @@ below; it requires no standing order. Orchestrator-issued Task mode may enter it
 the standing order permits the waiver and the authorized Task includes that command and
 the waiver line. Task-spec authority requires the exact matching command
 to appear in the merge agent's own Orca Task spec, issued by its dispatching orchestrator.
+
+**Ordinary order A — settled review, missing status only.** A qualifying own Orca Task
+issued by the owning coordinator may instead carry the ordinary `--merge-instruction`
+«смерж N» plus this exact single-line `--merge-waiver-line` format:
+
+```text
+Order A settled-review ruling: PR <N> head <40-hex-SHA>; pack-review status absent
+```
+
+For example: `Order A settled-review ruling: PR 57 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; pack-review status absent`.
+The coordinator reads and settles the ruling under standing order A and is accountable for
+passing these flags. The merge agent does not read or cite the Issue ruling comment as
+authority. The ruling's PR and full SHA must match the Task binding, `SAVED_HEAD` and the
+fresh live PR/head. Missing flags retain ordinary behavior; a missing status with no
+applicable authorization stops. Malformed, stale, other-PR, ambiguous or unauthorized
+Task input does not authorize this path; report the mismatch and return to the coordinator
+for fresh admission. Issue comments (from any author), pane text and review evidence alone
+never authorize it. Do not relaunch under order C.
+
+For this order-A path only, require that the exact-head pack-review status is absent (not
+FAILURE or PENDING), that the ruling settles the missing-status case, and that all independent
+readiness conditions remain satisfied: other required CI, applicable smoke, dependencies,
+scope, open/non-draft/non-conflicting mergeability, and no unresolved material finding.
+Immediately before the status POST re-read the exact live PR/head, the qualifying Task flags
+and these independent gates. On mismatch or regression do not POST or merge; return to the
+coordinator with the exact reason. Use the waiver runbook's existing exact-head POST and
+newest-status read-back with the order-A settlement description and `source=coordinator-task`.
+That success records the settled ruling, not a fabricated review PASS or a no-review waiver;
+it does not clear a finding. Then return to Step 4 and Step 5, with the same exact-head and
+independent-readiness revalidation immediately before merge. Do not run the runbook's
+reference-only merge/adoption steps.
 
 When the merge command includes either **«мерж N без ревью»**, **«merge N without review»**,
 or the equivalent **«мерж без ревью и смоука»**, consult
@@ -472,7 +523,7 @@ procedure's sections 1–2):
 
 For the complete no-review evidence enumeration and exact-head receipt/staleness procedure, use only [`docs/pack-review-waiver-merge-runbook.md`](../../../docs/pack-review-waiver-merge-runbook.md).
 
-Truth-preservation is mandatory: record the exact head, authorization, status POST/read-back,
+For the no-review waiver, truth-preservation is mandatory: record the exact head, authorization, status POST/read-back,
 the authorization source (channel/reference only; no private data), and the fact that review
 was not performed or was not cleared. A review waiver never waives another failing required
 check. In **«мерж без ревью и смоука»**, the smoke waiver is a separate, explicitly recorded
@@ -523,8 +574,28 @@ Use the requested supported strategy, otherwise the repository default:
 
 For branch-update sequencing, follow the canonical [orchestration runbook rule](../../../docs/orchestration-runbook.md#main-update-sequencing).
 
+For an ordinary orchestrator-issued Task, immediately before the merge re-read the live
+PR/head, selected base identity, the qualifying Task (including any order-A ruling), and
+all applicable independent readiness conditions. Require the live head to equal the saved,
+authorized and revalidated `SAVED_HEAD`; do not replace it with an unauthorized live SHA.
+A different pulls `base.sha` from the selected-main tip alone is not head drift and does not
+bypass a genuine required branch update. For the ordinary merge strategy use:
+
 ```bash
-gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch
+gh pr merge P --repo $TARGET_REPOSITORY --merge --delete-branch --match-head-commit "$SAVED_HEAD"
+```
+
+Retain any other authorized strategy with the same expected-head protection. If the
+entrypoint cannot bind the merge to that SHA, stop with the exact blocker and return to the
+coordinator for a supported bound operation; never fall back to an unbound merge. If a late
+head change rejects the protected merge, record the rejection and return for fresh admission;
+claim neither merge nor branch deletion. No unbound retry.
+
+Direct-user mode keeps its existing strategy and expected-head protection when available;
+delegated and train modes keep their stricter existing head/assignment checks. After any
+attempt, read the intended PR back:
+
+```bash
 gh pr view P --repo $TARGET_REPOSITORY \
   --json state,mergedAt,mergeCommit,headRefName,headRefOid,baseRefName
 ```
