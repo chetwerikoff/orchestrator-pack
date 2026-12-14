@@ -1055,49 +1055,80 @@ function admittedRetryPlacement(
   return { terminalId: placement.terminalId, terminalGeneration: placement.terminalGeneration };
 }
 
-/** Prove a selected PID's pane ownership from its environment or kernel parent chain. */
-function admittedPaneOwnsProcess(row: unknown, terminalId: string, procRoot: string): boolean {
+/** Prove a selected PID's pane ownership from its exact environment or a stable foreground-parent witness. */
+function admittedPaneOwnsProcess(
+  row: unknown,
+  terminalId: string,
+  procRoot: string,
+  readProcFile: (path: string, encoding: 'utf8') => string,
+): boolean {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
-  const { pid, starttime } = row as { pid?: unknown; starttime?: unknown };
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+  const { pid, ppid, starttime } = row as { pid?: unknown; ppid?: unknown; starttime?: unknown };
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 1
+    || typeof ppid !== 'number' || !Number.isSafeInteger(ppid) || ppid < 0
+    || typeof starttime !== 'string' || !/^\d+$/u.test(starttime)) return false;
 
-  const handle = 'ORCA_TERMINAL_HANDLE=' + terminalId;
-  const seen = new Set<number>();
   const readIdentity = (current: number) => {
-    const stat = readFileSync(join(procRoot, String(current), 'stat'), 'utf8');
+    const stat = readProcFile(join(procRoot, String(current), 'stat'), 'utf8');
     const end = stat.lastIndexOf(')');
-    if (!stat.startsWith(current + ' (') || end < 0) throw new Error('invalid process stat');
-    const fields = stat.slice(end + 2).split(' ');
-    const parent = Number(fields[1]);
+    if (!stat.startsWith(current + ' (') || end < 0 || stat[end + 1] !== ' ') {
+      throw new Error('invalid process stat');
+    }
+    const fields = stat.slice(end + 2).trim().split(/\s+/u);
+    const integer = (index: number) => {
+      const field = fields[index];
+      if (!field || !/^-?\d+$/u.test(field) || !Number.isSafeInteger(Number(field))) {
+        throw new Error('invalid process identity');
+      }
+      return Number(field);
+    };
+    const parent = integer(1);
     const started = fields[19];
-    if (!Number.isSafeInteger(parent) || parent < 0 || !started || !/^\d+$/u.test(started)) {
+    if (parent < 0 || parent === current || !started || !/^\d+$/u.test(started)) {
       throw new Error('invalid process identity');
     }
-    return { parent, started };
+    return { parent, started, pgrp: integer(2), session: integer(3), tty: integer(4), tpgid: integer(5) };
+  };
+  const sameIdentity = (left: ReturnType<typeof readIdentity>, right: ReturnType<typeof readIdentity>) =>
+    left.parent === right.parent && left.started === right.started && left.pgrp === right.pgrp
+    && left.session === right.session && left.tty === right.tty && left.tpgid === right.tpgid;
+  const readHandle = (current: number): 'exact' | 'conflict' | 'absent' | 'denied' => {
+    try {
+      const handles = readProcFile(join(procRoot, String(current), 'environ'), 'utf8').split('\0')
+        .filter((entry) => entry.startsWith('ORCA_TERMINAL_HANDLE='));
+      if (!handles.length) return 'absent';
+      return handles.every((entry) => entry === 'ORCA_TERMINAL_HANDLE=' + terminalId) ? 'exact' : 'conflict';
+    } catch (error) {
+      // Permission denial is not ownership or disproof; other failures remain refusals.
+      if ((error as NodeJS.ErrnoException).code === 'EACCES') return 'denied';
+      throw error;
+    }
   };
 
-  let current = pid;
   try {
-    while (current > 1 && !seen.has(current)) {
-      seen.add(current);
-      const identity = readIdentity(current);
-      if (current === pid && starttime !== undefined && starttime !== identity.started) return false;
-      let matches = false;
-      try {
-        matches = readFileSync(join(procRoot, String(current), 'environ'), 'utf8').split('\0').includes(handle);
-      } catch {
-        // A selected row with unreadable environment is never exempt, even via ancestry.
-        if (current === pid) return false;
-      }
-      const confirmed = readIdentity(current);
-      if (confirmed.started !== identity.started || confirmed.parent !== identity.parent) return false;
-      if (matches) return true;
-      current = identity.parent;
-    }
+    const child = readIdentity(pid);
+    if (child.started !== starttime || child.parent !== ppid) return false;
+    const handle = readHandle(pid);
+    if (handle === 'conflict') return false;
+    if (handle === 'exact') return sameIdentity(child, readIdentity(pid));
+
+    // No usable direct handle: only the foreground group leader of the exact
+    // handle-bearing direct parent may be admitted. A more distant ancestor,
+    // shared worktree, or permission denial alone cannot establish pane ownership.
+    if (child.parent <= 1 || child.tty === 0 || child.session <= 0
+      || child.pgrp !== pid || child.pgrp !== child.tpgid) return false;
+    const parent = readIdentity(child.parent);
+    if (parent.tty !== child.tty || parent.session !== child.session
+      || parent.tpgid !== child.tpgid || BigInt(parent.started) > BigInt(child.started)) return false;
+    if (readHandle(child.parent) !== 'exact') return false;
+
+    // Recheck both endpoints after reading the parent environment. PID reuse,
+    // reparenting, and a changed foreground/session/tty witness all fail closed.
+    return sameIdentity(parent, readIdentity(child.parent)) && sameIdentity(child, readIdentity(pid));
   } catch {
     // A vanished or malformed kernel identity is not proof of ownership.
+    return false;
   }
-  return false;
 }
 
 /** Reobserve selected-worktree terminals and Linux /proc processes, ignoring other fleets. */
@@ -1108,6 +1139,7 @@ export async function observeQuiescentRestoreCensus(
   platform: string = process.platform,
   admittedPlacement?: AdmittedRetryPlacement,
   procRoot = '/proc',
+  readProcFile: (path: string, encoding: 'utf8') => string = readFileSync,
 ): Promise<EdgeResult<true>> {
   const refusal = (cause: string, evidence: Readonly<Record<string, unknown>> = {}): EdgeResult<true> => ({
     status: 'continue', cause, actor: 'operator', evidence,
@@ -1146,7 +1178,7 @@ export async function observeQuiescentRestoreCensus(
     { diagnostic: error instanceof Error ? error.message : String(error) }); }
   if (!Array.isArray(processes)) return refusal('worktree_restore_process_census_unavailable');
   const foreign = admittedSeen && admittedPlacement
-    ? processes.filter((row) => !admittedPaneOwnsProcess(row, admittedPlacement.terminalId, procRoot))
+    ? processes.filter((row) => !admittedPaneOwnsProcess(row, admittedPlacement.terminalId, procRoot, readProcFile))
     : processes;
   if (foreign.length !== 0) return refusal('worktree_restore_target_process_retained', { processCount: foreign.length });
   return { status: 'ok', value: true };
