@@ -306,8 +306,9 @@ function parseOrcaWorkerShowResult(input: unknown, dispatchId: string): OrcaWork
       parsed.terminalResource?.terminalHandle)
     || conflictingIdentity(parsed.worker?.worktreeId, parsed.terminal?.worktreeId,
       parsed.terminalResource?.worktreeId)
-    || (['retained', 'unknown'].includes(parsed.terminalResource?.releaseState ?? '')
-      && conflictingIdentity(dispatchId, parsed.terminalResource?.originDispatchId))) return null;
+    || (conflictingIdentity(dispatchId, parsed.terminalResource?.originDispatchId)
+      && (parsed.terminalResource?.ownerDispatchId?.trim() !== dispatchId
+        || ['retained', 'unknown'].includes(parsed.terminalResource?.releaseState ?? '')))) return null;
   return parsed;
 }
 

@@ -1725,6 +1725,21 @@ describe('Orca assignment resolution', () => {
     expect(adapter.observeAssignmentLifecycle(binding)).toMatchObject({ status: 'ok', value: { kind: 'active' } });
   });
 
+  it.each([null, undefined, '', '   '])(
+    'rejects a foreign-origin resource without explicit current owner (%s) (#2991)',
+    ownerDispatchId => {
+      const shown = producerFixture(currentOrcaHeartbeat());
+      const { terminalHandle, worktreeId, releaseState } = shown.terminalResource;
+      const { adapter, runJson } = fixtureAdapter({ ...shown, terminalResource: {
+        terminalHandle, worktreeId, releaseState, originDispatchId: 'previous-dispatch',
+        ...(ownerDispatchId === undefined ? {} : { ownerDispatchId }),
+      } });
+      expect(adapter.observeAssignmentLifecycle(binding)).toEqual(unresolved);
+      expect(adapter.resolveAssignmentWorker(binding)).toEqual(unresolved);
+      expect(runJson.mock.calls.every(([args]) => args[0] === 'orchestration')).toBe(true);
+    },
+  );
+
   it('never promotes idle or input_accepted alone for an external worker (#2991)', () => {
     const shown = producerFixture(null);
     for (const stage of ['idle', 'input_accepted']) {
