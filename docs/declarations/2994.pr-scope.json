@@ -1,0 +1,27 @@
+{
+  "schema_version": "orchestrator-pack/pr-scope-declaration/v1",
+  "issue_number": 2994,
+  "declared_paths": [
+    ".cursor/skills/create-issue-draft/SKILL.md",
+    "docs/architecture.md",
+    "docs/readme-assets/hero.svg",
+    "README.md",
+    "scripts/toolchain/create-issue-authoring-contract.test.ts"
+  ],
+  "denylist": [
+    ".github/workflows/",
+    "credentials/",
+    "packages/core/",
+    "secrets/",
+    "vendor/"
+  ],
+  "allowed_roots": [
+    ".cursor/skills/create-issue-draft/SKILL.md",
+    "docs/architecture.md",
+    "docs/declarations/",
+    "docs/readme-assets/hero.svg",
+    "README.md",
+    "scripts/toolchain/create-issue-authoring-contract.test.ts"
+  ],
+  "source_revision": "74e256c8a62db6b6b7b3994bc7cc34d84530eb54"
+}
