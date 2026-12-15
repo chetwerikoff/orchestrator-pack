@@ -97,11 +97,12 @@ restart require identity and lifecycle proof.
 
 ## Task authoring
 
-The canonical `create-issue-draft` skill under `.cursor/skills/**` owns the
-task-authoring flow. Browser GPT is the spec author and terminal architectural
-reviewer according to the task tier. A flow-manager may coordinate pulls, captures,
-dispositions, and stage progression, but it does not become the specification author
-or acceptance judge.
+The canonical [`create-issue-draft` skill](../.cursor/skills/create-issue-draft/SKILL.md)
+owns the task-authoring flow. GPT spec reviews use independent Browser-GPT chats
+only. T1/T2 end their required reviews with GPT; T3 ends with the independent
+Claude lens. A flow-manager coordinates review, dispositions, live content checks,
+and acceptance-label read-back under the skill; it does not become the spec author
+or substitute its own verdict for an independent reviewer.
 
 Task Issues define observable outcomes, constraints, scenario classes, acceptance,
 smoke, denylist, and allowed roots while preserving implementation freedom. Internal

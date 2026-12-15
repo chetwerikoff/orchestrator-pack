@@ -69,9 +69,9 @@ All reviewer output is published directly as top-level comments on the same Issu
 | --- | --- |
 | T1 | One independent GPT terminal architectural review. |
 | T2 | Three GPT architectural-review comments, then one GPT terminal architectural review. |
-| T3 | Three GPT architectural-review comments, then one independent Claude architectural-lens comment, then one GPT terminal architectural review. |
+| T3 | Three GPT architectural-review comments, then one independent Claude architectural-lens comment (last required reviewer). |
 
-The manager launches the three GPT architectural-review sources independently and in parallel for T2/T3. T3 also requires an independent Claude architectural-lens review before the terminal GPT review. Do not reopen a completed terminal GPT review.
+The manager launches the three GPT architectural-review sources independently and in parallel for T2/T3, each in a separate fresh Browser-GPT project chat. After the architectural round and author dispositions, T2 proceeds to its independent terminal GPT review; T3 proceeds to the independent Claude architectural-lens review of the resulting live Issue. T3 requires those four independent reviewer slots only: three GPT sources and the Claude lens. Do not launch or wait for a post-lens GPT review or substitute approval. Do not reopen a completed required review solely because of this policy change. Retain accepted Issues, valid attributed comments/dispositions and legitimately active work; an existing T3 post-lens GPT comment is neither required nor a substitute for Claude. Optional draft consultations never substitute for a required reviewer slot.
 
 Each reviewer evaluates contradictions, feasibility, unnecessary complexity, and gaps against the live Issue and current substantive floors. Reviewers do not edit the Issue or serve as its authors. Each preserves its own findings or clean verdict in a top-level Issue comment. Do not combine, replace, or silently discard another reviewer's findings. Reviewer proposals for new gates are dispositioned as `rejected: operator direction 2026-09-30, no new gates.`
 
@@ -82,7 +82,7 @@ A create-Issue review turn is **complete when the revision-named reviewer Issue 
 ## Reviewer prompt preparation
 
 For each review turn, the manager prepares one ordinary reviewer prompt from the
-live Issue and the applicable role in the fixed per-tier pipeline below. Include
+live Issue and the applicable role in the fixed per-tier pipeline above. Include
 the repository and Issue URL, the reviewer role, and an instruction to read the
 live Issue/comments and publish the complete verdict as a top-level Issue comment
 whose first line names the revision actually read. Carry the review-scope rule
@@ -91,7 +91,7 @@ goal, and out-of-goal additions are labeled non-blocking advice. The role and re
 in prompt content; they identify the review request without changing the shared
 transport contract.
 
-Run GPT reviewer turns through the existing `flow-manager-browser-gpt-long-run` non-direct form in a fresh project chat. Resolve the target project card and pass its URL with `--project-url` and `--new-chat`. Prepare the reviewer prompt from the live Issue and role above, and request one top-level comment whose first line names the revision actually read. Use the shared runbook for invocation identity, send-once, observation, and recovery; a published revision-named Issue comment completes the review.
+Run all GPT spec-review roles, including the T1/T2 terminal reviews, exclusively through the existing `flow-manager-browser-gpt-long-run` non-direct form in a fresh Browser-GPT project chat. Resolve the target project card and pass its URL with `--project-url` and `--new-chat`. Prepare the reviewer prompt from the live Issue and role above, and request one top-level comment whose first line names the revision actually read. Use the shared runbook for invocation identity, send-once, observation, and recovery; a published revision-named Issue comment completes the review. An initiation failure follows the existing observation/recovery rules and, if unresolved, the existing external-dependency handling below. It is not reviewer evidence and never authorizes a terminal/local model, runner, or other replacement transport.
 
 The Browser-GPT adapter is for GPT reviewers only. The required T3 Claude
 architectural-lens review is a separate Claude invocation. Publish its
@@ -103,18 +103,31 @@ revision actually read.
 
 After each required review round, the GPT author publishes one Issue disposition comment resolving every finding from that round. A finding is accepted with a correction in the next Issue-body revision or rejected with a substantive reason. Out-of-brief advice may be declined in one line that names it as outside the stated goal; a verified in-goal blocking defect still needs a substantive disposition and correction. A clean round needs no Issue-body edit. Prior dispositions remain valid across continuation, and each Issue comment records the author's decision.
 
-Keep every required existing Issue-body floor and its meaning. Immediately before
-sending the terminal review, read the current live Issue body into
+Keep every required existing Issue-body floor and its meaning. At the tier-specific
+check described below, read the current live Issue body into
 `LIVE_ISSUE_BODY` and run the existing content-only invocation:
 `node --experimental-strip-types scripts/tier-gate-guard.ts --text "$LIVE_ISSUE_BODY"`.
-Pass the body as `--text`; omit `--text-file` and `--draft-path`. This runs the existing worker-safety, behavior-kind/positive-outcome, contract-evidence, and substantive-discipline checks against live body text. Fix known floor failures before terminal review.
-If a substantive floor failure becomes known only after terminal review, treat it as a finding of that round. The author may make one post-terminal correction, pass the same floor, and publish a disposition for the correction; do not repeat the terminal review.
+Pass the body as `--text`; omit `--text-file` and `--draft-path`. This runs the existing worker-safety, behavior-kind/positive-outcome, contract-evidence, and substantive-discipline checks against live body text.
+
+- **T1/T2:** Immediately before sending the terminal GPT review, run the floor on
+  the live Issue body and fix known floor failures before that review. If a
+  substantive floor failure becomes known only after terminal review, treat it
+  as a finding of that round. The author may make one post-terminal correction,
+  pass the same floor, and publish a disposition for the correction; do not
+  repeat the terminal review.
+- **T3:** After the Claude lens and author dispositions, run the floor on the
+  current live body before acceptance. Correct any lens findings and substantive
+  floor failures through author edits and document the corrections in the author
+  disposition. Re-read the live body and pass the same floor after corrections.
+  No additional required review or substitute approval follows the lens.
 
 The manager/orchestrator applies the existing `spec-review:accepted` Issue label only after:
 - all tier-required **published reviewer comments** exist, including Claude for T3, each naming the revision read on its first line;
 - the author's Issue disposition comments answer **all findings from every required round**, including earlier architectural rounds;
-- the terminal review read a revision on which the existing substantive floor passed, or the only permitted subsequent author correction addressing its findings/late-discovered substantive floor failure passed that same floor; and
-- the accepted body is the terminal review's named revision or that one permitted correction. An additional ordinary unreviewed revision is not accepted. Operator amendments remain accepted by definition.
+- for T1/T2, the terminal review read a revision on which the existing substantive floor passed, or the only permitted subsequent author correction addressing its findings/late-discovered substantive floor failure passed that same floor; the accepted body is the terminal review's named revision or that one permitted correction;
+- for T3, the current live body passes the existing substantive floor and the accepted body is the Claude-reviewed live revision if unchanged, or the live revision incorporating only the author's documented corrections for lens findings and substantive-floor failures.
+
+An additional ordinary unreviewed revision is not accepted. Operator amendments remain accepted by definition.
 
 Acceptance is read from the live Issue body, comments, and label. Comment counts do not prove reviewer independence; a revision marker does not prove body identity; and the current tier fence does not prove an earlier tier. If a requirement above is unmet, continue the same task without applying the label.
 
@@ -319,7 +332,7 @@ static floor rather than invent a helper or deterministic generation protocol.
 
 ## Mechanical commands
 
-Use the shared runbook for Browser-GPT turns. Run the substantive floor on the live Issue body before terminal review. Publish author dispositions as ordinary Issue comments.
+Use the shared runbook for all GPT spec-review turns. Run the content-only substantive floor on the live Issue body before the terminal GPT review for T1/T2, and after the Claude lens and author dispositions before acceptance for T3; re-check after permitted corrections as described above. Publish author dispositions as ordinary Issue comments.
 
 ## Manager continuity and operator-owned adoption
 
