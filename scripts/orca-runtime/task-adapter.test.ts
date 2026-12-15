@@ -310,7 +310,8 @@ describe('Orca task terminal ownership persistence', () => {
     const stateRoot = mkdtempSync(join(tmpdir(), 'opk-2794-terminal-recovery-'));
     const env = { OPK_WAKE_SUPERVISOR_STATE_DIR: stateRoot };
     const workspace = '/tmp/opk-2794-workspace';
-    const terminals: Array<{ handle: string; incarnationId: string; title: string; worktreePath: string; status: 'running' }> = [];
+    const terminals: Array<{ handle: string; incarnationId: string; title: string; worktreePath: string;
+      worktreeId: string; command: string; status: 'running' }> = [];
     let creates = 0;
     let showFailure: string | undefined;
     const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
@@ -318,7 +319,8 @@ describe('Orca task terminal ownership persistence', () => {
       if (operation === 'terminal create') {
         creates += 1;
         const terminal = { handle: `terminal-${creates}`, incarnationId: `generation-${creates}`,
-          title: String(args[args.indexOf('--title') + 1]), worktreePath: workspace, status: 'running' as const };
+          title: String(args[args.indexOf('--title') + 1]), worktreePath: workspace, worktreeId: 'repo::fixture',
+          command: String(args[args.indexOf('--command') + 1]), status: 'running' as const };
         terminals.push(terminal);
         return { ok: true, result: { terminal } };
       }
@@ -330,8 +332,9 @@ describe('Orca task terminal ownership persistence', () => {
           : { ok: false, error: { code: 'not_found', message: 'old terminal absent' } };
       }
       if (operation === 'terminal list') {
-        const requested = args[args.indexOf('--worktree') + 1];
-        const listed = terminals.filter((terminal) => !requested || terminal.worktreePath === requested);
+        const worktreeIndex = args.indexOf('--worktree');
+        const listed = worktreeIndex === -1
+          ? terminals : terminals.filter((terminal) => terminal.worktreePath === args[worktreeIndex + 1]);
         return { ok: true, result: { terminals: listed, totalCount: listed.length, truncated: false } };
       }
       return { ok: false, error: { code: 'unexpected', message: operation } };
@@ -341,7 +344,7 @@ describe('Orca task terminal ownership persistence', () => {
     const recordPath = join(stateRoot, 'launch-task-terminals',
       `${createHash('sha256').update(title).digest('hex')}.json`);
     const dispose = () => rmSync(stateRoot, { recursive: true, force: true });
-    return { terminals, adapter, request, recordPath, runJson, dispose,
+    return { terminals, adapter, request, recordPath, stateRoot, runJson, dispose,
       creations: () => creates, failShow: (code?: string) => { showFailure = code; } };
   }
 
@@ -379,8 +382,10 @@ describe('Orca task terminal ownership persistence', () => {
       try {
         expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
         const old = world.terminals[0]!;
-        if (mismatch === 'title') old.title = 'unrelated-worker';
-        else old.worktreePath = '/tmp/foreign-worktree';
+        if (mismatch === 'title') {
+          old.title = 'unrelated-worker';
+          old.incarnationId = 'reassigned-generation';
+        } else old.worktreePath = '/tmp/foreign-worktree';
         const refreshed = world.adapter().spawnWorker(world.request);
         expect(refreshed).toMatchObject({
           status: 'ok', value: { identity: { id: 'terminal-2' }, provenance: 'internal' },
@@ -392,6 +397,61 @@ describe('Orca task terminal ownership persistence', () => {
         expect(JSON.parse(readFileSync(world.recordPath, 'utf8'))).toMatchObject({
           identity: { id: 'terminal-2' },
         });
+      } finally { world.dispose(); }
+    },
+  );
+
+  it('#2986 a title-only repaint without an admitted retry pin is not disappearance', () => {
+    const world = staleLaunchFixture('opk-t2-merge-task_2986');
+    try {
+      expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
+      const record = readFileSync(world.recordPath, 'utf8');
+      world.terminals[0]!.title = 'Cursor Agent';
+      expect(world.adapter().spawnWorker(world.request)).toMatchObject({
+        status: 'failed', reason: 'launch_task_terminal_identity_unproven',
+      });
+      expect(world.creations()).toBe(1);
+      expect(readFileSync(world.recordPath, 'utf8')).toBe(record);
+    } finally { world.dispose(); }
+  });
+
+  it.each(['stable', 'repaint', 'missing-record', 'foreign-owner', 'changed-incarnation',
+    'extra-pane', 'changed-executor', 'missing-pane', 'missing-pin'] as const)(
+    '#2986 admitted retry placement: %s', async mode => {
+      const world = staleLaunchFixture('opk-t2-task_2986');
+      try {
+        const published = await publishCurrentWorkerAssignment({ file: join(world.stateRoot, 'assignments.json'),
+          projectId: 'fixture-project', repository: 'example/fixture', issueNumber: 1,
+          taskId: 'task_2986', bindingKey: 'dispatch-old', provider: 'orca', kind: 'local', role: 'worker' });
+        if (!published.ok) throw new Error(published.reason);
+        expect(world.adapter().spawnWorker(world.request).status).toBe('ok');
+        const record = readFileSync(world.recordPath, 'utf8');
+        const native = world.terminals[0]!;
+        const request = { ...world.request,
+          terminalGoneRecovery: { assignment: published.assignment, worktreeId: native.worktreeId },
+          retryPredecessorTerminalId: 'terminal-predecessor',
+          retryPlacement: mode === 'missing-pin' ? null : { terminalId: native.handle,
+            terminalGeneration: native.incarnationId, worktreeId: native.worktreeId },
+        };
+        if (mode === 'repaint') native.title = 'Cursor Agent';
+        if (mode === 'missing-record') rmSync(world.recordPath);
+        if (mode === 'foreign-owner') writeFileSync(join(world.stateRoot, 'launch-task-terminals', 'foreign.json'),
+          JSON.stringify({ ...JSON.parse(record), title: 'opk-t2-task_foreign' }));
+        if (mode === 'changed-incarnation') native.incarnationId = 'reassigned-generation';
+        if (mode === 'extra-pane') world.terminals.push({ ...native, handle: 'terminal-extra' });
+        if (mode === 'changed-executor') native.command = 'foreign-executor';
+        if (mode === 'missing-pane') world.terminals.splice(0);
+        const result = world.adapter().spawnWorker(request);
+        if (mode === 'stable' || mode === 'repaint') {
+          expect(result).toMatchObject({ status: 'ok', value: {
+            identity: { runtime: 'orca', id: 'terminal-1', generation: 'generation-1' },
+            title: native.title, workspacePath: world.request.workspace, provenance: 'internal',
+          } });
+        } else expect(result).toMatchObject({ status: 'failed' });
+        expect(world.creations()).toBe(1);
+        if (mode === 'missing-record') expect(() => readFileSync(world.recordPath, 'utf8')).toThrow();
+        else expect(readFileSync(world.recordPath, 'utf8')).toBe(record);
+        expect(world.runJson.mock.calls.some(([argv]) => argv.slice(0, 2).join(' ') === 'terminal send')).toBe(false);
       } finally { world.dispose(); }
     },
   );
@@ -1548,6 +1608,148 @@ describe('Orca task adapter destructive operations', () => {
 });
 
 describe('Orca assignment resolution', () => {
+  // Sanitized worker-show JSON boundary fixture (Issue #2991). A terminal
+  // binding is not a heartbeat; both public consumers must agree.
+  const fixtureTerminal = {
+    handle: 'term-fixture', incarnationId: 'generation-fixture', worktreeId: 'tree-fixture',
+    worktreePath: '/tmp/synthetic-tree', status: 'running', title: 'synthetic worker',
+  };
+  const binding = { provider: 'orca', bindingKey: 'dispatch-fixture' };
+  const unresolved = {
+    status: 'failed', operation: 'resolve_assignment_worker', reason: 'assignment_target_unresolved',
+  };
+  function producerFixture(heartbeat: string | null | undefined, snake = false) {
+    return {
+      dispatch: { id: binding.bindingKey, status: 'dispatched',
+        ...(heartbeat === undefined ? {} : snake ? { last_heartbeat_at: heartbeat } : { lastHeartbeatAt: heartbeat }) },
+      worker: { state: 'ready', stage: 'input_accepted',
+        ...(snake ? { agent_terminal_handle: fixtureTerminal.handle, worktree_id: fixtureTerminal.worktreeId }
+          : { agentTerminalHandle: fixtureTerminal.handle, worktreeId: fixtureTerminal.worktreeId }) },
+      terminal: { handle: fixtureTerminal.handle, incarnationId: fixtureTerminal.incarnationId,
+        worktreeId: fixtureTerminal.worktreeId },
+      terminalResource: { terminalHandle: fixtureTerminal.handle, worktreeId: fixtureTerminal.worktreeId,
+        originDispatchId: binding.bindingKey, ownerDispatchId: binding.bindingKey, releaseState: 'not_requested' },
+      observation: { exactWorker: true, status: 'live' },
+    };
+  }
+  function fixtureAdapter(shown: unknown, terminal = fixtureTerminal) {
+    const runJson = vi.fn((args: readonly string[]): OrcaJsonResponse => {
+      const op = args.slice(0, 2).join(' ');
+      if (op === 'orchestration worker-show') return { ok: true, result: shown };
+      if (op === 'terminal show') return { ok: true, result: { terminal } };
+      return { ok: false, error: { code: 'unexpected_operation', message: op } };
+    });
+    return { adapter: new OrcaTaskRuntimeAdapter({ runJson: runJson as never }), runJson };
+  }
+
+  it.each([false, true])('uses identical lifecycle semantics for snake_case=%s (#2991)', snake => {
+    for (const [label, heartbeat] of [
+      ['fresh', currentOrcaHeartbeat()],
+      ['stale', currentOrcaHeartbeat(11 * 60_000)],
+      ['null', null],
+      ['missing', undefined],
+      ['unknown', 'unknown'],
+      ['future', new Date(Date.now() + 60_000).toISOString()],
+    ] as const) {
+      const { adapter, runJson } = fixtureAdapter(producerFixture(heartbeat, snake));
+      const observed = adapter.observeAssignmentLifecycle(binding);
+      const resolved = adapter.resolveAssignmentWorker(binding);
+      if (label === 'fresh') {
+        expect(observed).toMatchObject({ status: 'ok', value: { kind: 'active',
+          worker: { identity: { id: fixtureTerminal.handle, generation: fixtureTerminal.incarnationId } } } });
+        expect(resolved).toMatchObject({ status: 'ok', value: { kind: 'resolved',
+          worker: { identity: { id: fixtureTerminal.handle, generation: fixtureTerminal.incarnationId } } } });
+      } else {
+        expect(resolved).toEqual(unresolved);
+        expect(observed).toEqual(label === 'stale'
+          ? { status: 'ok', value: { kind: 'live_unready', identity: {
+            runtime: 'orca', id: fixtureTerminal.handle, generation: fixtureTerminal.incarnationId } } }
+          : unresolved);
+      }
+      expect(runJson.mock.calls.every(([args]) => ['orchestration worker-show', 'terminal show']
+        .includes(args.slice(0, 2).join(' ')))).toBe(true);
+    }
+  });
+
+  it('accepts identical aliases but refuses contradictions before native lookup (#2991)', () => {
+    const shown = producerFixture(currentOrcaHeartbeat());
+    const same = { ...shown, dispatch: { ...shown.dispatch,
+      last_heartbeat_at: shown.dispatch.lastHeartbeatAt }, worker: { ...shown.worker,
+      agent_terminal_handle: fixtureTerminal.handle, worktree_id: fixtureTerminal.worktreeId } };
+    // Both forms carry the very same value, not two independent heartbeats.
+    expect(fixtureAdapter(same).adapter.resolveAssignmentWorker(binding)).toMatchObject({
+      status: 'ok', value: { kind: 'resolved' },
+    });
+    const contradictions = [
+      { ...same, dispatch: { ...same.dispatch, last_heartbeat_at: null } },
+      { ...same, worker: { ...same.worker, agent_terminal_handle: 'foreign-terminal' } },
+      { ...same, worker: { ...same.worker, worktree_id: 'foreign-tree' } },
+      { ...shown, terminal: { ...shown.terminal, incarnation_id: 'foreign-generation' } },
+      { ...shown, terminalResource: { ...shown.terminalResource, owner_dispatch_id: 'foreign-dispatch' } },
+      { ...shown, terminalResource: { ...shown.terminalResource, origin_dispatch_id: 'foreign-dispatch' } },
+      { ...shown, terminalResource: { ...shown.terminalResource, ownerDispatchId: 'foreign-dispatch' } },
+      { ...shown, terminal: { ...shown.terminal, handle: 'foreign-terminal' } },
+      { ...shown, terminal: { ...shown.terminal, worktreeId: 'foreign-tree' } },
+      { ...shown, dispatch: { ...shown.dispatch, id: 'foreign-dispatch' } },
+      { ...shown, terminalResource: { ...shown.terminalResource, releaseState: 'retained',
+        originDispatchId: 'foreign-dispatch' } },
+      { ...shown, observation: { ...shown.observation, exact_worker: false } },
+    ];
+    for (const contradiction of contradictions) {
+      const { adapter, runJson } = fixtureAdapter(contradiction);
+      expect(adapter.observeAssignmentLifecycle(binding)).toEqual(unresolved);
+      expect(adapter.resolveAssignmentWorker(binding)).toEqual(unresolved);
+      expect(runJson.mock.calls.every(([args]) => args[0] === 'orchestration')).toBe(true);
+    }
+  });
+
+  it.each([0, 11 * 60_000])('rejects changed native incarnation/worktree at age %s (#2991)', age => {
+    const shown = producerFixture(currentOrcaHeartbeat(age));
+    for (const native of [
+      { ...fixtureTerminal, incarnationId: 'foreign-generation' },
+      { ...fixtureTerminal, worktreeId: 'foreign-tree' },
+      { ...fixtureTerminal, handle: 'foreign-terminal' },
+    ]) {
+      const { adapter } = fixtureAdapter(shown, native);
+      expect(adapter.observeAssignmentLifecycle(binding)).toEqual(unresolved);
+      expect(adapter.resolveAssignmentWorker(binding)).toEqual(unresolved);
+    }
+  });
+
+  it('accepts a transferred resource only under its exact current owner (#2991)', () => {
+    const shown = producerFixture(currentOrcaHeartbeat());
+    const { adapter } = fixtureAdapter({ ...shown, terminalResource: {
+      ...shown.terminalResource, originDispatchId: 'previous-dispatch',
+    } });
+    expect(adapter.resolveAssignmentWorker(binding)).toMatchObject({ status: 'ok', value: { kind: 'resolved' } });
+    expect(adapter.observeAssignmentLifecycle(binding)).toMatchObject({ status: 'ok', value: { kind: 'active' } });
+  });
+
+  it.each([null, undefined, '', '   '])(
+    'rejects a foreign-origin resource without explicit current owner (%s) (#2991)',
+    ownerDispatchId => {
+      const shown = producerFixture(currentOrcaHeartbeat());
+      const { terminalHandle, worktreeId, releaseState } = shown.terminalResource;
+      const { adapter, runJson } = fixtureAdapter({ ...shown, terminalResource: {
+        terminalHandle, worktreeId, releaseState, originDispatchId: 'previous-dispatch',
+        ...(ownerDispatchId === undefined ? {} : { ownerDispatchId }),
+      } });
+      expect(adapter.observeAssignmentLifecycle(binding)).toEqual(unresolved);
+      expect(adapter.resolveAssignmentWorker(binding)).toEqual(unresolved);
+      expect(runJson.mock.calls.every(([args]) => args[0] === 'orchestration')).toBe(true);
+    },
+  );
+
+  it('never promotes idle or input_accepted alone for an external worker (#2991)', () => {
+    const shown = producerFixture(null);
+    for (const stage of ['idle', 'input_accepted']) {
+      const { adapter } = fixtureAdapter({ ...shown, worker: { ...shown.worker, stage },
+        terminalResource: { ...shown.terminalResource, ownershipState: 'external' } });
+      expect(adapter.observeAssignmentLifecycle(binding)).toEqual(unresolved);
+      expect(adapter.resolveAssignmentWorker(binding)).toEqual(unresolved);
+    }
+  });
+
   it.each(['live', 'running'] as const)(
     'accepts exact %s Dispatch only with the pinned producer-backed active contract',
     (observationStatus) => {
@@ -1617,7 +1819,7 @@ describe('Orca assignment resolution', () => {
   it.each([
     { label: 'parked with stale heartbeat', heartbeat: currentOrcaHeartbeat(11 * 60_000), screen: 'PARKED on architect measurement', expected: true },
     { label: 'idle with stale heartbeat', heartbeat: currentOrcaHeartbeat(11 * 60_000), screen: 'step complete', expected: true },
-    { label: 'explicit park without heartbeat', heartbeat: null, screen: 'PARKED on architect measurement', expected: true },
+    { label: 'explicit park without heartbeat', heartbeat: null, screen: 'PARKED on architect measurement', expected: false },
     { label: 'never started', heartbeat: null, screen: 'prompt only', expected: false },
   ])('observes $label without granting action admission (#2936)', ({ heartbeat, screen, expected }) => {
     const terminal = {
@@ -2056,7 +2258,7 @@ describe('Orca assignment resolution', () => {
         status: 'failed', reason: 'assignment_target_unresolved',
       });
       expect(adapter.observeAssignmentLifecycle({ provider: 'orca', bindingKey: 'dispatch-1' })).toMatchObject({
-        status: 'ok', value: { kind: 'gone', evidence: 'producer_exact_absence' },
+        status: 'failed', reason: 'assignment_target_unresolved',
       });
       expect(runJson.mock.calls.every((call) => call[0]?.[0] === 'orchestration')).toBe(true);
     },

@@ -37,7 +37,6 @@ import {
   resolveWakeSupervisorStateRoot,
 } from '../pr2-foundation/wake-supervisor-state-root.ts';
 import type { WorkerAssignment } from '../lib/worker-assignment-store.ts';
-import { lastFleetParkedLine } from '../fleet/fleet-sweep.ts';
 
 function usesNativePtyFallback(generation: string): boolean {
   return generation.includes('@@');
@@ -50,17 +49,23 @@ type UnprovenOwnedPresence = Readonly<{
 
 type OrcaWorkerShowResult = Readonly<{
   dispatch?: Readonly<{
+    id?: string | null;
     status?: string | null;
-    last_heartbeat_at?: string | null;
+    lastHeartbeatAt?: string | null;
   }>;
   worker?: Readonly<{
-    agent_terminal_handle?: string | null;
-    worktree_id?: string | null;
+    dispatchId?: string | null;
+    agentTerminalHandle?: string | null;
+    worktreeId?: string | null;
     state?: string | null;
     stage?: string | null;
   }>;
-  terminal?: Readonly<{ handle?: string | null; incarnationId?: string | null }> | null;
-  observation?: Readonly<{ exactWorker?: boolean; status?: string }>;
+  terminal?: Readonly<{
+    handle?: string | null;
+    incarnationId?: string | null;
+    worktreeId?: string | null;
+  }> | null;
+  observation: Readonly<{ exactWorker: boolean; status: string }>;
   terminalResource?: Readonly<{
     terminalHandle?: string | null;
     worktreeId?: string | null;
@@ -76,7 +81,7 @@ type OrcaTerminalListResult = Readonly<{
   truncated?: boolean;
 }>;
 
-type OrcaAssignmentActivity = 'active' | 'inactive' | 'unresolved';
+type OrcaAssignmentActivity = 'active' | 'inactive' | 'live_unready' | 'unresolved';
 type OrcaAssignmentLifecycleObservation =
   | { readonly kind: 'active'; readonly worker: RuntimeWorker }
   | { readonly kind: 'live_unready'; readonly identity: RuntimeWorkerIdentity }
@@ -236,71 +241,84 @@ function hasNullableStringField(record: Record<string, unknown>, field: string):
   return !(field in record) || record[field] === null || typeof record[field] === 'string';
 }
 
-function parseOrcaWorkerShowResult(input: unknown): OrcaWorkerShowResult | null {
-  if (!isRecord(input)) return null;
-
-  const observation = input.observation;
-  if (
-    !isRecord(observation)
-    || typeof observation.exactWorker !== 'boolean'
-    || typeof observation.status !== 'string'
-  ) {
-    return null;
+/** Normalize producer spellings once; an explicit null cannot mask a conflicting alias. */
+function normalizeNullableStrings(
+  value: unknown,
+  fields: readonly (readonly [string, string?])[],
+): Record<string, unknown> | null {
+  if (!isRecord(value)) return null;
+  const normalized = { ...value };
+  for (const [field, alias] of fields) {
+    if (!hasNullableStringField(value, field)
+      || (alias && !hasNullableStringField(value, alias))) return null;
+    if (alias && alias in value) {
+      if (field in value && value[field] !== value[alias]) return null;
+      normalized[field] = value[alias];
+      delete normalized[alias];
+    }
   }
-
-  const dispatch = input.dispatch;
-  if (dispatch !== undefined) {
-    if (
-      !isRecord(dispatch)
-      || !hasNullableStringField(dispatch, 'status')
-      || !hasNullableStringField(dispatch, 'last_heartbeat_at')
-    ) return null;
-  }
-
-  const worker = input.worker;
-  if (worker !== undefined) {
-    if (
-      !isRecord(worker)
-      || !hasNullableStringField(worker, 'agent_terminal_handle')
-      || !hasNullableStringField(worker, 'worktree_id')
-      || !hasNullableStringField(worker, 'state')
-      || !hasNullableStringField(worker, 'stage')
-    ) return null;
-  }
-
-  const terminal = input.terminal;
-  if (terminal !== undefined && terminal !== null) {
-    if (!isRecord(terminal) || !hasNullableStringField(terminal, 'handle')
-      || !hasNullableStringField(terminal, 'incarnationId')) return null;
-  }
-
-  const resource = input.terminalResource;
-  if (resource !== undefined && resource !== null) {
-    if (
-      !isRecord(resource)
-      || !hasNullableStringField(resource, 'terminalHandle')
-      || !hasNullableStringField(resource, 'worktreeId')
-      || !hasNullableStringField(resource, 'originDispatchId')
-      || !hasNullableStringField(resource, 'ownerDispatchId')
-    ) return null;
-  }
-
-  return input as OrcaWorkerShowResult;
+  return normalized;
 }
 
-function normalizedWorkerLifecycle(result: OrcaWorkerShowResult | undefined): {
-  readonly observationStatus: string;
-  readonly workerState: string;
-  readonly workerStage: string;
-  readonly dispatchStatus: string;
-  readonly lastHeartbeatAt: string;
-} {
+function conflictingIdentity(...values: unknown[]): boolean {
+  return new Set(values.filter((value): value is string =>
+    typeof value === 'string' && Boolean(value.trim())).map(value => value.trim())).size > 1;
+}
+
+function parseOrcaWorkerShowResult(input: unknown, dispatchId: string): OrcaWorkerShowResult | null {
+  if (!isRecord(input)) return null;
+  const observation = input.observation;
+  if (!isRecord(observation) || typeof observation.status !== 'string') return null;
+  const exactWorker = 'exactWorker' in observation ? observation.exactWorker : observation.exact_worker;
+  if (typeof exactWorker !== 'boolean'
+    || ('exact_worker' in observation && observation.exact_worker !== exactWorker)) return null;
+
+  const dispatch = input.dispatch === undefined ? undefined : normalizeNullableStrings(input.dispatch, [
+    ['id'], ['status'], ['lastHeartbeatAt', 'last_heartbeat_at'], ['runId', 'run_id'],
+  ]);
+  const worker = input.worker === undefined ? undefined : normalizeNullableStrings(input.worker, [
+    ['dispatchId', 'dispatch_id'], ['agentTerminalHandle', 'agent_terminal_handle'],
+    ['worktreeId', 'worktree_id'], ['state'], ['stage'], ['lastError', 'last_error'],
+  ]);
+  const terminal = input.terminal == null ? input.terminal : normalizeNullableStrings(input.terminal, [
+    ['handle'], ['incarnationId', 'incarnation_id'], ['worktreeId', 'worktree_id'],
+  ]);
+  const resource = input.terminalResource == null ? input.terminalResource
+    : normalizeNullableStrings(input.terminalResource, [
+      ['terminalHandle', 'terminal_handle'], ['worktreeId', 'worktree_id'],
+      ['originDispatchId', 'origin_dispatch_id'], ['ownerDispatchId', 'owner_dispatch_id'],
+      ['releaseState', 'release_state'],
+    ]);
+  if (dispatch === null || worker === null
+    || (input.terminal != null && terminal === null)
+    || (input.terminalResource != null && resource === null)) return null;
+
+  const parsed = {
+    ...input, dispatch, worker, terminal, terminalResource: resource,
+    observation: { ...observation, exactWorker },
+  } as OrcaWorkerShowResult;
+  // A transferred resource can legitimately have a different historical origin.
+  // Its current owner must match; retained/unknown old-owner witnesses must
+  // additionally corroborate the original Dispatch, as before.
+  if (conflictingIdentity(dispatchId, parsed.dispatch?.id, parsed.worker?.dispatchId,
+    parsed.terminalResource?.ownerDispatchId)
+    || conflictingIdentity(parsed.worker?.agentTerminalHandle, parsed.terminal?.handle,
+      parsed.terminalResource?.terminalHandle)
+    || conflictingIdentity(parsed.worker?.worktreeId, parsed.terminal?.worktreeId,
+      parsed.terminalResource?.worktreeId)
+    || (conflictingIdentity(dispatchId, parsed.terminalResource?.originDispatchId)
+      && (parsed.terminalResource?.ownerDispatchId?.trim() !== dispatchId
+        || ['retained', 'unknown'].includes(parsed.terminalResource?.releaseState ?? '')))) return null;
+  return parsed;
+}
+
+function normalizedWorkerLifecycle(result: OrcaWorkerShowResult) {
   return {
-    observationStatus: result?.observation?.status?.trim().toLowerCase() ?? '',
-    workerState: result?.worker?.state?.trim().toLowerCase() ?? '',
-    workerStage: result?.worker?.stage?.trim().toLowerCase() ?? '',
-    dispatchStatus: result?.dispatch?.status?.trim().toLowerCase() ?? '',
-    lastHeartbeatAt: result?.dispatch?.last_heartbeat_at?.trim() ?? '',
+    observationStatus: result.observation.status.trim().toLowerCase(),
+    workerState: result.worker?.state?.trim().toLowerCase() ?? '',
+    workerStage: result.worker?.stage?.trim().toLowerCase() ?? '',
+    dispatchStatus: result.dispatch?.status?.trim().toLowerCase() ?? '',
+    heartbeatMs: parseOrcaHeartbeatTimestamp(result.dispatch?.lastHeartbeatAt?.trim() ?? ''),
   };
 }
 
@@ -336,13 +354,6 @@ function parseOrcaHeartbeatTimestamp(value: string): number | null {
   return null;
 }
 
-function hasCurrentDispatchHeartbeat(lastHeartbeatAt: string, nowMs = Date.now()): boolean {
-  const heartbeatMs = parseOrcaHeartbeatTimestamp(lastHeartbeatAt);
-  return heartbeatMs !== null
-    && heartbeatMs <= nowMs
-    && nowMs - heartbeatMs <= DISPATCH_HEARTBEAT_STALE_AFTER_MS;
-}
-
 function isTerminallyFailedMissingRetained(parsed: OrcaWorkerShowResult): boolean {
   return parsed.observation?.exactWorker === false
     && (parsed.observation?.status?.trim().toLowerCase() ?? '') === 'missing'
@@ -354,22 +365,13 @@ function isTerminallyFailedMissingRetained(parsed: OrcaWorkerShowResult): boolea
 function corroboratedRetainedHandle(parsed: OrcaWorkerShowResult, dispatchId: string): string {
   const resource = parsed.terminalResource;
   const historical = String(resource?.terminalHandle ?? '').trim();
-  const workerHandle = String(parsed.worker?.agent_terminal_handle ?? '').trim();
+  const workerHandle = String(parsed.worker?.agentTerminalHandle ?? '').trim();
   const terminalHandle = String(parsed.terminal?.handle ?? '').trim();
   if (!historical || !workerHandle || historical !== workerHandle
     || (terminalHandle && terminalHandle !== historical)
     || String(resource?.originDispatchId ?? '').trim() !== dispatchId
     || String(resource?.ownerDispatchId ?? '').trim() !== dispatchId) return '';
   return historical;
-}
-
-function retainedExactTerminalHandle(parsed: OrcaWorkerShowResult): string {
-  return String(
-    parsed.terminal?.handle
-      ?? parsed.worker?.agent_terminal_handle
-      ?? parsed.terminalResource?.terminalHandle
-      ?? '',
-  ).trim();
 }
 
 function isTerminallyFailedExactLiveRetained(parsed: OrcaWorkerShowResult): boolean {
@@ -379,7 +381,7 @@ function isTerminallyFailedExactLiveRetained(parsed: OrcaWorkerShowResult): bool
     && parsed.terminalResource?.releaseState === 'retained';
 }
 
-function classifyWorkerLifecycle(result: OrcaWorkerShowResult | undefined): OrcaAssignmentActivity {
+function classifyWorkerLifecycle(result: OrcaWorkerShowResult, nowMs = Date.now()): OrcaAssignmentActivity {
   const lifecycle = normalizedWorkerLifecycle(result);
   if (lifecycle.observationStatus === 'exited') return 'inactive';
   if (lifecycle.observationStatus !== 'live' && lifecycle.observationStatus !== 'running') {
@@ -389,15 +391,15 @@ function classifyWorkerLifecycle(result: OrcaWorkerShowResult | undefined): Orca
   if (TERMINAL_WORKER_STATES.has(lifecycle.workerState)) return 'inactive';
   if (TERMINAL_DISPATCH_STATES.has(lifecycle.dispatchStatus)) return 'inactive';
 
-  if (
-    lifecycle.workerState !== 'ready'
-    || lifecycle.workerStage !== 'input_accepted'
-    || lifecycle.dispatchStatus !== 'dispatched'
-    || !hasCurrentDispatchHeartbeat(lifecycle.lastHeartbeatAt)
-  ) {
+  // A binding, idle pane or input_accepted receipt cannot establish activity.
+  // A future, malformed or missing heartbeat is not a prior activity witness.
+  const heartbeat = lifecycle.heartbeatMs;
+  if (lifecycle.dispatchStatus !== 'dispatched' || heartbeat === null || heartbeat > nowMs) {
     return 'unresolved';
   }
-  return 'active';
+  if (lifecycle.workerState === 'ready' && lifecycle.workerStage === 'input_accepted'
+    && nowMs - heartbeat <= DISPATCH_HEARTBEAT_STALE_AFTER_MS) return 'active';
+  return 'live_unready';
 }
 
 export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
@@ -596,49 +598,35 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
     return { status: 'ok', value };
   }
 
-  /**
-   * An exact still-dispatched terminal can outlive its activity heartbeat while
-   * its worker waits. This is observation only: never mark it assignment-owned
-   * or return it from resolveAssignmentWorker (the action-admission boundary).
-   */
-  #observeLiveUnreadyAssignment(
+  /** Both lifecycle observation and action admission recheck the same native identity. */
+  #readExactAssignmentWorker(
     parsed: OrcaWorkerShowResult,
     options: RuntimeCallOptions,
-  ): RuntimeResult<OrcaAssignmentLifecycleObservation> {
+  ): RuntimeResult<RuntimeWorker> {
     const unresolved = () => runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
-    const lifecycle = normalizedWorkerLifecycle(parsed);
-    if (lifecycle.dispatchStatus !== 'dispatched'
-      || !['live', 'running'].includes(lifecycle.observationStatus)
-      || TERMINAL_WORKER_STATES.has(lifecycle.workerState)) return unresolved();
-    const handle = parsed.terminal?.handle?.trim();
-    const workerHandle = parsed.worker?.agent_terminal_handle?.trim();
-    if (!handle || (workerHandle && workerHandle !== handle)) return unresolved();
-
+    const handle = parsed.terminal?.handle?.trim() ?? parsed.worker?.agentTerminalHandle?.trim() ?? '';
+    if (!handle) return unresolved();
     const shown = this.#run<{ terminal?: OrcaTerminalSummary }>(
       ['terminal', 'show', '--terminal', handle], options,
     );
-    if (!shown.ok) return unresolved();
+    if (!shown.ok) return runtimeFailure('resolve_assignment_worker', neutralFailureReason(shown));
     const terminal = shown.result?.terminal;
-    const generation = terminal?.incarnationId?.trim() || terminal?.ptyId?.trim();
-    const observedGeneration = parsed.terminal?.incarnationId?.trim();
-    if (!terminal || terminal.handle?.trim() !== handle || terminal.status !== 'running'
-      || !terminal.worktreePath?.trim() || !generation
-      || (observedGeneration && observedGeneration !== generation)) return unresolved();
-    const identity: RuntimeWorkerIdentity = { runtime: 'orca', id: handle, generation };
-
-    // A valid earlier heartbeat proves the prompt was actually taken up.
-    // Without one, distinguish a positive final PARKED observation from a
-    // never-started, merely prompt-accepted terminal. Idle alone in that
-    // latter case is not evidence that the worker ever began its Task.
-    const heartbeat = parseOrcaHeartbeatTimestamp(lifecycle.lastHeartbeatAt);
-    if (heartbeat === null || heartbeat > Date.now()) {
-      const screen = super.readBoundedOutput({ worker: identity, screen: true }, options);
-      if (screen.status !== 'ok' || screen.value.source !== 'screen'
-        || screen.value.terminalState !== 'running'
-        || !sameRuntimeWorker(screen.value.worker, identity)
-        || !lastFleetParkedLine(screen.value.lines.join('\n'))) return unresolved();
-    }
-    return { status: 'ok', value: { kind: 'live_unready', identity } };
+    if (!isRecord(terminal) || typeof terminal.handle !== 'string'
+      || typeof terminal.worktreePath !== 'string'
+      || !hasNullableStringField(terminal, 'incarnationId')
+      || !hasNullableStringField(terminal, 'ptyId') || !hasNullableStringField(terminal, 'worktreeId')) return unresolved();
+    const generation = terminal.incarnationId?.trim() || terminal.ptyId?.trim();
+    const workspacePath = terminal.worktreePath.trim();
+    if (terminal.handle.trim() !== handle || terminal.status !== 'running' || !workspacePath || !generation
+      || conflictingIdentity(parsed.terminal?.incarnationId, generation)
+      || conflictingIdentity(parsed.worker?.worktreeId, parsed.terminal?.worktreeId,
+        parsed.terminalResource?.worktreeId, terminal.worktreeId)) return unresolved();
+    return { status: 'ok', value: {
+      identity: { runtime: 'orca', id: handle, generation },
+      workspacePath,
+      title: typeof terminal.title === 'string' ? terminal.title : null,
+      provenance: 'external',
+    } };
   }
 
   /**
@@ -664,7 +652,7 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       }
       return runtimeFailure('resolve_assignment_worker', neutralFailureReason(shown));
     }
-    const parsed = parseOrcaWorkerShowResult(shown.result);
+    const parsed = parseOrcaWorkerShowResult(shown.result, dispatchId);
     if (!parsed) {
       return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
@@ -677,8 +665,8 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
     const activity = classifyWorkerLifecycle(parsed);
-    if (activity === 'unresolved') {
-      return this.#observeLiveUnreadyAssignment(parsed, options);
+    if (activity === 'unresolved' || (activity === 'live_unready' && !parsed.terminal?.handle?.trim())) {
+      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
     if (activity === 'inactive') {
       const released = parsed.observation?.status?.trim().toLowerCase() === 'exited'
@@ -688,7 +676,7 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       const workerId = released && resourceOwner === dispatchId
         ? String(parsed.terminalResource?.terminalHandle ?? '').trim()
         : isTerminallyFailedExactLiveRetained(parsed)
-          ? retainedExactTerminalHandle(parsed)
+          ? corroboratedRetainedHandle(parsed, dispatchId)
           : '';
       return {
         status: 'ok',
@@ -700,19 +688,13 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
         },
       };
     }
-    const terminalHandle = parsed.terminal?.handle?.trim()
-      ?? parsed.worker?.agent_terminal_handle?.trim()
-      ?? '';
-    if (!terminalHandle) {
-      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
+    const current = this.#readExactAssignmentWorker(parsed, options);
+    if (activity === 'live_unready') {
+      return current.status === 'ok'
+        ? { status: 'ok', value: { kind: 'live_unready', identity: current.value.identity } }
+        : runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
-    const current = super.findWorkerById(terminalHandle, options);
-    if (current.status !== 'ok') {
-      return runtimeFailure('resolve_assignment_worker', current.reason);
-    }
-    if (current.value === null) {
-      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
-    }
+    if (current.status !== 'ok') return current;
     this.#assignmentOwned.set(current.value.identity.id, current.value.identity);
     return {
       status: 'ok',
@@ -742,7 +724,7 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       }
       return runtimeFailure('resolve_assignment_worker', neutralFailureReason(shown));
     }
-    const parsed = parseOrcaWorkerShowResult(shown.result);
+    const parsed = parseOrcaWorkerShowResult(shown.result, dispatchId);
     if (!parsed) {
       return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
@@ -796,7 +778,7 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       return { status: 'ok', value };
     }
     const activity = classifyWorkerLifecycle(parsed);
-    if (activity === 'unresolved') {
+    if (activity === 'unresolved' || activity === 'live_unready') {
       return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
     }
     if (activity === 'inactive') {
@@ -811,19 +793,8 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       }
       return runtimeFailure('resolve_assignment_worker', 'assignment_target_inactive');
     }
-    const terminalHandle = parsed.terminal?.handle?.trim()
-      ?? parsed.worker?.agent_terminal_handle?.trim()
-      ?? '';
-    if (!terminalHandle) {
-      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
-    }
-    const current = super.findWorkerById(terminalHandle, options);
-    if (current.status !== 'ok') {
-      return runtimeFailure('resolve_assignment_worker', current.reason);
-    }
-    if (current.value === null) {
-      return runtimeFailure('resolve_assignment_worker', 'assignment_target_unresolved');
-    }
+    const current = this.#readExactAssignmentWorker(parsed, options);
+    if (current.status !== 'ok') return current;
     this.#assignmentOwned.set(current.value.identity.id, current.value.identity);
     return {
       status: 'ok',
@@ -840,6 +811,12 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
       readonly command: string;
       readonly workspace?: 'active' | string;
       readonly terminalGoneRecovery?: Readonly<{ assignment: WorkerAssignment; worktreeId: string }>;
+      // Only the supervised numbered exact-retry admission supplies this pin.
+      // null means first retry placement, not permission to recover an unpinned pane.
+      readonly retryPlacement?: Readonly<{
+        terminalId: string; terminalGeneration: string; worktreeId: string;
+      }> | null;
+      readonly retryPredecessorTerminalId?: string;
     },
     options: RuntimeCallOptions = {},
   ): RuntimeResult<RuntimeWorker> {
@@ -850,10 +827,67 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
         resolveWakeSupervisorStateRoot({ env: this.#options.env }),
       )
       : null;
+    if (input.retryPlacement && (!ownershipPath || !input.workspace || input.workspace === 'active')) {
+      return runtimeFailure('spawn_worker', 'launch_retry_placement_unproven');
+    }
     if (ownershipPath) {
       const persisted = readLaunchTaskTerminalOwnership(ownershipPath);
       if (!persisted.ok) {
         return runtimeFailure('spawn_worker', 'launch_task_terminal_ownership_unreadable');
+      }
+      const pin = input.retryPlacement;
+      if (pin) {
+        const ownership = persisted.value;
+        const identity: RuntimeWorkerIdentity = { runtime: this.id, id: pin.terminalId, generation: pin.terminalGeneration };
+        if (!ownership || ownership.title !== input.title
+          || !sameRuntimeWorker(ownership.identity, identity)
+          || ownership.workspacePath !== input.workspace
+          || input.terminalGoneRecovery?.worktreeId !== pin.worktreeId
+          || input.retryPredecessorTerminalId === pin.terminalId) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_ownership_unproven');
+        }
+        const unique = readLaunchTaskTerminalOwnershipForIdentity(
+          resolveWakeSupervisorStateRoot({ env: this.#options.env }), identity,
+        );
+        if (!unique.ok || !unique.value || unique.value.title !== ownership.title
+          || !sameRuntimeWorker(unique.value.identity, identity)
+          || unique.value.workspacePath !== ownership.workspacePath) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_ownership_unproven');
+        }
+        const listed = this.#run<OrcaTerminalListResult>(['terminal', 'list'], options);
+        if (!listed.ok || !Array.isArray(listed.result?.terminals)
+          || listed.result.truncated !== false || listed.result.totalCount !== listed.result.terminals.length
+          || listed.result.terminals.some(row => !row.handle?.trim() || !row.worktreePath?.trim())) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_inventory_unproven');
+        }
+        const matches = listed.result.terminals.filter(row => row.handle === identity.id
+          || row.worktreeId === pin.worktreeId || row.worktreePath === ownership.workspacePath);
+        const exact = (row: OrcaTerminalSummary | undefined) => row
+          && row.handle === identity.id && row.incarnationId === identity.generation
+          && row.worktreeId === pin.worktreeId && row.worktreePath === ownership.workspacePath;
+        if (matches.length !== 1 || !exact(matches[0])) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_inventory_unproven');
+        }
+        const shown = this.#run<{ terminal?: OrcaTerminalSummary }>(
+          ['terminal', 'show', '--terminal', identity.id], options,
+        );
+        const terminal = shown.ok ? shown.result?.terminal : undefined;
+        if (!terminal || !exact(terminal) || terminal.status !== 'running'
+          || !terminal.command?.trim() || terminal.command.trim() !== input.command.trim()) {
+          return runtimeFailure('spawn_worker', 'launch_retry_placement_identity_or_executor_unproven');
+        }
+        // Title is mutable. The admitted pin and durable ownership record,
+        // complete census, native incarnation/tree and executor authorize only
+        // this pane, never a replacement and never an ownership-record rewrite.
+        this.#assignmentOwned.set(identity.id, identity);
+        this.#ownedForStop.set(identity.id, identity);
+        this.#stopWorkspace.set(identity.id, ownership.workspacePath);
+        return { status: 'ok', value: { identity, workspacePath: ownership.workspacePath,
+          title: terminal.title ?? null, provenance: 'internal' } };
+      }
+      if (input.retryPlacement === null && persisted.value
+        && persisted.value.identity.id !== input.retryPredecessorTerminalId) {
+        return runtimeFailure('spawn_worker', 'launch_retry_placement_missing');
       }
       if (persisted.value) {
         const ownership = persisted.value;
@@ -865,6 +899,9 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
           && sameRuntimeWorker(current.value.identity, ownership.identity)
           && current.value.title === ownership.title
           && current.value.workspacePath === ownership.workspacePath) {
+          if (input.retryPlacement === null) {
+            return runtimeFailure('spawn_worker', 'launch_retry_placement_missing');
+          }
           if (input.workspace && input.workspace !== 'active'
             && resolve(input.workspace) !== resolve(ownership.workspacePath)) {
             return runtimeFailure('spawn_worker', 'launch_task_terminal_workspace_mismatch');
@@ -899,18 +936,22 @@ export class OrcaTaskRuntimeAdapter extends OrcaRuntimeAdapter {
           if (!terminal || String(terminal.handle ?? '').trim() !== ownership.identity.id
             || typeof terminal.title !== 'string' || !terminal.title.trim()
             || typeof terminal.worktreePath !== 'string' || !terminal.worktreePath.trim()
-            || (terminal.title === ownership.title
-              && resolve(terminal.worktreePath) === resolve(ownership.workspacePath))) {
+            || (resolve(terminal.worktreePath) === resolve(ownership.workspacePath)
+              && (terminal.title === ownership.title
+                || typeof terminal.incarnationId !== 'string' || !terminal.incarnationId.trim()
+                || terminal.incarnationId === ownership.identity.generation))) {
             return runtimeFailure('spawn_worker', 'launch_task_terminal_identity_unproven');
           }
         }
-        // The old owner is provably gone or changed title/worktree. Do not
-        // reuse/send to it; check for a current title owner and spawn anew.
+        // The old owner is provably gone or its handle was reassigned.
+        // A title repaint alone is never disappearance. Do not send to the
+        // old owner; check for a current title owner before first placement.
 
       }
       const existingWorkers = super.listWorkers({ workspace: input.workspace ?? 'active' }, options);
       if (existingWorkers.status !== 'ok') return existingWorkers;
-      if (existingWorkers.value.some((worker) => worker.title === input.title)) {
+      if ((input.retryPlacement === null && existingWorkers.value.length !== 0)
+        || existingWorkers.value.some((worker) => worker.title === input.title)) {
         return runtimeFailure('spawn_worker', 'launch_task_terminal_existing_owner_unproven');
       }
     }
