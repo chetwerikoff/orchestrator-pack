@@ -10333,9 +10333,10 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
     'case-different', 'substring', 'missing-completion', 'wrong-run', 'incomplete-task-census',
     'incomplete-worker-census', 'live-successor', 'unknown-exit', 'conflicting-dispatch',
     'foreign-key', 'pending-mutation', 'pending-request', 'placement-retained', 'eperm',
-    'owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift', 'native-drift', 'pr-head-drift',
+    'owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift', 'native-drift', 'pr-head-drift', 'pr-head-drift-during-final-history',
     'worker-not-failed', 'worker-not-exited', 'not-exact-worker', 'worker-count-conflict', 'owned',
-    'snake-case', 'matching-aliases', 'camel-no-resource',
+    'snake-case', 'matching-aliases', 'camel-no-resource', 'resource-matching',
+    'resource-handle-conflict', 'resource-dispatch-conflict',
     'camel-handle-conflict', 'camel-dispatch-conflict', 'camel-task-conflict', 'camel-run-conflict', 'camel-worktree-conflict',
     'dual-handle-camel-conflict', 'dual-handle-snake-conflict', 'dual-dispatch-camel-conflict', 'dual-dispatch-snake-conflict',
     'dual-task-conflict', 'dual-run-conflict', 'dual-worktree-camel-conflict', 'dual-worktree-snake-conflict',
@@ -10403,6 +10404,7 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
         : mode === 'substring' ? 'not cancelled' : 'cancelled';
       let freshExists = false, creates = 0, placements = 0, starts = 0, spawned = 0, changed = false;
       let interrupted = false, workerShowReads = 0, baseReads = 0;
+      let headDriftedDuringFinalHistory = false;
       const newWorker = { ...worker, workspacePath: newPath };
       const dispatch = { id: oldDispatch, task_id: oldTask, run_id: 'run-1', status: 'failed' };
       // Native worktree identity is independent of both the canonical new
@@ -10430,6 +10432,11 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
             return ok({ dispatch: mode === 'conflicting-dispatch' ? { ...dispatch, id: 'different-dispatch' } : dispatch });
           case 'worker-show': {
             workerShowReads++;
+            // Advance the PR inside the native cancellation proof after placement,
+            // not on a PR read or during an earlier pre-create census.
+            if (mode === 'pr-head-drift-during-final-history' && placements > 0) {
+              headDriftedDuringFinalHistory = true;
+            }
             if (!changed && ['owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift'].includes(mode)) {
               changed = true;
               const state = readWorkerAssignmentStore(file)!;
@@ -10476,7 +10483,12 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
                 : mode === 'native-drift' && workerShowReads >= 3 ? 'live' : 'exited', exactWorker: mode !== 'not-exact-worker' },
               terminal: { handle: 'old-handle', incarnationId: 'old-incarnation', worktreePath: oldPath },
               ...(['camel-no-resource', 'dual-worktree-no-resource-conflict'].includes(mode) ? {} : {
-                terminalResource: { terminalHandle: 'old-handle', worktreeId: oldWorktreeId, ownerDispatchId: oldDispatch },
+                terminalResource: {
+                  terminalHandle: mode === 'resource-handle-conflict' ? 'foreign-handle' : 'old-handle',
+                  worktreeId: oldWorktreeId, ownerDispatchId: oldDispatch,
+                  ...(['resource-matching', 'resource-handle-conflict', 'resource-dispatch-conflict'].includes(mode)
+                    ? { dispatchId: mode === 'resource-dispatch-conflict' ? 'foreign-dispatch' : oldDispatch } : {}),
+                },
               }) });
           }
           case 'task-create':
@@ -10511,7 +10523,7 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
           // The unique old PR is a seed, never an authorization to reuse its dirty checkout.
           baseReads++;
           return { status: 'ok', value: { prNumber: 8, branch: 'old-pr',
-            head: (mode === 'pr-head-drift' && baseReads > 1 ? 'b' : 'a').repeat(40) } };
+            head: ((mode === 'pr-head-drift' && baseReads > 1) || headDriftedDuringFinalHistory ? 'b' : 'a').repeat(40) } };
         },
         observeDispatch: async task => ({ status: 'ok', value: task === oldTask
           ? { kind: 'present', dispatchId: oldDispatch, status: 'failed' }
@@ -10540,7 +10552,7 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
         worktreeName: key.worktreeName, managerBrief: 'separately authorized fresh brief',
         env: { ...profileEnv(), OPK_BASE_DIR: root } };
       const success = ['cancelled', 'crash-after-retirement', 'crash-after-create',
-        'snake-case', 'matching-aliases', 'camel-no-resource'].includes(mode);
+        'snake-case', 'matching-aliases', 'camel-no-resource', 'resource-matching'].includes(mode);
       if (mode.startsWith('crash-')) {
         await expect(runSupervisedTaskLaunchAssistant(launch, dependencies)).rejects.toThrow('synthetic crash');
         markDead();
@@ -10553,13 +10565,18 @@ describe('Issue #2989 cancelled orphan retirement and fresh numbered admission',
         const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
         expect(again.outcome, JSON.stringify(again)).toBe('ready');
         expect([creates, placements, spawned, starts]).toEqual([1, 1, 1, 1]);
-      } else if (mode === 'pr-head-drift') {
+      } else if (mode === 'pr-head-drift' || mode === 'pr-head-drift-during-final-history') {
+        if (mode === 'pr-head-drift-during-final-history') expect(headDriftedDuringFinalHistory).toBe(true);
         expect(result).toMatchObject({ observedCause: 'fresh_pr_head_changed' });
         expect([creates, placements, spawned, starts]).toEqual([1, 1, 0, 0]);
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBe(newTask);
       } else {
         expect([creates, placements, spawned, starts]).toEqual([0, 0, 0, 0]);
         expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBe(mode === 'native-drift' ? undefined : oldTask);
+        if (mode === 'resource-handle-conflict' || mode === 'resource-dispatch-conflict') {
+          expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toEqual(oldIntent);
+          expect(currentWorkerAssignment(file, 1479)).toBeFalsy();
+        }
         if (mode === 'owned') expect(retry).toHaveBeenCalledTimes(1);
         if (mode === 'eperm') expect(calls).toEqual([]);
         if (mode === 'intent-drift') expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.pendingMutation).toBe('worker-start');

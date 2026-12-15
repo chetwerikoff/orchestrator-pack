@@ -2405,6 +2405,9 @@ async function runLaunch(
   }
 
   if (freshManagerBase !== undefined) {
+    // Finish the native history census before observing the final PR head.
+    const history = await revalidateCancelledHistory(taskId);
+    if (history.status !== 'ok') return continued(input, 'dispatch_admission_final', history, resources, startedAtMs, timings, deps.now);
     const admission = await observeFreshManagerAdmission();
     if (admission.status !== 'ok') return continued(input, 'dispatch_admission_final', admission, resources, startedAtMs, timings, deps.now);
     if (admission.value?.prNumber !== freshManagerBase?.prNumber
@@ -2414,8 +2417,6 @@ async function runLaunch(
         nextAction: { kind: 'reconcile_worktree_setup', note: 'reconcile the changed exact Issue-closing PR/head; preserve the created Task/worktree and do not spawn a terminal on the stale placement' },
       }, resources, startedAtMs, timings, deps.now);
     }
-    const history = await revalidateCancelledHistory(taskId);
-    if (history.status !== 'ok') return continued(input, 'dispatch_admission_final', history, resources, startedAtMs, timings, deps.now);
   }
 
   if (!claimCurrent()) return continued(input, 'dispatch_admission_final', intentRefusal('assignment_stale'), resources, startedAtMs, timings, deps.now);
@@ -3416,6 +3417,8 @@ async function observeCancelledLaunchExit(
       || (worker.worktree_id !== undefined && worker.worktree_id !== resource.worktreeId)))
     || (matches[0]!.agentTerminalHandle != null && matches[0]!.agentTerminalHandle !== handle)
     || (resource?.ownerDispatchId != null && resource.ownerDispatchId !== dispatchId)
+    || (resource?.dispatchId !== undefined && resource.dispatchId !== dispatchId)
+    || (resource?.terminalHandle !== undefined && resource.terminalHandle !== handle)
     || rows.some(row => row.dispatchId !== dispatchId && row.agentTerminalHandle === handle
       && !TERMINAL_DISPATCH_STATES.includes(text(row.dispatchStatus).toLowerCase()))) return null;
   return { taskId, dispatchId };
