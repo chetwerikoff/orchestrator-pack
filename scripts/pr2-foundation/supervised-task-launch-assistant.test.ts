@@ -4089,7 +4089,7 @@ The words Firefighter universal appear here only as prose.`;
     });
     expect(spawns).toBe(0); expect(starts).toBe(0);
     if (result.outcome !== 'continue') throw new Error('expected refusal');
-    expect(result.nextAction.note).toMatch(/coordinator must supply.*separately authorized new --task.*unique worktree name/u);
+    expect(result.nextAction.note).toMatch(/coordinator must supply.*separately authorized new --task.*canonical numbered --worktree-name opk-orchestrator-pack-1479-worker\./u);
     expect(result.nextAction.note).not.toContain('original Run');
     expect(result.nextAction.note).toMatch(/one open same-repository Issue-closing PR/u);
     expect(result.nextAction.command).toBeUndefined();
@@ -10324,6 +10324,270 @@ describe('Class A AC1 partial launch reuses identity — Task-create and live as
       expect(result).toEqual({ status: 'ok',
         value: kind === 'task_title-match' ? [{ taskId: 'task-1', status: 'ready' }] : [] });
     });
+});
+
+
+describe('Issue #2989 cancelled orphan retirement and fresh numbered admission', () => {
+  it.each([
+    'cancelled', 'crash-after-retirement', 'crash-after-create', 'failed', 'absent-result', 'ambiguous-result',
+    'case-different', 'substring', 'missing-completion', 'wrong-run', 'incomplete-task-census',
+    'incomplete-worker-census', 'live-successor', 'unknown-exit', 'conflicting-dispatch',
+    'foreign-key', 'pending-mutation', 'pending-request', 'placement-retained', 'eperm',
+    'owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift', 'native-drift', 'pr-head-drift', 'pr-head-drift-during-final-history',
+    'worker-not-failed', 'worker-not-exited', 'not-exact-worker', 'worker-count-conflict', 'owned',
+    'snake-case', 'matching-aliases', 'camel-no-resource', 'resource-matching',
+    'resource-handle-conflict', 'resource-dispatch-conflict',
+    'camel-handle-conflict', 'camel-dispatch-conflict', 'camel-task-conflict', 'camel-run-conflict', 'camel-worktree-conflict',
+    'dual-handle-camel-conflict', 'dual-handle-snake-conflict', 'dual-dispatch-camel-conflict', 'dual-dispatch-snake-conflict',
+    'dual-task-conflict', 'dual-run-conflict', 'dual-worktree-camel-conflict', 'dual-worktree-snake-conflict',
+    'dual-worktree-no-resource-conflict', 'null-handle-alias',
+  ] as const)('uses only exact settled unowned cancellation: %s', async (mode) => {
+    const root = mkdtempSync(join(tmpdir(), 'opk-2989-'));
+    const key = numberedLaunchIdentity('orchestrator-pack', 'chetwerikoff/orchestrator-pack', 1479, 'manager');
+    const file = resolveWorkerAssignmentStorePath(key.projectId, { OPK_BASE_DIR: root });
+    const oldPath = join(root, 'retained-different-checkout');
+    const newPath = join(root, key.worktreeName);
+    mkdirSync(oldPath, { recursive: true });
+    const dirty = join(oldPath, 'dirty.txt');
+    writeFileSync(dirty, 'preserve exactly');
+    const oldTask = 'synthetic-old-task', oldDispatch = 'synthetic-old-dispatch', newTask = 'synthetic-new-task';
+    const newDispatch = 'dispatch-1', deadPid = 2147483647;
+    const kill = process.kill.bind(process);
+    const probe = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === deadPid) throw Object.assign(new Error('synthetic owner probe'), { code: mode === 'eperm' ? 'EPERM' : 'ESRCH' });
+      return kill(pid, signal);
+    });
+    try {
+      const unrelated = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+        issueNumber: 1480, taskId: 'unrelated-task', bindingKey: 'unrelated-dispatch', role: 'worker', kind: 'local', provider: 'orca' });
+      if (!unrelated.ok) throw new Error(unrelated.reason);
+      const other = await acquireWorkerLaunchIntent(file, numberedLaunchIdentity(key.projectId, key.repository, 1481, 'manager'));
+      if (!other.ok) throw new Error(other.reason);
+      const otherSaved = await updateWorkerLaunchIntent(file, other.intent, {
+        taskId: 'unrelated-pending-task', runId: 'unrelated-run', pendingMutation: 'worktree-create',
+      });
+      if (!otherSaved.ok) throw new Error(otherSaved.reason);
+      const first = await acquireWorkerLaunchIntent(file, mode === 'foreign-key' ? { ...key, worktreeName: 'foreign-name' } : key);
+      if (!first.ok) throw new Error(first.reason);
+      const saved = await updateWorkerLaunchIntent(file, first.intent, {
+        taskId: oldTask, runId: 'run-1',
+        ...(mode === 'pending-mutation' ? { pendingMutation: 'worker-start' as const } : {}),
+        ...(mode === 'pending-request' ? { request: { mutation: 'worker-start' as const, id: 'unresolved-request' } } : {}),
+        ...(mode === 'placement-retained' ? { worktreePath: oldPath } : {}),
+      });
+      if (!saved.ok) throw new Error(saved.reason);
+      const markDead = () => {
+        const state = readWorkerAssignmentStore(file)!;
+        const intent = state.launchIntents!['1479']!;
+        writeFileSync(file, JSON.stringify({ ...state, launchIntents: { ...state.launchIntents,
+          '1479': { ...intent, owner: { ...intent.owner, pid: deadPid } } } }));
+      };
+      markDead();
+      const oldIntent = readWorkerAssignmentStore(file)!.launchIntents!['1479']!;
+      if (mode === 'owned') {
+        // An exact existing assignment remains the owner of a failed retry.
+        const state = readWorkerAssignmentStore(file)!;
+        const intents = { ...state.launchIntents };
+        delete intents['1479'];
+        writeFileSync(file, JSON.stringify({ ...state, launchIntents: intents }));
+        const published = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+          issueNumber: 1479, taskId: oldTask, bindingKey: oldDispatch, kind: 'local', provider: 'orca', role: key.role });
+        if (!published.ok) throw new Error(published.reason);
+        const claim = await acquireWorkerLaunchIntent(file, key);
+        if (!claim.ok) throw new Error(claim.reason);
+        const updated = await updateWorkerLaunchIntent(file, claim.intent, { taskId: oldTask, runId: 'run-1' });
+        if (!updated.ok) throw new Error(updated.reason);
+        markDead();
+      }
+      const resultValue: unknown = mode === 'failed' ? 'failed' : mode === 'absent-result' ? undefined
+        : mode === 'ambiguous-result' ? ['cancelled', 'failed'] : mode === 'case-different' ? 'Cancelled'
+        : mode === 'substring' ? 'not cancelled' : 'cancelled';
+      let freshExists = false, creates = 0, placements = 0, starts = 0, spawned = 0, changed = false;
+      let interrupted = false, workerShowReads = 0, baseReads = 0;
+      let headDriftedDuringFinalHistory = false;
+      const newWorker = { ...worker, workspacePath: newPath };
+      const dispatch = { id: oldDispatch, task_id: oldTask, run_id: 'run-1', status: 'failed' };
+      // Native worktree identity is independent of both the canonical new
+      // worktreeName and the historical checkout basename.
+      const oldWorktreeId = 'synthetic-repo::native-old-id';
+      const calls: string[][] = [];
+      const execute = async (argv: readonly string[]) => {
+        calls.push([...argv]);
+        const ok = (result: Record<string, unknown>) => ({ ok: true, stdout: okEnvelope(result) });
+        switch (argv[2]) {
+          case 'task-list': {
+            const tasks = [{ run_id: mode === 'wrong-run' ? 'foreign-run' : 'run-1', id: oldTask,
+              task_title: key.taskTitle, status: 'failed', result: resultValue,
+              ...(mode !== 'missing-completion' ? { completed_at: '2026-01-01T00:00:00Z' } : {}) }];
+            return ok({ tasks: [...tasks, ...(freshExists ? [{ run_id: 'run-1', id: newTask, task_title: key.taskTitle, status: 'ready' }] : [])],
+              truncated: mode === 'incomplete-task-census' });
+          }
+          case 'worker-list':
+            return ok({ workers: [
+              { taskId: oldTask, dispatchId: oldDispatch, dispatchStatus: 'failed', agentTerminalHandle: 'old-handle' },
+              ...(mode === 'live-successor' ? [{ taskId: oldTask, dispatchId: 'other-dispatch', dispatchStatus: 'running' }] : []),
+            ], page: { hasMore: mode === 'incomplete-worker-census' },
+              ...(mode === 'worker-count-conflict' ? { totalCount: 2 } : {}) });
+          case 'dispatch-show':
+            return ok({ dispatch: mode === 'conflicting-dispatch' ? { ...dispatch, id: 'different-dispatch' } : dispatch });
+          case 'worker-show': {
+            workerShowReads++;
+            // Advance the PR inside the native cancellation proof after placement,
+            // not on a PR read or during an earlier pre-create census.
+            if (mode === 'pr-head-drift-during-final-history' && placements > 0) {
+              headDriftedDuringFinalHistory = true;
+            }
+            if (!changed && ['owner-drift', 'intent-drift', 'assignment-drift', 'issue-assignment-drift'].includes(mode)) {
+              changed = true;
+              const state = readWorkerAssignmentStore(file)!;
+              if (mode === 'owner-drift' || mode === 'intent-drift') {
+                writeFileSync(file, JSON.stringify({ ...state, launchIntents: { ...state.launchIntents,
+                  '1479': mode === 'owner-drift' ? { ...oldIntent, owner: { ...oldIntent.owner, nonce: 'other-owner' } }
+                    : { ...oldIntent, pendingMutation: 'worker-start' } } }));
+              } else if (mode === 'issue-assignment-drift') {
+                const competitor = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+                  issueNumber: 1482, taskId: 'competing-task', bindingKey: 'competing-dispatch', kind: 'local', provider: 'orca', role: key.role });
+                if (!competitor.ok) throw new Error(competitor.reason);
+                const now = readWorkerAssignmentStore(file)!;
+                writeFileSync(file, JSON.stringify({ ...now, assignments: Object.fromEntries(Object.entries(now.assignments)
+                  .map(([k, row]) => [k, row.taskId === 'competing-task' ? { ...row, issueNumber: 1479 } : row])) }));
+              } else {
+                // Inject an issue-less competing assignment through the real
+                // publisher while the read-only native proof is in flight.
+                const assigned = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+                  taskId: oldTask, bindingKey: oldDispatch, kind: 'local', provider: 'orca', role: key.role });
+                expect(assigned.ok).toBe(true);
+              }
+            }
+            const camel = {
+              agentTerminalHandle: ['camel-handle-conflict', 'dual-handle-camel-conflict'].includes(mode) ? 'foreign-handle' : 'old-handle',
+              dispatchId: ['camel-dispatch-conflict', 'dual-dispatch-camel-conflict'].includes(mode) ? 'foreign-dispatch' : oldDispatch,
+              worktreeId: ['camel-worktree-conflict', 'dual-worktree-camel-conflict'].includes(mode) ? 'foreign-worktree' : oldWorktreeId,
+              ...(mode === 'camel-task-conflict' ? { taskId: 'foreign-task' } : {}),
+              ...(mode === 'camel-run-conflict' ? { runId: 'foreign-run' } : {}),
+              ...(mode === 'dual-task-conflict' ? { taskId: oldTask } : {}),
+              ...(mode === 'dual-run-conflict' ? { runId: 'run-1' } : {}),
+            };
+            const snake = {
+              agent_terminal_handle: mode === 'null-handle-alias' ? null : mode === 'dual-handle-snake-conflict' ? 'foreign-handle' : 'old-handle',
+              dispatch_id: mode === 'dual-dispatch-snake-conflict' ? 'foreign-dispatch' : oldDispatch,
+              task_id: mode === 'dual-task-conflict' ? 'foreign-task' : oldTask,
+              run_id: mode === 'dual-run-conflict' ? 'foreign-run' : 'run-1',
+              worktree_id: ['dual-worktree-snake-conflict', 'dual-worktree-no-resource-conflict'].includes(mode) ? 'foreign-worktree' : oldWorktreeId,
+            };
+            return ok({ dispatch, worker: { state: mode === 'worker-not-failed' ? 'running' : 'failed',
+              stage: mode === 'worker-not-exited' ? 'process_running' : 'process_exited',
+              ...(mode === 'snake-case' ? {} : camel),
+              ...(mode === 'snake-case' || mode === 'matching-aliases' || mode.startsWith('dual-') || mode === 'null-handle-alias' ? snake : {}) },
+              observation: { status: mode === 'unknown-exit' ? 'unknown'
+                : mode === 'native-drift' && workerShowReads >= 3 ? 'live' : 'exited', exactWorker: mode !== 'not-exact-worker' },
+              terminal: { handle: 'old-handle', incarnationId: 'old-incarnation', worktreePath: oldPath },
+              ...(['camel-no-resource', 'dual-worktree-no-resource-conflict'].includes(mode) ? {} : {
+                terminalResource: {
+                  terminalHandle: mode === 'resource-handle-conflict' ? 'foreign-handle' : 'old-handle',
+                  worktreeId: oldWorktreeId, ownerDispatchId: oldDispatch,
+                  ...(['resource-matching', 'resource-handle-conflict', 'resource-dispatch-conflict'].includes(mode)
+                    ? { dispatchId: mode === 'resource-dispatch-conflict' ? 'foreign-dispatch' : oldDispatch } : {}),
+                },
+              }) });
+          }
+          case 'task-create':
+            creates++;
+            expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toMatchObject({ runId: 'run-1', pendingMutation: 'task-create' });
+            expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBeUndefined();
+            freshExists = true;
+            if (mode === 'crash-after-create' && !interrupted) {
+              interrupted = true;
+              throw new Error('synthetic crash after native create');
+            }
+            return ok({ task: { id: newTask, title: key.taskTitle, status: 'ready' } });
+          default: throw new Error('unexpected native effect: ' + argv.join(' '));
+        }
+      };
+      const adapter = runtimeAdapter({ worker: newWorker, onSpawn: () => { spawned++; } });
+      Object.defineProperty(adapter, 'observeAssignmentLifecycle', { value: () => ({ status: 'ok', value: { kind: 'active', worker: newWorker } }) });
+      const retry = vi.fn(async () => ({ status: 'continue', cause: 'synthetic_owned_retry', actor: 'orchestrator',
+        nextAction: { kind: 'reconcile_dispatch', note: 'owned retry' } }) as const);
+      const dependencies: LaunchDependencies = {
+        ...deps({ adapter }),
+        assignmentStoreFile: file,
+        readCurrentAssignment: issue => observeSelectedIssueAssignment(file, issue, key.projectId, key.repository),
+        observeKeyedTasks: (run, title) => observeKeyedLaunchTasksWithOrca(run, title, execute),
+        createManagerTask: (run, brief, options) => createManagerTaskWithOrca(run, brief, execute, options),
+        observeFreshManagerBase: async () => {
+          if (mode === 'crash-after-retirement' && !interrupted) {
+            interrupted = true;
+            expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBeUndefined();
+            throw new Error('synthetic crash after retirement');
+          }
+          // The unique old PR is a seed, never an authorization to reuse its dirty checkout.
+          baseReads++;
+          return { status: 'ok', value: { prNumber: 8, branch: 'old-pr',
+            head: ((mode === 'pr-head-drift' && baseReads > 1) || headDriftedDuringFinalHistory ? 'b' : 'a').repeat(40) } };
+        },
+        observeDispatch: async task => ({ status: 'ok', value: task === oldTask
+          ? { kind: 'present', dispatchId: oldDispatch, status: 'failed' }
+          : currentWorkerAssignment(file, 1479) ? { kind: 'present', dispatchId: newDispatch, status: 'ready' } : { kind: 'absent' } }),
+        prepareOwnedExactRetry: retry,
+        resolveRestoreWorktree: async () => ({ status: 'ok', value: { id: 'repo::new', path: newPath } }),
+        prepareWorktree: async request => {
+          expect(request.taskId).toBe(newTask);
+          expect(request.worktreeName).toBe(key.worktreeName);
+          expect((await request.beforeWorktreeCreate!()).status).toBe('ok');
+          placements++;
+          mkdirSync(newPath, { recursive: true });
+          return { status: 'ok', value: { id: 'repo::new', selector: 'id:repo::new', path: newPath,
+            setupWitness: 'same_invocation_complete' } };
+        },
+        runSupervisedStart: async request => {
+          starts++;
+          const assigned = await publishCurrentWorkerAssignment({ file, projectId: key.projectId, repository: key.repository,
+            issueNumber: 1479, taskId: newTask, bindingKey: newDispatch, role: key.role, kind: 'local', provider: 'orca',
+            launchIntent: request.launchIntent });
+          if (!assigned.ok) throw new Error(assigned.reason);
+          return { ...readyStart(newTask), assignment: assigned.assignment };
+        },
+      };
+      const launch = { ...launchInput('manager'), taskId: undefined, worktreeSelector: undefined,
+        worktreeName: key.worktreeName, managerBrief: 'separately authorized fresh brief',
+        env: { ...profileEnv(), OPK_BASE_DIR: root } };
+      const success = ['cancelled', 'crash-after-retirement', 'crash-after-create',
+        'snake-case', 'matching-aliases', 'camel-no-resource', 'resource-matching'].includes(mode);
+      if (mode.startsWith('crash-')) {
+        await expect(runSupervisedTaskLaunchAssistant(launch, dependencies)).rejects.toThrow('synthetic crash');
+        markDead();
+      }
+      const result = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+      expect(result.outcome, JSON.stringify(result)).toBe(success ? 'ready' : 'continue');
+      if (success) {
+        expect(currentWorkerAssignment(file, 1479)).toMatchObject({ taskId: newTask, bindingKey: newDispatch });
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toBeUndefined();
+        const again = await runSupervisedTaskLaunchAssistant(launch, dependencies);
+        expect(again.outcome, JSON.stringify(again)).toBe('ready');
+        expect([creates, placements, spawned, starts]).toEqual([1, 1, 1, 1]);
+      } else if (mode === 'pr-head-drift' || mode === 'pr-head-drift-during-final-history') {
+        if (mode === 'pr-head-drift-during-final-history') expect(headDriftedDuringFinalHistory).toBe(true);
+        expect(result).toMatchObject({ observedCause: 'fresh_pr_head_changed' });
+        expect([creates, placements, spawned, starts]).toEqual([1, 1, 0, 0]);
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBe(newTask);
+      } else {
+        expect([creates, placements, spawned, starts]).toEqual([0, 0, 0, 0]);
+        expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.taskId).toBe(mode === 'native-drift' ? undefined : oldTask);
+        if (mode === 'resource-handle-conflict' || mode === 'resource-dispatch-conflict') {
+          expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']).toEqual(oldIntent);
+          expect(currentWorkerAssignment(file, 1479)).toBeFalsy();
+        }
+        if (mode === 'owned') expect(retry).toHaveBeenCalledTimes(1);
+        if (mode === 'eperm') expect(calls).toEqual([]);
+        if (mode === 'intent-drift') expect(readWorkerAssignmentStore(file)?.launchIntents?.['1479']?.pendingMutation).toBe('worker-start');
+        if (mode === 'issue-assignment-drift') expect(currentWorkerAssignment(file, 1479)?.taskId).toBe('competing-task');
+      }
+      expect(currentWorkerAssignment(file, 1480)).toEqual(unrelated.assignment);
+      expect(readWorkerAssignmentStore(file)?.launchIntents?.['1481']).toEqual(otherSaved.intent);
+      expect(readFileSync(dirty, 'utf8')).toBe('preserve exactly');
+      expect(calls.every(args => ['task-list', 'worker-list', 'dispatch-show', 'worker-show', 'task-create'].includes(args[2]!))).toBe(true);
+    } finally { probe.mockRestore(); rmSync(root, { recursive: true, force: true }); }
+  }, 20_000);
 });
 
 describe('Class A AC1 partial launch reuses identity — committed start before publication', () => {

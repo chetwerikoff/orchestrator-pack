@@ -819,8 +819,58 @@ export async function migrateWorkerAssignmentStoreIfNeeded(file: string): Promis
 // waiting). Release the non-reentrant lock before any owner wait/native effect.
 const LAUNCH_STORE_ATTEMPTS = 10;
 
+/** Native cancellation and exact terminal-exit evidence, obtained by the launch census. */
+export interface SettledCancelledLaunchTask {
+  readonly taskId: string;
+  readonly dispatchId: string;
+}
+
+/** Historical cancellation is not sufficient while any durable owner remains. */
+export function cancelledLaunchHistoryUnowned(
+  store: WorkerAssignmentStore, proof: SettledCancelledLaunchTask, except?: WorkerLaunchIntent,
+): boolean {
+  return Boolean(proof.taskId && proof.dispatchId)
+    && !Object.values(store.assignments).some(row => row.taskId === proof.taskId || row.bindingKey === proof.dispatchId)
+    && store.operatorPrimary?.taskId !== proof.taskId && store.operatorPrimary?.bindingKey !== proof.dispatchId
+    && !Object.values(store.launchIntents ?? {}).some(intent =>
+      !(except && sameLaunchOwner(intent, except))
+      && (intent.taskId === proof.taskId || intent.recoveryPredecessor?.bindingKey === proof.dispatchId
+        || intent.providerRetry?.dispatchId === proof.dispatchId || intent.startPlacement?.retryOf === proof.dispatchId));
+}
+
+function exactDeadOrphan(
+  store: WorkerAssignmentStore, key: WorkerLaunchKey, runId: string, intent: WorkerLaunchIntent,
+): boolean {
+  return sameLaunchKey(intent, key) && intent.runId === runId && Boolean(runId && intent.taskId)
+    && launchOwnerProvenDead(intent)
+    && !intent.worktreePath && !intent.pendingMutation && !intent.request && !intent.startPlacement
+    && !intent.providerRetry && !intent.recoveryPredecessor
+    // The numbered producer also carries taskTitle. Unknown extra persisted
+    // fields must not be discarded as though they could not describe effects.
+    && Object.keys(intent).every(field => [
+      'projectId', 'repository', 'issueNumber', 'role', 'worktreeName', 'taskTitle', 'owner', 'runId', 'taskId',
+    ].includes(field))
+    && (!('taskTitle' in intent) || intent.taskTitle === `opk:${key.projectId}#${key.issueNumber}:${key.role}`)
+    && operatorPrimaryStoreMatchesProject(store, key)
+    && Object.values(store.launchIntents ?? {}).every(row => row.projectId === key.projectId && row.repository === key.repository)
+    && !Object.values(store.assignments).some(row => row.issueNumber === key.issueNumber || row.taskId === intent.taskId)
+    && store.operatorPrimary?.taskId !== intent.taskId
+    && !Object.values(store.launchIntents ?? {}).some(row => row.issueNumber !== key.issueNumber && row.taskId === intent.taskId);
+}
+
+/** Read-only eligibility, before any native proof or owner takeover. Rechecked
+ * against the entire exact intent under the publication lock on acquisition. */
+export function readDeadUnownedWorkerLaunchIntent(
+  file: string, key: WorkerLaunchKey, runId: string,
+): WorkerLaunchIntent | null {
+  const store = readWorkerAssignmentStore(file);
+  const intent = store?.launchIntents?.[launchIssueKey(key.issueNumber)];
+  return store && intent && exactDeadOrphan(store, key, runId, intent) ? intent : null;
+}
+
 export async function acquireWorkerLaunchIntent(
   file: string, key: WorkerLaunchKey,
+  settled?: { readonly expected: WorkerLaunchIntent; readonly proof: SettledCancelledLaunchTask },
 ): Promise<WorkerLaunchIntentResult> {
   if (!validLaunchKey(key)) return { ok: false, reason: 'launch_identity_invalid' };
   const issueKey = launchIssueKey(key.issueNumber);
@@ -840,14 +890,23 @@ export async function acquireWorkerLaunchIntent(
         if (existing && !launchOwnerProvenDead(existing)) return { ok: false, reason: 'assignment_store_busy' };
         // A dead competing-role claim is not proof that its native effects are absent.
         if (existing && !sameLaunchKey(existing, key)) return { ok: false, reason: 'launch_intent_conflict' };
+        // Retire and acquire the fresh numbered claim in one atomic store
+        // replacement. A crash leaves either the old exact claim or a pristine
+        // claim; never an unlocked gap or a second durable history ledger.
+        if (settled && (!existing || JSON.stringify(existing) !== JSON.stringify(settled.expected)
+          || settled.proof.taskId !== existing.taskId
+          || !exactDeadOrphan(store, key, settled.expected.runId ?? '', existing)
+          || !cancelledLaunchHistoryUnowned(store, settled.proof, existing))) {
+          return { ok: false, reason: 'assignment_stale' };
+        }
         const intent: WorkerLaunchIntent = {
-          ...(existing ?? key),
+          ...(settled ? key : existing ?? key),
           owner: { pid: process.pid, nonce: randomUUID(), acquiredAt: Date.now() },
         };
         const next = { ...store, revision: store.revision + 1,
           launchIntents: { ...store.launchIntents, [issueKey]: intent } };
         return atomicReplaceReadBack(file, next)
-          ? { ok: true, intent, recovered: Boolean(existing) }
+          ? { ok: true, intent, recovered: Boolean(existing && !settled) }
           : { ok: false, reason: 'launch_intent_write_failed' };
       });
     } catch (error) {
@@ -874,6 +933,7 @@ export async function updateWorkerLaunchIntent(
     readonly providerRetry?: WorkerLaunchIntent['providerRetry'];
     readonly recoveryPredecessor?: WorkerLaunchIntent['recoveryPredecessor'];
   },
+  excludedHistory: readonly SettledCancelledLaunchTask[] = [],
 ): Promise<WorkerLaunchIntentResult> {
   try {
     return await withCrashRecoverableFileLock<WorkerLaunchIntentResult>(file + '.lock', LAUNCH_STORE_ATTEMPTS, () => {
@@ -883,6 +943,12 @@ export async function updateWorkerLaunchIntent(
       const key = launchIssueKey(expected.issueNumber);
       const current = store.launchIntents?.[key];
       if (!current || expected.owner.pid !== process.pid || !sameLaunchOwner(current, expected)) {
+        return { ok: false, reason: 'assignment_stale' };
+      }
+      if (excludedHistory.length && (JSON.stringify(current) !== JSON.stringify(expected)
+        || excludedHistory.some(proof => !cancelledLaunchHistoryUnowned(store, proof))
+        || (observation.pendingMutation === 'task-create'
+          && Object.values(store.assignments).some(row => row.issueNumber === current.issueNumber)))) {
         return { ok: false, reason: 'assignment_stale' };
       }
       if ((current.runId && Object.hasOwn(observation, 'runId') && observation.runId !== current.runId)
