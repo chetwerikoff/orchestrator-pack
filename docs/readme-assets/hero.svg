@@ -96,8 +96,8 @@
 
     <text x="0" y="208" fill="#71717a" font-size="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="1.4">TASK CREATION</text>
     <text x="0" y="236" fill="#e4e4e7" font-size="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">BRIEF  &gt;  GPT AUTHOR  &gt;  INDEPENDENT REVIEWS</text>
-    <text x="0" y="260" fill="#e4e4e7" font-size="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">DISPOSITION  &gt;  TERMINAL REVIEW  &gt;  ACCEPTED ISSUE</text>
-    <text x="0" y="284" fill="#71717a" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">tiered topology · substantive floor · live GitHub authority</text>
+    <text x="0" y="260" fill="#e4e4e7" font-size="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">DISPOSITIONS + FLOOR  &gt;  ACCEPTED ISSUE</text>
+    <text x="0" y="284" fill="#71717a" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">T1/T2: final GPT · T3: Claude lens · live GitHub authority</text>
 
     <line x1="0" y1="310" x2="524" y2="310" stroke="#3f3f46"/>
 

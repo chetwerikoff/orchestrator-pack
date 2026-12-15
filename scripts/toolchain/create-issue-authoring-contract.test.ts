@@ -210,8 +210,10 @@ describe('Issue #2315 comment-based review and acceptance contract', () => {
     expect(normalizedSkill).toContain('rejected with a substantive reason');
   });
 
-  it('runs the substantive floor on the live body before terminal review', () => {
-    expect(normalizedSkill).toContain('Immediately before sending the terminal review');
+  it('runs the substantive floor on the live body at the tier-specific boundary', () => {
+    expect(normalizedSkill).toContain('**T1/T2:** Immediately before sending the terminal GPT review');
+    expect(normalizedSkill).toContain('**T3:** After the Claude lens and author dispositions, run the floor on the current live body before acceptance');
+    expect(normalizedSkill).toContain('No additional required review or substitute approval follows the lens');
     expect(normalizedSkill).toContain('`LIVE_ISSUE_BODY`');
     expect(normalizedSkill).toContain(
       '`node --experimental-strip-types scripts/tier-gate-guard.ts --text "$LIVE_ISSUE_BODY"`',
@@ -225,6 +227,9 @@ describe('Issue #2315 comment-based review and acceptance contract', () => {
       'all findings from every required round',
       'the terminal review read a revision on which the existing substantive floor passed',
       'the accepted body is the terminal review\'s named revision or that one permitted correction',
+      'for T3, the current live body passes the existing substantive floor',
+      'the accepted body is the Claude-reviewed live revision if unchanged, or the live revision incorporating only the author\'s documented corrections for lens findings and substantive-floor failures',
+      'An additional ordinary unreviewed revision is not accepted',
       'The sole acceptance projection is the existing `spec-review:accepted` Issue',
     ]) {
       expect(normalizedSkill).toContain(condition);

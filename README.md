@@ -19,7 +19,7 @@ The concrete agent runtime can be replaced; the task, review, and evidence contr
 ## Why it is different
 
 - **Reviewed tasks.** Every task is a GitHub Issue that passes independent GPT review before anyone implements it ([how](#from-an-idea-to-an-accepted-issue)).
-- **Multiple agents, different lenses.** A spec is challenged by several independent GPT reviewers, a Claude architectural lens, and optionally Codex — not by the agent that wrote it ([how](#architect-and-review-lenses)).
+- **Multiple agents, different lenses.** Independent GPT reviews use Browser-GPT chats; the most complex specs also receive a Claude architectural lens. Optional Codex draft consultation does not replace required reviews ([how](#architect-and-review-lenses)).
 - **Separate roles.** Architect, orchestrator, manager, worker, and reviewer each own a distinct part of the work instead of one agent doing everything.
 - **ChatGPT as a tracked transport.** Each GPT turn is recorded, can be resumed after a failure, and is never blindly re-sent.
 - **Automatic wakeups.** When a GPT turn finishes or stalls, the workflow that owns it is woken up — no human needs to watch the browser.
@@ -41,14 +41,13 @@ The concrete agent runtime can be replaced; the task, review, and evidence contr
 Task creation is a workflow of its own, not a note written before the real work:
 
 ```text
-[Brief] --> [GPT author] --> [Independent reviews] --> [Author answers findings] --> [Final review] --> [Accepted Issue]
-                 ^                                              |
-                 +------------- new Issue revision -------------+
+[Brief] --> [GPT author] --> [Tier-required independent reviews + author dispositions]
+                         --> [Live content checks and acceptance] --> [Accepted Issue]
 ```
 
 - **The Issue is the spec.** The live GitHub Issue is the only task specification and queue entry.
 - **The author answers every finding.** Each review finding is either fixed in a new Issue revision or rejected with a reason — nothing is silently dropped.
-- **Review depth scales with complexity.** A simple task gets one review; a complex one gets several parallel GPT reviews plus a Claude review ([tiers](docs/tiering.md)).
+- **Review depth scales with complexity.** T1 has one GPT final review; T2 has three parallel GPT reviews and a GPT final review; T3 has three parallel GPT reviews and ends with the independent Claude lens. See the [owning skill](.cursor/skills/create-issue-draft/SKILL.md) for dispositions, floor timing and acceptance.
 - **Acceptance is a label.** Only when the required reviews and answers line up does the Issue get `spec-review:accepted` and become ready to execute.
 
 ## Architect and review lenses
@@ -59,9 +58,9 @@ A spec is never judged only by its author. Each lens comes from a separate agent
 
 | Lens | Agent | When |
 | --- | --- | --- |
-| Independent architectural reviews, run in parallel | GPT, each in a new chat | complex tasks (T2, T3) |
-| Architectural lens from a different model family | Claude | the most complex tasks (T3) |
-| Final architectural review | GPT | every task |
+| Independent architectural reviews, run in parallel | GPT, each in a fresh Browser-GPT project chat | complex tasks (T2, T3) |
+| Architectural lens from a different model family | Claude | last required reviewer for T3 |
+| Final architectural review | GPT in a fresh Browser-GPT project chat | T1, T2 only |
 | Adversarial challenge of a draft | Codex ([`adversarial-draft-review`](.cursor/skills/adversarial-draft-review/SKILL.md)) or GPT ([`discuss-with-gpt`](.cursor/skills/discuss-with-gpt/SKILL.md)) | on request, before publishing |
 
 Reviewers publish their own findings on the Issue; nobody merges, rewrites, or silently drops another reviewer's findings.
